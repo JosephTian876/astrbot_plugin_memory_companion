@@ -14,6 +14,7 @@ import asyncio
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
+import gzip
 import hashlib
 import json
 import math
@@ -27,7 +28,15 @@ import time
 from typing import Any, Awaitable, Callable
 import zlib
 
+from .atlas_spiral_layout import (
+    build_constellation_links,
+    layout_graph_spiral_constellations_3d,
+    layout_metadata_fallback_spirals_3d,
+    layout_spiral_galaxy_manifold_3d,
+    place_incremental_star_in_galaxy,
+)
 from .models import SessionContext, clean_text, json_loads
+from .sensitive_data import redact_sensitive_text
 from .performance_tuning import (
     ATLAS_TIER_DEFAULTS,
     ATLAS_TIER_SENTINEL,
@@ -44,6 +53,10 @@ from .vector_search import (
 
 ATLAS_CACHE_FILENAME = "atlas_cache.db"
 ATLAS_SCHEMA_VERSION = 3
+_PCA_TANH_GAIN = 1.22
+_PCA_TANH_DIVISOR = 1.15
+_GRAPH_BACKBONE_PER_HUB_CAP = 12
+_HTTP_WIRE_MEM_MAX_ENTRIES = 16
 
 
 @dataclass(frozen=True)
@@ -364,6 +377,20 @@ _CLUSTER_STOPWORDS = frozenset(
         "主动向", "发送", "发送了", "发了", "分享", "分享了", "近况", "日常", "私聊中", "群聊里",
         "群聊中", "私聊里", "询问", "交流", "交流了", "进行了", "聊天中", "对话中", "消息中",
         "问候了", "向其", "对方发", "对方聊", "一次", "一条", "一段", "一些事", "这个事",
+        "喜欢", "轻松", "整体", "整体上", "互动", "互动中", "氛围", "气氛", "话题", "主题",
+        "状态", "愉快", "开心", "高兴", "有趣", "好玩", "温馨", "自然", "平和", "安静",
+        "热闹", "活跃", "积极", "友好", "融洽", "随和", "随意", "随便", "不错", "挺好",
+        "很好", "特别", "稍微", "基本", "大概", "主要", "通常", "正常", "一般", "普通",
+        "明显", "简单", "复杂", "聊了", "聊起", "聊着", "说着", "说道", "谈论", "谈到",
+        "谈及", "参与", "参加", "回应", "反馈", "关注", "关心", "表达", "表现", "体现",
+        "展现", "显示", "产生", "发生", "出现", "存在", "保持", "维持", "变化", "影响",
+        "过程", "结果", "效果", "方式", "方法", "形式", "行为", "举动", "语气", "态度",
+        "风格", "特点", "特征", "程度", "范围", "部分", "全部", "各种", "各类", "多种",
+        "许多", "很多", "不少", "大量", "少量", "多次", "频繁", "持续", "短暂", "有时",
+        "常常", "往往", "围绕", "涉及", "包含", "包括", "属于", "作为", "成为", "并且",
+        "不仅", "共同", "互相", "彼此", "之间", "左右", "上下", "前后", "内外", "当中",
+        "里面", "外面", "这边", "那边", "其他", "其余", "其它", "某某", "某人", "某个",
+        "某些", "闲聊", "一阵", "一种", "群里", "聊天记录",
         "the", "and", "for", "with", "that", "this", "from", "have", "were", "been", "about",
         "summary", "memory", "memories", "chat", "chats", "user", "users", "bot", "group",
         "groups", "private", "unknown", "none", "null", "other", "general", "default",
@@ -624,8 +651,23 @@ _TEMPLATE_NOISE_SEGMENTS = frozenset(
         "私聊中", "群聊里", "群聊中", "私聊里", "提到", "进行", "表示", "认为",
         "觉得", "时候", "一些", "什么", "今天", "昨天", "凌晨", "上午", "下午",
         "晚上", "对话", "聊天", "消息", "记录", "回复", "询问",
+        "喜欢", "轻松", "整体", "互动", "氛围", "气氛", "状态", "话题", "愉快", "热闹", "自然",
     }
 )
+
+_SCOPE_ZH: dict[str, str] = {
+    "private": "私聊",
+    "group": "群聊",
+    "personal": "个人",
+    "unknown": "综合",
+}
+
+_ORDINAL_ZH: tuple[str, ...] = (
+    "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
+    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+)
+
+_BOT_SELF_GENERIC_NAMES = frozenset({"小助手", "助手", "机器人", "bot", "assistant", "ai助手"})
 
 
 def _restore_sliced_person_name(token: str, known_names: tuple[str, ...] | list[str] | set[str]) -> str:
@@ -683,7 +725,23 @@ def _humanize_cluster_label(
         out = filtered or cjk_parts
     return " · ".join(out[:2])
 
-_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,6}|[A-Za-z][A-Za-z0-9_-]{2,20}")
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_-]{2,20}")
+_CJK_PARTICLE_SPLIT_RE = re.compile(
+    r"[的了着过吗呢吧啊呀哇哦嗯嘛啦呗哈把被向给让从将曾已正刚很太挺都就也还又再只仅跟和与及或但而却]"
+)
+_CJK_STOP_PHRASES_SORTED = tuple(
+    sorted(
+        (w for w in _CLUSTER_STOPWORDS if len(w) >= 2 and all("\u4e00" <= ch <= "\u9fff" for ch in w)),
+        key=lambda s: (-len(s), s),
+    )
+)
+_CJK_STOP_PHRASE_RE = re.compile(
+    "|".join(re.escape(w) for w in _CJK_STOP_PHRASES_SORTED)
+)
+_CJK_LEAD_GLUE = frozenset(
+    "去来看听吃喝买玩聊谈说问发做找用带帮请写画学练打开关进出在到对于为以按照当每各某本该此其我你他她它们有是会能要想不没别第"
+)
+_CJK_TAIL_GLUE = frozenset("中里内上下前后时间等类们者")
 _SNAKE_TECH_RE = re.compile(r"^[a-z0-9]+(?:[_:-][a-z0-9]+)+$")
 _NUMERIC_ID_RE = re.compile(r"^(?:(?:qq|user|group|bot|uid|gid)[:_-]?)?\d{4,}$", re.IGNORECASE)
 _DATE_TOKEN_RE = re.compile(
@@ -828,6 +886,7 @@ def _extract_tokens(
     *,
     known_names: list[str] | tuple[str, ...] | None = None,
     sliced_fragments: set[str] | None = None,
+    known_terms: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     if not text:
         return []
@@ -840,21 +899,50 @@ def _extract_tokens(
             if name in masked:
                 tokens.append(name)
                 masked = masked.replace(name, " ")
+    if known_terms:
+        # Preserve known structured topic/tag phrases intact before particle splitting
+        for term in known_terms:
+            if len(term) >= 2 and term in masked:
+                tokens.append(term)
+                masked = masked.replace(term, " ")
+    # Break sentences on multi-char stopwords and structural particles instead of arbitrary 2-char edge slicing
+    masked = _CJK_STOP_PHRASE_RE.sub(" ", masked)
+    masked = _CJK_PARTICLE_SPLIT_RE.sub(" ", masked)
     blocked_frags = sliced_fragments or set()
     for match in _TOKEN_RE.findall(masked):
         if _is_technical_term(match) or match in blocked_frags:
             continue
-        if len(match) > 4 and all("\u4e00" <= ch <= "\u9fff" for ch in match):
-            # Split long CJK spans into 2-char informative grams (skipping sliced person-name fragments)
-            head = match[:2]
-            tail = match[-2:]
-            if not _is_technical_term(head) and head not in blocked_frags:
-                tokens.append(head)
-            if tail != head and not _is_technical_term(tail) and tail not in blocked_frags:
-                tokens.append(tail)
+        if all("\u4e00" <= ch <= "\u9fff" for ch in match):
+            span = match
+            while len(span) > 4 and span[0] in _CJK_LEAD_GLUE:
+                span = span[1:]
+            while len(span) > 4 and span[-1] in _CJK_TAIL_GLUE:
+                span = span[:-1]
+            # Keep natural 2-6 char CJK noun phrases intact; never blindly slice >4 char spans into 2-char edge scraps
+            if 2 <= len(span) <= 6 and not _is_technical_term(span) and span not in blocked_frags:
+                tokens.append(span)
         else:
             tokens.append(match)
     return tokens
+
+
+def _scale_pca_coords(z_proj: Any, pca_scale: tuple[float, float, float]) -> Any:
+    """Apply canonical smooth radial compression 1.22 * tanh(x / (scale * 1.15)) across SVD/incremental/probe."""
+    np = _numpy()
+    assert np is not None
+    arr = np.asarray(z_proj, dtype=np.float32)
+    single = arr.ndim == 1
+    if single:
+        arr = arr.reshape(1, -1)
+    n_rows = int(arr.shape[0])
+    out = np.zeros((n_rows, 3), dtype=np.float32)
+    k3 = min(3, int(arr.shape[1]))
+    for axis in range(k3):
+        s = float(pca_scale[axis]) if axis < len(pca_scale) else 1.0
+        if not math.isfinite(s) or s < 1e-6:
+            s = 1.0
+        out[:, axis] = _PCA_TANH_GAIN * np.tanh(arr[:, axis] / (s * _PCA_TANH_DIVISOR))
+    return out[0] if single else out
 
 
 def _pack_basis_blob(
@@ -864,25 +952,34 @@ def _pack_basis_blob(
     pca_scale: tuple[float, float, float],
     provider_id: str,
     dimension: int,
+    cluster_z_centroids: Any = None,
 ) -> bytes:
-    """Serialize projection basis (mean + V_basis + scale) into compressed binary."""
+    """Serialize projection basis (mean + V_basis + scale + optional 24D cluster centroids)."""
     np = _numpy()
     if np is None or mean is None or v_basis is None:
         return b""
     mean_f32 = np.ascontiguousarray(mean, dtype="<f4")
     v_f32 = np.ascontiguousarray(v_basis, dtype="<f4")
     rank = int(v_f32.shape[1]) if v_f32.ndim == 2 else 0
+    centroids_bytes = b""
+    num_clusters = 0
+    if cluster_z_centroids is not None and rank > 0:
+        c_arr = np.ascontiguousarray(cluster_z_centroids, dtype="<f4")
+        if c_arr.ndim == 2 and int(c_arr.shape[1]) == rank and int(c_arr.shape[0]) > 0:
+            num_clusters = int(c_arr.shape[0])
+            centroids_bytes = c_arr.tobytes()
     header = json.dumps(
         {
-            "v": 1,
+            "v": 2 if num_clusters > 0 else 1,
             "provider_id": provider_id,
             "dimension": int(dimension),
             "rank": rank,
             "pca_scale": [float(s) for s in pca_scale],
+            "num_clusters": num_clusters,
         },
         separators=(",", ":"),
     ).encode("utf-8")
-    raw = struct.pack("<I", len(header)) + header + mean_f32.tobytes() + v_f32.tobytes()
+    raw = struct.pack("<I", len(header)) + header + mean_f32.tobytes() + v_f32.tobytes() + centroids_bytes
     return zlib.compress(raw, level=3)
 
 
@@ -914,6 +1011,16 @@ def _unpack_basis_blob(blob: bytes | None) -> dict[str, Any] | None:
         pca_scale = tuple(float(x) for x in (header.get("pca_scale") or [1.0, 1.0, 1.0])[:3])
         if len(pca_scale) < 3:
             pca_scale = pca_scale + (1.0,) * (3 - len(pca_scale))
+        num_clusters = int(header.get("num_clusters") or 0)
+        c_offset = offset + mean_bytes + v_bytes
+        c_bytes = num_clusters * rank * 4
+        cluster_z_centroids = None
+        if num_clusters > 0 and len(raw) >= c_offset + c_bytes:
+            cluster_z_centroids = (
+                np.frombuffer(raw, dtype="<f4", count=num_clusters * rank, offset=c_offset)
+                .reshape((num_clusters, rank))
+                .copy()
+            )
         return {
             "provider_id": str(header.get("provider_id") or ""),
             "dimension": dim,
@@ -921,30 +1028,80 @@ def _unpack_basis_blob(blob: bytes | None) -> dict[str, Any] | None:
             "mean": mean,
             "v_basis": v_basis,
             "pca_scale": pca_scale,
+            "cluster_z_centroids": cluster_z_centroids,
         }
     except Exception:
         return None
 
 
 class _AtlasSidecarCache:
-    """Dedicated sidecar SQLite cache (`atlas_cache.db`) with zero main-DB contention."""
+    """Dedicated sidecar SQLite cache (`atlas_cache.db`) with reused thread-safe connection."""
 
     def __init__(self, cache_path: Path) -> None:
         self.cache_path = Path(cache_path)
         self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
         self._initialized = False
+        self._closed = False
 
     def _connect(self) -> sqlite3.Connection:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self.cache_path),
-            timeout=2.0,
+            timeout=3.0,
             check_same_thread=False,
         )
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA busy_timeout=3000")
+        conn.execute("PRAGMA wal_autocheckpoint=500")
         return conn
+
+    def _get_conn(self, *, create: bool = True) -> sqlite3.Connection | None:
+        """Return the thread-safe reused SQLite connection, validating file integrity."""
+        if getattr(self, "_closed", False):
+            return None
+        exists = self.cache_path.exists()
+        if not exists:
+            if self._conn is not None:
+                self.close(permanent=False)
+            if not create:
+                return None
+        elif self._conn is not None:
+            try:
+                if self.cache_path.stat().st_size < 100:
+                    self._reset_corrupt_file()
+                    if not create:
+                        return None
+            except OSError:
+                self.close(permanent=False)
+                if not create:
+                    return None
+        if self._conn is None:
+            self._conn = self._connect()
+            self._initialized = False
+        self._ensure_schema(self._conn)
+        return self._conn
+
+    def close(self, *, permanent: bool = True) -> None:
+        with self._lock:
+            if permanent:
+                self._closed = True
+            conn = self._conn
+            self._conn = None
+            self._initialized = False
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
@@ -969,6 +1126,13 @@ class _AtlasSidecarCache:
                 payload_zlib BLOB NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS http_wire_cache (
+                wire_key TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL,
+                payload_gzip BLOB NOT NULL,
+                raw_size INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """
         )
         prev_ver = 0
@@ -983,6 +1147,7 @@ class _AtlasSidecarCache:
         if prev_ver < ATLAS_SCHEMA_VERSION:
             conn.execute("DELETE FROM vector_projections")
             conn.execute("DELETE FROM graph_snapshots")
+            conn.execute("DELETE FROM http_wire_cache")
         conn.execute(
             "INSERT OR REPLACE INTO atlas_meta(key, value) VALUES('schema_version', ?)",
             (str(ATLAS_SCHEMA_VERSION),),
@@ -991,7 +1156,7 @@ class _AtlasSidecarCache:
         self._initialized = True
 
     def _reset_corrupt_file(self) -> None:
-        self._initialized = False
+        self.close(permanent=False)
         for suffix in ("", "-wal", "-shm"):
             target = Path(f"{self.cache_path}{suffix}")
             try:
@@ -1001,69 +1166,70 @@ class _AtlasSidecarCache:
                 pass
 
     def get_vector(self, cache_key: str, expected_revision: int) -> tuple[dict[str, Any], bytes] | None:
+        if getattr(self, "_closed", False):
+            return None
         with self._lock:
-            if not self.cache_path.exists():
+            if getattr(self, "_closed", False):
                 return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT vector_revision, payload_zlib, basis_blob FROM vector_projections WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None or int(row[0]) != int(expected_revision):
-                        return None
-                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    basis = bytes(row[2] or b"")
-                    return payload, basis
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT vector_revision, payload_zlib, basis_blob FROM vector_projections WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None or int(row[0]) != int(expected_revision):
+                    return None
+                payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                basis = bytes(row[2] or b"")
+                return payload, basis
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
 
     def peek_vector_meta(self, cache_key: str) -> tuple[int, float, str] | None:
         """Read vector cache revision/timestamp without decompressing payload blobs (<0.5ms)."""
+        if getattr(self, "_closed", False):
+            return None
         with self._lock:
-            if not self.cache_path.exists():
+            if getattr(self, "_closed", False):
                 return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT vector_revision, updated_at, provider_id FROM vector_projections WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    return int(row[0] or 0), float(row[1] or 0.0), str(row[2] or "")
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT vector_revision, updated_at, provider_id FROM vector_projections WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return int(row[0] or 0), float(row[1] or 0.0), str(row[2] or "")
             except (sqlite3.DatabaseError, ValueError):
+                self._reset_corrupt_file()
                 return None
 
     def get_latest_vector_entry(
         self, cache_key: str
     ) -> tuple[int, dict[str, Any], bytes, float] | None:
+        if getattr(self, "_closed", False):
+            return None
         with self._lock:
-            if not self.cache_path.exists():
+            if getattr(self, "_closed", False):
                 return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT vector_revision, payload_zlib, basis_blob, updated_at FROM vector_projections WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    return int(row[0]), payload, bytes(row[2] or b""), float(row[3] or 0.0)
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT vector_revision, payload_zlib, basis_blob, updated_at FROM vector_projections WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                return int(row[0]), payload, bytes(row[2] or b""), float(row[3] or 0.0)
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
@@ -1082,68 +1248,71 @@ class _AtlasSidecarCache:
         payload: dict[str, Any],
         basis_blob: bytes,
     ) -> None:
+        if getattr(self, "_closed", False):
+            return
         raw_zlib = zlib.compress(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             level=3,
         )
         with self._lock:
+            if getattr(self, "_closed", False):
+                return
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO vector_projections(
-                            cache_key, vector_revision, provider_id, payload_zlib, basis_blob, updated_at
-                        ) VALUES(?, ?, ?, ?, ?, ?)
-                        """,
-                        (cache_key, int(vector_revision), provider_id, raw_zlib, basis_blob or b"", time.time()),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=True)
+                if conn is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO vector_projections(
+                        cache_key, vector_revision, provider_id, payload_zlib, basis_blob, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?)
+                    """,
+                    (cache_key, int(vector_revision), provider_id, raw_zlib, basis_blob or b"", time.time()),
+                )
+                conn.commit()
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
     def peek_graph_meta(self, cache_key: str) -> tuple[int, float] | None:
         """Read graph cache revision/timestamp without decompressing payload blobs (<0.5ms)."""
+        if getattr(self, "_closed", False):
+            return None
         with self._lock:
-            if not self.cache_path.exists():
+            if getattr(self, "_closed", False):
                 return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT knowledge_revision, updated_at FROM graph_snapshots WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    return int(row[0] or 0), float(row[1] or 0.0)
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT knowledge_revision, updated_at FROM graph_snapshots WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return int(row[0] or 0), float(row[1] or 0.0)
             except (sqlite3.DatabaseError, ValueError):
+                self._reset_corrupt_file()
                 return None
 
     def get_latest_graph_entry(self, cache_key: str) -> tuple[int, dict[str, Any], float] | None:
+        if getattr(self, "_closed", False):
+            return None
         with self._lock:
-            if not self.cache_path.exists():
+            if getattr(self, "_closed", False):
                 return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT knowledge_revision, payload_zlib, updated_at FROM graph_snapshots WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    return int(row[0]), payload, float(row[2] or 0.0)
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT knowledge_revision, payload_zlib, updated_at FROM graph_snapshots WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                return int(row[0]), payload, float(row[2] or 0.0)
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
@@ -1155,42 +1324,89 @@ class _AtlasSidecarCache:
         return entry[1]
 
     def put_graph(self, cache_key: str, knowledge_revision: int, payload: dict[str, Any]) -> None:
+        if getattr(self, "_closed", False):
+            return
         raw_zlib = zlib.compress(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             level=3,
         )
         with self._lock:
+            if getattr(self, "_closed", False):
+                return
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO graph_snapshots(
-                            cache_key, knowledge_revision, payload_zlib, updated_at
-                        ) VALUES(?, ?, ?, ?)
-                        """,
-                        (cache_key, int(knowledge_revision), raw_zlib, time.time()),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=True)
+                if conn is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO graph_snapshots(
+                        cache_key, knowledge_revision, payload_zlib, updated_at
+                    ) VALUES(?, ?, ?, ?)
+                    """,
+                    (cache_key, int(knowledge_revision), raw_zlib, time.time()),
+                )
+                conn.commit()
+            except sqlite3.DatabaseError:
+                self._reset_corrupt_file()
+
+    def get_http_wire(self, wire_key: str, expected_revision: int) -> tuple[bytes, int] | None:
+        """Read pre-compressed HTTP gzip bytes directly without JSON decode or re-compression."""
+        if getattr(self, "_closed", False):
+            return None
+        with self._lock:
+            if getattr(self, "_closed", False):
+                return None
+            try:
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT revision, payload_gzip, raw_size FROM http_wire_cache WHERE wire_key=?",
+                    (wire_key,),
+                ).fetchone()
+                if row is None or int(row[0]) != int(expected_revision):
+                    return None
+                return bytes(row[1] or b""), int(row[2] or 0)
+            except (sqlite3.DatabaseError, ValueError):
+                self._reset_corrupt_file()
+                return None
+
+    def put_http_wire(self, wire_key: str, revision: int, payload_gzip: bytes, raw_size: int) -> None:
+        if getattr(self, "_closed", False):
+            return
+        with self._lock:
+            if getattr(self, "_closed", False):
+                return
+            try:
+                conn = self._get_conn(create=True)
+                if conn is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO http_wire_cache(
+                        wire_key, revision, payload_gzip, raw_size, updated_at
+                    ) VALUES(?, ?, ?, ?, ?)
+                    """,
+                    (wire_key, int(revision), payload_gzip, int(raw_size), time.time()),
+                )
+                conn.commit()
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
     def clear(self) -> None:
         with self._lock:
-            if not self.cache_path.exists():
+            if getattr(self, "_closed", False) or not self.cache_path.exists():
+                if not getattr(self, "_closed", False):
+                    self.close(permanent=False)
                 return
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    conn.execute("DELETE FROM vector_projections")
-                    conn.execute("DELETE FROM graph_snapshots")
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return
+                conn.execute("DELETE FROM vector_projections")
+                conn.execute("DELETE FROM graph_snapshots")
+                conn.execute("DELETE FROM http_wire_cache")
+                conn.commit()
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
@@ -1228,6 +1444,8 @@ class AtlasService:
         self._mem_lock = threading.RLock()
         self._vector_mem: dict[str, tuple[int, dict[str, Any], dict[str, Any] | None, float]] = {}
         self._graph_mem: dict[str, tuple[int, dict[str, Any], float]] = {}
+        # Bounded hot cache of pre-compressed HTTP gzip payloads: wire_key -> (revision, gzip_bytes, raw_size, updated_at)
+        self._wire_mem: dict[str, tuple[int, bytes, int, float]] = {}
         self._overview_counts_cache: tuple[int, int, dict[str, Any]] | None = None
 
         # Single-flight build & background SWR coordination
@@ -1241,14 +1459,21 @@ class AtlasService:
         self._cancel_event = threading.Event()
 
     def shutdown(self) -> None:
-        """Signal any background SWR tasks to stop cleanly without touching main DB."""
+        """Signal any background SWR tasks to stop cleanly and close sidecar cache handle."""
         self._cancel_event.set()
+        close_fn = getattr(self._sidecar, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn(permanent=True)
+            except Exception:
+                pass
 
     def invalidate_policy_cache(self) -> None:
         """Flush in-memory Atlas snapshot caches so updated atlas/performance settings take effect immediately."""
         with self._mem_lock:
             self._vector_mem.clear()
             self._graph_mem.clear()
+            self._wire_mem.clear()
             self._overview_counts_cache = None
 
     def maybe_schedule_prewarm(self) -> bool:
@@ -2098,6 +2323,7 @@ class AtlasService:
                 if isinstance(p, dict) and str(p.get("name") or "").strip()
             )
             clean_clusters: list[dict[str, Any]] = []
+            seen_labels: set[str] = set()
             changed = False
             for idx, cl in enumerate(raw_clusters):
                 if not isinstance(cl, dict):
@@ -2105,10 +2331,23 @@ class AtlasService:
                     continue
                 orig_lbl = str(cl.get("label") or "")
                 dom_type = str(cl.get("dominant_type") or "")
+                dom_scope = str(cl.get("dominant_scope") or "")
                 zh_type = MEMORY_TYPE_ZH.get(dom_type)
                 fb_base = zh_type if zh_type else _FALLBACK_CLUSTER_TITLES[idx % len(_FALLBACK_CLUSTER_TITLES)]
                 fb = f"{fb_base}星团"
                 clean_lbl = _humanize_cluster_label(orig_lbl, fallback=fb, known_names=known_person_names)
+                if clean_lbl in seen_labels:
+                    kws = [str(k).strip() for k in (cl.get("keywords") or ()) if str(k).strip()]
+                    clean_lbl = self._disambiguate_cluster_label(
+                        base_label=clean_lbl,
+                        keywords=kws,
+                        dom_scope=dom_scope,
+                        dom_type=dom_type,
+                        fallback_idx=idx,
+                        used_labels=seen_labels,
+                        known_names=known_person_names,
+                    )
+                seen_labels.add(clean_lbl)
                 if clean_lbl != orig_lbl:
                     cl_copy = dict(cl)
                     cl_copy["label"] = clean_lbl
@@ -2582,27 +2821,67 @@ class AtlasService:
             payload["truncated"] = truncated
             return payload, b_blob, b_dict
 
-        # Check whether incremental basis projection can reuse prior SVD basis
-        prev_disk = None if force_rebuild else self._sidecar.get_latest_vector_any_revision(cache_key)
+        # Check whether true incremental projection can reuse prior SVD basis & cluster centroids (<30ms)
+        n = len(ids)
+        prev_payload: dict[str, Any] | None = None
+        prev_basis: dict[str, Any] | None = None
+        prev_blob = b""
+        if not force_rebuild and n >= 8:
+            with self._mem_lock:
+                mem_prev = self._vector_mem.get(cache_key)
+                if mem_prev is not None:
+                    prev_payload = mem_prev[1]
+                    prev_basis = mem_prev[2]
+            if prev_payload is None or prev_basis is None:
+                prev_disk = self._sidecar.get_latest_vector_any_revision(cache_key)
+                if prev_disk is not None:
+                    _prev_rev, prev_payload, prev_blob = prev_disk
+                    prev_basis = _unpack_basis_blob(prev_blob)
+
         basis_dict: dict[str, Any] | None = None
         basis_blob = b""
         reused_basis = False
 
-        n = len(ids)
         self._set_progress("computing_svd", 38, f"计算高维语义投影（{n} 条）")
 
-        if prev_disk is not None and n >= 8:
-            prev_rev, prev_payload, prev_blob = prev_disk
-            prev_basis = _unpack_basis_blob(prev_blob)
+        if prev_payload is not None and prev_basis is not None and n >= 8:
             prev_ids = (prev_payload.get("columns") or {}).get("id") or []
             if (
-                prev_basis is not None
-                and prev_basis["dimension"] == chosen_dim
-                and prev_basis["provider_id"] == chosen_provider
+                prev_basis.get("dimension") == chosen_dim
+                and prev_basis.get("provider_id") == chosen_provider
                 and prev_ids
             ):
                 diff_count = len(set(ids).symmetric_difference(prev_ids))
                 if 0 < diff_count <= max(20, int(0.05 * len(prev_ids))):
+                    # Fast path: true incremental projection (<30ms) preserving stable cluster IDs & coordinates
+                    inc_payload = self._incremental_vector_update_sync(
+                        vec_rev=vec_rev,
+                        ids=ids,
+                        matrix=matrix,
+                        prev_payload=prev_payload,
+                        prev_basis=prev_basis,
+                        meta_map=meta_map,
+                        emotion_flags=emotion_flags,
+                        identity_names=identity_names,
+                        provider_id=chosen_provider,
+                        dimension=chosen_dim,
+                        sampled_total=total_eligible,
+                        truncated=truncated,
+                        max_links=active_policy.max_knn_links,
+                    )
+                    if inc_payload is not None:
+                        if not prev_blob:
+                            prev_blob = _pack_basis_blob(
+                                mean=prev_basis["mean"],
+                                v_basis=prev_basis["v_basis"],
+                                pca_scale=prev_basis["pca_scale"],
+                                provider_id=chosen_provider,
+                                dimension=chosen_dim,
+                                cluster_z_centroids=prev_basis.get("cluster_z_centroids"),
+                            )
+                        return inc_payload, prev_blob, prev_basis
+
+                    # Legacy v1 basis fallback (without stored cluster centroids): reuse SVD basis with unified tanh scaling
                     mean = prev_basis["mean"]
                     v_basis = prev_basis["v_basis"]
                     pca_scale = prev_basis["pca_scale"]
@@ -2611,12 +2890,8 @@ class AtlasService:
                         z_proj = matrix @ v_basis
                     else:
                         z_proj = (matrix - mean) @ v_basis
-                    pca_coords = np.zeros((n, 3), dtype=np.float32)
-                    k3 = min(3, z_proj.shape[1])
-                    for c_idx in range(k3):
-                        pca_coords[:, c_idx] = z_proj[:, c_idx] / (pca_scale[c_idx] or 1.0)
-                    pca_coords = np.clip(pca_coords, -1.35, 1.35)
-                    basis_dict = prev_basis
+                    pca_coords = _scale_pca_coords(z_proj, pca_scale)
+                    basis_dict = dict(prev_basis)
                     basis_blob = prev_blob
                     reused_basis = True
 
@@ -2626,13 +2901,6 @@ class AtlasService:
                 power_iters=active_policy.svd_power_iters,
                 in_place_ok=bool(owned_matrix and getattr(matrix, "flags", None) and matrix.flags.writeable),
             )
-            basis_blob = _pack_basis_blob(
-                mean=mean,
-                v_basis=v_basis,
-                pca_scale=pca_scale,
-                provider_id=chosen_provider,
-                dimension=chosen_dim,
-            )
             basis_dict = {
                 "provider_id": chosen_provider,
                 "dimension": chosen_dim,
@@ -2640,6 +2908,7 @@ class AtlasService:
                 "mean": mean,
                 "v_basis": v_basis,
                 "pca_scale": pca_scale,
+                "cluster_z_centroids": None,
             }
 
         self._set_progress("refining_manifold", 62, "构建语义近邻图与星系聚簇")
@@ -2649,8 +2918,20 @@ class AtlasService:
             knn_idx,
             knn_sim,
             max_clusters=active_policy.max_clusters,
+            z_proj=z_proj,
         )
-        manifold_coords = self._layout_galaxy_manifold_3d(
+        cluster_z_centroids = self._compute_cluster_z_centroids(z_proj, cluster_ids)
+        assert basis_dict is not None
+        basis_dict["cluster_z_centroids"] = cluster_z_centroids
+        basis_blob = _pack_basis_blob(
+            mean=basis_dict["mean"],
+            v_basis=basis_dict["v_basis"],
+            pca_scale=basis_dict["pca_scale"],
+            provider_id=chosen_provider,
+            dimension=chosen_dim,
+            cluster_z_centroids=cluster_z_centroids,
+        )
+        manifold_coords, galaxy_meta = self._layout_galaxy_manifold_3d_with_meta(
             pca_coords=pca_coords,
             z_proj=z_proj,
             knn_idx=knn_idx,
@@ -2671,6 +2952,8 @@ class AtlasService:
             topic_map=topic_map,
             identity_names=identity_names,
             max_links=active_policy.max_knn_links,
+            galaxy_meta=galaxy_meta,
+            z_proj=z_proj,
         )
 
         payload = self._assemble_vector_payload(
@@ -2692,6 +2975,478 @@ class AtlasService:
             truncated=truncated,
         )
         return payload, basis_blob, basis_dict
+
+    @staticmethod
+    def _compute_cluster_z_centroids(z_proj: Any, cluster_ids: list[int]) -> Any:
+        """Compute L2-normalized 24D cluster centroids ordered by cluster ID 0..C-1."""
+        np = _numpy()
+        if np is None or z_proj is None or not cluster_ids:
+            return None
+        rank = int(z_proj.shape[1]) if getattr(z_proj, "ndim", 0) == 2 else 0
+        if rank <= 0:
+            return None
+        num_c = max(cluster_ids) + 1
+        norms = np.linalg.norm(z_proj, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-6, norms, 1.0)
+        z_norm = z_proj / norms
+        centroids = np.zeros((num_c, rank), dtype=np.float32)
+        members_by_cid: dict[int, list[int]] = defaultdict(list)
+        for idx, cid in enumerate(cluster_ids):
+            members_by_cid[cid].append(idx)
+        for cid in range(num_c):
+            idxs = members_by_cid.get(cid)
+            if not idxs:
+                continue
+            mu = z_norm[np.asarray(idxs, dtype=np.int32)].mean(axis=0)
+            mu_norm = float(np.linalg.norm(mu))
+            centroids[cid] = (mu / mu_norm) if mu_norm > 1e-6 else mu
+        return centroids
+
+    def _incremental_vector_update_sync(
+        self,
+        *,
+        vec_rev: int,
+        ids: list[str],
+        matrix: Any,
+        prev_payload: dict[str, Any],
+        prev_basis: dict[str, Any],
+        meta_map: dict[str, dict[str, Any]],
+        emotion_flags: dict[str, int],
+        identity_names: dict[str, str],
+        provider_id: str,
+        dimension: int,
+        sampled_total: int,
+        truncated: bool,
+        max_links: int,
+    ) -> dict[str, Any] | None:
+        """Project ONLY new embeddings onto cached SVD basis and attach to nearest 24D cluster centroid (<30ms)."""
+        np = _numpy()
+        if np is None:
+            return None
+        centroids = prev_basis.get("cluster_z_centroids")
+        if centroids is None or getattr(centroids, "ndim", 0) != 2 or int(centroids.shape[0]) == 0:
+            return None
+        prev_cols = prev_payload.get("columns") or {}
+        prev_ids = prev_cols.get("id") or []
+        prev_x = prev_cols.get("x") or []
+        prev_y = prev_cols.get("y") or []
+        prev_z = prev_cols.get("z") or []
+        prev_px = prev_cols.get("px") or []
+        prev_py = prev_cols.get("py") or []
+        prev_pz = prev_cols.get("pz") or []
+        prev_c = prev_cols.get("c") or []
+        prev_clusters = prev_payload.get("clusters") or []
+        prev_n = len(prev_ids)
+        if (
+            prev_n == 0
+            or len(prev_x) != prev_n
+            or len(prev_y) != prev_n
+            or len(prev_z) != prev_n
+            or len(prev_px) != prev_n
+            or len(prev_py) != prev_n
+            or len(prev_pz) != prev_n
+            or len(prev_c) != prev_n
+            or len(prev_clusters) != int(centroids.shape[0])
+        ):
+            return None
+
+        prev_pos_by_id = {mid: idx for idx, mid in enumerate(prev_ids)}
+        cur_pos_by_id = {mid: idx for idx, mid in enumerate(ids)}
+        kept_old_indices = [old_i for old_i, mid in enumerate(prev_ids) if mid in cur_pos_by_id]
+        if len(kept_old_indices) < max(1, int(0.90 * prev_n)):
+            return None
+        new_cur_indices = [cur_i for cur_i, mid in enumerate(ids) if mid not in prev_pos_by_id]
+        n_kept = len(kept_old_indices)
+        n_new = len(new_cur_indices)
+        no_deletions = n_kept == prev_n
+        out_ids = (list(prev_ids) if no_deletions else [prev_ids[i] for i in kept_old_indices]) + [
+            ids[i] for i in new_cur_indices
+        ]
+        n = len(out_ids)
+
+        # Project ONLY the new vectors onto the cached SVD basis
+        mean = prev_basis["mean"]
+        v_basis = prev_basis["v_basis"]
+        pca_scale = prev_basis["pca_scale"]
+        num_c = len(prev_clusters)
+        cluster_by_id = {int(cl.get("id", idx)): cl for idx, cl in enumerate(prev_clusters) if isinstance(cl, dict)}
+
+        new_mx: list[float] = []
+        new_my: list[float] = []
+        new_mz: list[float] = []
+        new_px_l: list[float] = []
+        new_py_l: list[float] = []
+        new_pz_l: list[float] = []
+        new_cids: list[int] = []
+
+        if new_cur_indices:
+            new_arr = np.asarray(matrix[new_cur_indices], dtype=np.float32)
+            new_z = (new_arr - mean) @ v_basis
+            new_pca = _scale_pca_coords(new_z, pca_scale)
+            z_norms = np.linalg.norm(new_z, axis=1, keepdims=True)
+            z_norms = np.where(z_norms > 1e-6, z_norms, 1.0)
+            new_z_norm = new_z / z_norms
+
+            sims = new_z_norm @ centroids.T
+            best_cids = np.argmax(sims, axis=1).tolist()
+            best_sims = [float(sims[row_i, cid]) for row_i, cid in enumerate(best_cids)]
+
+            # Sample up to 32 existing members per touched cluster for local PCA centering (O(1) per touched cluster)
+            touched_cids = set(best_cids)
+            sample_by_cid: dict[int, list[int]] = {cid: [] for cid in touched_cids}
+            need_more = len(touched_cids)
+            for old_i in kept_old_indices:
+                c_val = int(prev_c[old_i])
+                bucket = sample_by_cid.get(c_val)
+                if bucket is not None and len(bucket) < 32:
+                    bucket.append(old_i)
+                    if len(bucket) == 32:
+                        need_more -= 1
+                        if need_more <= 0:
+                            break
+            pca_center_cache: dict[int, tuple[float, float, float]] = {}
+            for cid, sample in sample_by_cid.items():
+                if sample:
+                    inv = 1.0 / len(sample)
+                    pca_center_cache[cid] = (
+                        sum(float(prev_px[i]) for i in sample) * inv,
+                        sum(float(prev_py[i]) for i in sample) * inv,
+                        sum(float(prev_pz[i]) for i in sample) * inv,
+                    )
+                else:
+                    pca_center_cache[cid] = (0.0, 0.0, 0.0)
+
+            for k, cur_i in enumerate(new_cur_indices):
+                cid = int(best_cids[k])
+                if cid < 0 or cid >= num_c:
+                    cid = 0
+                sim_val = max(0.0, min(0.95, best_sims[k]))
+                px_v = float(new_pca[k, 0])
+                py_v = float(new_pca[k, 1])
+                pz_v = float(new_pca[k, 2])
+                new_px_l.append(round(px_v, 3))
+                new_py_l.append(round(py_v, 3))
+                new_pz_l.append(round(pz_v, 3))
+                new_cids.append(cid)
+
+                cl = cluster_by_id.get(cid) or {}
+                pcx, pcy, pcz = pca_center_cache.get(cid, (0.0, 0.0, 0.0))
+                dx = px_v - pcx
+                dy = py_v - pcy
+                dz = pz_v - pcz
+                mx_v, my_v, mz_v = place_incremental_star_in_galaxy(
+                    star_id=ids[cur_i],
+                    sim_val=sim_val,
+                    pca_delta=(dx, dy, dz),
+                    cluster_meta=cl,
+                )
+                new_mx.append(mx_v)
+                new_my.append(my_v)
+                new_mz.append(mz_v)
+        else:
+            sample_by_cid = {}
+
+        # Update cluster counts in O(deleted + new) instead of scanning all N stars
+        counts_by_cid: Counter[int] = Counter()
+        for idx, cl in enumerate(prev_clusters):
+            if isinstance(cl, dict):
+                counts_by_cid[int(cl.get("id", idx))] = int(cl.get("count") or 0)
+        deleted_old_indices: list[int] = []
+        if not no_deletions:
+            kept_set = set(kept_old_indices)
+            for old_i in range(prev_n):
+                if old_i not in kept_set:
+                    deleted_old_indices.append(old_i)
+                    c_del = int(prev_c[old_i])
+                    if counts_by_cid[c_del] > 0:
+                        counts_by_cid[c_del] -= 1
+        for cid in new_cids:
+            counts_by_cid[cid] += 1
+
+        # Keep cluster IDs 100% stable; fall back to full rebuild only if deletions emptied an entire cluster
+        if any(counts_by_cid.get(int(cl.get("id", idx)), 0) == 0 for idx, cl in enumerate(prev_clusters) if isinstance(cl, dict)):
+            return None
+
+        updated_clusters: list[dict[str, Any]] = []
+        for idx, cl in enumerate(prev_clusters):
+            if not isinstance(cl, dict):
+                continue
+            cid = int(cl.get("id", idx))
+            cl_copy = dict(cl)
+            cl_copy["count"] = int(counts_by_cid.get(cid, 0))
+            updated_clusters.append(cl_copy)
+
+        # Preserve or remap kNN links in O(1) for pure additions, O(E) if deletions occurred
+        link_cap = min(max(200, int(max_links)), n * 3)
+        raw_prev_links = prev_payload.get("knn_links") or ()
+        if no_deletions:
+            knn_links: list[list[Any]] = list(raw_prev_links[:link_cap])
+            old_to_new: dict[int, int] | None = None
+        else:
+            old_to_new = {old_i: new_pos for new_pos, old_i in enumerate(kept_old_indices)}
+            knn_links = []
+            for link in raw_prev_links:
+                if not isinstance(link, (list, tuple)) or len(link) < 3:
+                    continue
+                nu = old_to_new.get(int(link[0]))
+                nv = old_to_new.get(int(link[1]))
+                if nu is None or nv is None or nu == nv:
+                    continue
+                knn_links.append([nu, nv, link[2]] if nu < nv else [nv, nu, link[2]])
+                if len(knn_links) >= link_cap:
+                    break
+
+        if new_cur_indices and len(knn_links) < link_cap:
+            for k in range(n_new):
+                new_slot = n_kept + k
+                cid = new_cids[k]
+                peers_old = sample_by_cid.get(cid)
+                if not peers_old:
+                    continue
+                mx, my, mz = new_mx[k], new_my[k], new_mz[k]
+                best_old = min(
+                    peers_old[:16],
+                    key=lambda oi: (
+                        (float(prev_x[oi]) - mx) ** 2
+                        + (float(prev_y[oi]) - my) ** 2
+                        + (float(prev_z[oi]) - mz) ** 2
+                    ),
+                )
+                peer_slot = best_old if old_to_new is None else old_to_new.get(best_old)
+                if peer_slot is not None and peer_slot != new_slot:
+                    knn_links.append([peer_slot, new_slot, 0.65] if peer_slot < new_slot else [new_slot, peer_slot, 0.65])
+                    if len(knn_links) >= link_cap:
+                        break
+
+        # Fast column-preserving assembly: C-speed list copy for kept stars, encode ONLY new stars (<10ms at 10k)
+        req_cols = ("t", "s", "d", "w", "sal", "ts", "em", "b", "p", "sess", "st", "lbl")
+        can_reuse_cols = all(
+            isinstance(prev_cols.get(k), list) and len(prev_cols[k]) == prev_n for k in req_cols
+        )
+        if can_reuse_cols:
+            type_dict = list(prev_payload.get("type_dict") or [])
+            type_idx_map = {v: idx for idx, v in enumerate(type_dict)}
+            scope_dict = list(prev_payload.get("scope_dict") or [])
+            scope_idx_map = {v: idx for idx, v in enumerate(scope_dict)}
+            bot_dict = list(prev_payload.get("bot_dict") or [])
+            bot_idx_map = {v: idx for idx, v in enumerate(bot_dict)}
+            person_dict = [
+                {"id": str(p.get("id") or ""), "name": str(p.get("name") or "")}
+                for p in (prev_payload.get("person_dict") or ())
+                if isinstance(p, dict)
+            ]
+            person_idx_map = {p["id"]: idx for idx, p in enumerate(person_dict)}
+            session_dict = list(prev_payload.get("session_dict") or [])
+            session_idx_map = {v: idx for idx, v in enumerate(session_dict)}
+
+            def intern_str(val: str, lst: list[str], idx_map: dict[str, int]) -> int:
+                key = val or ""
+                pos = idx_map.get(key)
+                if pos is None:
+                    pos = len(lst)
+                    lst.append(key)
+                    idx_map[key] = pos
+                return pos
+
+            new_t: list[int] = []
+            new_s: list[int] = []
+            new_d: list[int] = []
+            new_w: list[int] = []
+            new_sal: list[int] = []
+            new_ts: list[int] = []
+            new_em: list[int] = []
+            new_b: list[int] = []
+            new_p: list[int] = []
+            new_sess: list[int] = []
+            new_st: list[int] = []
+            new_lbl: list[str] = []
+
+            prev_tl = prev_payload.get("timeline") or {}
+            month_counts: Counter[str] = Counter()
+            for m_entry in prev_tl.get("months") or ():
+                if isinstance(m_entry, dict) and m_entry.get("ym"):
+                    month_counts[str(m_entry["ym"])] = int(m_entry.get("count") or 0)
+            min_ts = int(prev_tl.get("min_ts") or 0)
+            max_ts = int(prev_tl.get("max_ts") or 0)
+
+            if deleted_old_indices:
+                prev_ts_col = prev_cols["ts"]
+                for old_i in deleted_old_indices:
+                    old_ts = int(prev_ts_col[old_i] or 0)
+                    if old_ts > 0:
+                        gm = time.gmtime(old_ts)
+                        ym = f"{gm.tm_year:04d}-{gm.tm_mon:02d}"
+                        if month_counts[ym] > 1:
+                            month_counts[ym] -= 1
+                        else:
+                            month_counts.pop(ym, None)
+
+            for cur_i in new_cur_indices:
+                mid = ids[cur_i]
+                info = meta_map.get(mid) or {}
+                new_t.append(intern_str(info.get("memory_type") or "fact", type_dict, type_idx_map))
+                new_s.append(intern_str(info.get("scope") or "unknown", scope_dict, scope_idx_map))
+                new_d.append(DURABILITY_INDEX.get(info.get("durability") or "normal", 2))
+                new_w.append(max(0, min(100, int(round(float(info.get("importance") or 0.3) * 100)))))
+                new_sal.append(max(0, min(100, int(round(float(info.get("salience") or 0.3) * 100)))))
+                ts = int(info.get("ts") or 0)
+                new_ts.append(ts)
+                if ts > 0:
+                    if min_ts == 0 or ts < min_ts:
+                        min_ts = ts
+                    if ts > max_ts:
+                        max_ts = ts
+                    gm = time.gmtime(ts)
+                    month_counts[f"{gm.tm_year:04d}-{gm.tm_mon:02d}"] += 1
+                new_em.append(int(emotion_flags.get(mid, 0)))
+                new_b.append(intern_str(info.get("owner_bot_id") or "", bot_dict, bot_idx_map))
+                new_sess.append(intern_str(info.get("session_id") or "", session_dict, session_idx_map))
+                new_st.append(int(info.get("archived") or 0))
+                new_lbl.append(info.get("label") or mid[:16])
+                pid = info.get("subject_id") or ""
+                if not pid:
+                    new_p.append(-1)
+                else:
+                    p_idx = person_idx_map.get(pid)
+                    resolved_pname = self._resolve_person_display_name(
+                        pid, info.get("subject_name") or "", identity_names or {}, mask_numeric=True
+                    )
+                    if p_idx is None:
+                        p_idx = len(person_dict)
+                        person_dict.append({"id": pid, "name": resolved_pname or pid})
+                        person_idx_map[pid] = p_idx
+                    new_p.append(p_idx)
+
+            if no_deletions:
+                col_x = prev_x + new_mx
+                col_y = prev_y + new_my
+                col_z = prev_z + new_mz
+                col_px = prev_px + new_px_l
+                col_py = prev_py + new_py_l
+                col_pz = prev_pz + new_pz_l
+                col_c = prev_c + new_cids
+                col_t = prev_cols["t"] + new_t
+                col_s = prev_cols["s"] + new_s
+                col_d = prev_cols["d"] + new_d
+                col_w = prev_cols["w"] + new_w
+                col_sal = prev_cols["sal"] + new_sal
+                col_ts = prev_cols["ts"] + new_ts
+                col_em = prev_cols["em"] + new_em
+                col_b = prev_cols["b"] + new_b
+                col_p = prev_cols["p"] + new_p
+                col_sess = prev_cols["sess"] + new_sess
+                col_st = prev_cols["st"] + new_st
+                col_lbl = prev_cols["lbl"] + new_lbl
+            else:
+                col_x = [prev_x[i] for i in kept_old_indices] + new_mx
+                col_y = [prev_y[i] for i in kept_old_indices] + new_my
+                col_z = [prev_z[i] for i in kept_old_indices] + new_mz
+                col_px = [prev_px[i] for i in kept_old_indices] + new_px_l
+                col_py = [prev_py[i] for i in kept_old_indices] + new_py_l
+                col_pz = [prev_pz[i] for i in kept_old_indices] + new_pz_l
+                col_c = [prev_c[i] for i in kept_old_indices] + new_cids
+                pt, ps, pd, pw = prev_cols["t"], prev_cols["s"], prev_cols["d"], prev_cols["w"]
+                psal, pts, pem, pb = prev_cols["sal"], prev_cols["ts"], prev_cols["em"], prev_cols["b"]
+                pp, psess, pst, plbl = prev_cols["p"], prev_cols["sess"], prev_cols["st"], prev_cols["lbl"]
+                col_t = [pt[i] for i in kept_old_indices] + new_t
+                col_s = [ps[i] for i in kept_old_indices] + new_s
+                col_d = [pd[i] for i in kept_old_indices] + new_d
+                col_w = [pw[i] for i in kept_old_indices] + new_w
+                col_sal = [psal[i] for i in kept_old_indices] + new_sal
+                col_ts = [pts[i] for i in kept_old_indices] + new_ts
+                col_em = [pem[i] for i in kept_old_indices] + new_em
+                col_b = [pb[i] for i in kept_old_indices] + new_b
+                col_p = [pp[i] for i in kept_old_indices] + new_p
+                col_sess = [psess[i] for i in kept_old_indices] + new_sess
+                col_st = [pst[i] for i in kept_old_indices] + new_st
+                col_lbl = [plbl[i] for i in kept_old_indices] + new_lbl
+                pos_ts = [t for t in col_ts if t > 0]
+                min_ts = min(pos_ts) if pos_ts else 0
+                max_ts = max(pos_ts) if pos_ts else 0
+
+            timeline: list[dict[str, Any]] = []
+            for ym in sorted(month_counts.keys()):
+                if month_counts[ym] <= 0:
+                    continue
+                year, month = int(ym[:4]), int(ym[5:7])
+                start_s = int(parse_iso_timestamp(f"{year:04d}-{month:02d}-01T00:00:00+00:00") or 0)
+                next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
+                end_s = int(parse_iso_timestamp(f"{next_y:04d}-{next_m:02d}-01T00:00:00+00:00") or 0) - 1
+                timeline.append({"ym": ym, "count": month_counts[ym], "start_ts": start_s, "end_ts": end_s})
+
+            return {
+                "revision": vec_rev,
+                "count": n,
+                "sampled_total": int(sampled_total),
+                "truncated": bool(truncated),
+                "provider_id": provider_id,
+                "dimension": dimension,
+                "layout_source": "embeddings",
+                "fallback_reason": "",
+                "incremental_basis": True,
+                "type_dict": type_dict,
+                "scope_dict": scope_dict,
+                "durability_dict": list(DURABILITY_ORDER),
+                "emotion_dict": list(EMOTION_DICT),
+                "bot_dict": bot_dict,
+                "person_dict": person_dict,
+                "session_dict": session_dict,
+                "clusters": updated_clusters,
+                "knn_links": knn_links,
+                "timeline": {
+                    "min_ts": min_ts,
+                    "max_ts": max_ts,
+                    "months": timeline,
+                },
+                "columns": {
+                    "id": out_ids,
+                    "x": col_x,
+                    "y": col_y,
+                    "z": col_z,
+                    "px": col_px,
+                    "py": col_py,
+                    "pz": col_pz,
+                    "t": col_t,
+                    "s": col_s,
+                    "d": col_d,
+                    "w": col_w,
+                    "sal": col_sal,
+                    "c": col_c,
+                    "ts": col_ts,
+                    "em": col_em,
+                    "b": col_b,
+                    "p": col_p,
+                    "sess": col_sess,
+                    "st": col_st,
+                    "lbl": col_lbl,
+                },
+            }
+
+        manifold_coords = [[float(prev_x[i]), float(prev_y[i]), float(prev_z[i])] for i in kept_old_indices] + [
+            [new_mx[k], new_my[k], new_mz[k]] for k in range(n_new)
+        ]
+        pca_coords_list = [[float(prev_px[i]), float(prev_py[i]), float(prev_pz[i])] for i in kept_old_indices] + [
+            [new_px_l[k], new_py_l[k], new_pz_l[k]] for k in range(n_new)
+        ]
+        cluster_ids = [int(prev_c[i]) for i in kept_old_indices] + new_cids
+        return self._assemble_vector_payload(
+            vec_rev=vec_rev,
+            ids=out_ids,
+            manifold_coords=manifold_coords,
+            pca_coords=pca_coords_list,
+            cluster_ids=cluster_ids,
+            clusters=updated_clusters,
+            knn_links=knn_links,
+            meta_map=meta_map,
+            emotion_flags=emotion_flags,
+            identity_names=identity_names,
+            provider_id=provider_id,
+            dimension=dimension,
+            layout_source="embeddings",
+            incremental_basis=True,
+            sampled_total=sampled_total,
+            truncated=truncated,
+        )
 
     @staticmethod
     def _randomized_svd_projection(
@@ -2753,9 +3508,9 @@ class AtlasService:
                 u_k[:, j] = -u_k[:, j]
 
         v_basis = np.ascontiguousarray(vt_k.T, dtype=np.float32)
-        z_proj = np.ascontiguousarray(u_k * s_k, dtype=np.float32)
+        # Project directly onto v_basis so cold SVD, incremental projection, and probe share exact algebra
+        z_proj = np.ascontiguousarray(xc @ v_basis, dtype=np.float32)
 
-        pca = np.zeros((n, 3), dtype=np.float32)
         scales = [1.0, 1.0, 1.0]
         for axis in range(min(3, z_proj.shape[1])):
             col = z_proj[:, axis]
@@ -2765,8 +3520,8 @@ class AtlasService:
             if not math.isfinite(scale) or scale < 1e-6:
                 scale = 1.0
             scales[axis] = scale
-            # Smooth monotonic radial compression avoids outlier box-wall piling while preserving core spread
-            pca[:, axis] = 1.22 * np.tanh(col / (scale * 1.15))
+        # Smooth monotonic radial compression shared across SVD, incremental projection, and probe
+        pca = _scale_pca_coords(z_proj, (scales[0], scales[1], scales[2]))
 
         # If all vectors were identical (zero variance), spread deterministically on small circle
         if float(np.max(np.abs(pca))) < 1e-6 and n > 1:
@@ -2815,7 +3570,30 @@ class AtlasService:
         return nbr_idx, nbr_sim
 
     @staticmethod
+    def _layout_galaxy_manifold_3d_with_meta(
+        *,
+        pca_coords: Any,
+        z_proj: Any,
+        knn_idx: Any,
+        knn_sim: Any,
+        cluster_ids: list[int],
+        ids: list[str],
+        meta_map: dict[str, dict[str, Any]],
+    ) -> tuple[Any, dict[int, dict[str, Any]]]:
+        """True 3D logarithmic spiral galaxy layout returning coordinates and per-galaxy metadata."""
+        return layout_spiral_galaxy_manifold_3d(
+            pca_coords=pca_coords,
+            z_proj=z_proj,
+            knn_idx=knn_idx,
+            knn_sim=knn_sim,
+            cluster_ids=cluster_ids,
+            ids=ids,
+            meta_map=meta_map,
+        )
+
+    @classmethod
     def _layout_galaxy_manifold_3d(
+        cls,
         *,
         pca_coords: Any,
         z_proj: Any,
@@ -2825,203 +3603,17 @@ class AtlasService:
         ids: list[str],
         meta_map: dict[str, dict[str, Any]],
     ) -> Any:
-        """Organic semantic galaxy-cluster 3D layout preserving real high-D proximity.
-
-        Places semantic clusters cleanly in 3D with generous cosmic breathing space
-        between distinct galaxies, while arranging stars inside each galaxy from its
-        luminous core outward into graceful spiral/nebula streams guided by cosine
-        similarity to the cluster centroid and local 3D SVD geometry.
-        """
-        np = _numpy()
-        assert np is not None
-        n = int(pca_coords.shape[0])
-        if n <= 4:
-            return pca_coords.astype(np.float32, copy=True)
-
-        # Normalize SVD subspace rows for exact cluster-centroid cosine centrality
-        z_norms = np.linalg.norm(z_proj, axis=1, keepdims=True)
-        z_norms = np.where(z_norms > 1e-6, z_norms, 1.0)
-        z_norm = np.ascontiguousarray(z_proj / z_norms, dtype=np.float32)
-
-        members_by_cid: dict[int, list[int]] = defaultdict(list)
-        for idx, cid in enumerate(cluster_ids):
-            members_by_cid[cid].append(idx)
-
-        cids = sorted(members_by_cid.keys())
-        num_c = len(cids)
-        cid_to_pos = {cid: pos for pos, cid in enumerate(cids)}
-        max_cluster_size = max(len(members_by_cid[c]) for c in cids)
-
-        c_z = np.zeros((num_c, z_norm.shape[1]), dtype=np.float32)
-        c_pca = np.zeros((num_c, 3), dtype=np.float32)
-        c_rad = np.zeros(num_c, dtype=np.float32)
-
-        for pos, cid in enumerate(cids):
-            arr_idx = np.asarray(members_by_cid[cid], dtype=np.int32)
-            mean_z = z_norm[arr_idx].mean(axis=0)
-            mz_norm = float(np.linalg.norm(mean_z))
-            c_z[pos] = mean_z / mz_norm if mz_norm > 1e-6 else mean_z
-            c_pca[pos] = pca_coords[arr_idx].mean(axis=0)
-            size_ratio = math.sqrt(len(arr_idx) / max(1.0, float(max_cluster_size)))
-            if num_c == 1:
-                c_rad[pos] = 0.94
-            else:
-                c_rad[pos] = float(0.16 + 0.25 * size_ratio)
-
-        # Step 1: Compute cleanly separated 3D galaxy centers respecting semantic orientation
-        c_centers = np.zeros((num_c, 3), dtype=np.float32)
-        if num_c == 1:
-            c_centers[0] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-        else:
-            # Blend quantile-spread PCA positions with Fibonacci-sphere 3D depth so no clusters crush
-            pca_centered = c_pca - c_pca.mean(axis=0, keepdims=True)
-            golden_angle = math.pi * (3.0 - math.sqrt(5.0))
-            for pos in range(num_c):
-                # Fibonacci sphere seed gives balanced 3D depth on every viewing angle
-                y_fib = 1.0 - (2.0 * (pos + 0.5) / num_c)
-                r_fib = math.sqrt(max(0.0, 1.0 - y_fib * y_fib))
-                th_fib = golden_angle * pos
-                fib_vec = np.array(
-                    [r_fib * math.cos(th_fib), r_fib * math.sin(th_fib), y_fib * 0.72],
-                    dtype=np.float32,
-                )
-                p_vec = pca_centered[pos]
-                p_norm = float(np.linalg.norm(p_vec))
-                p_dir = (p_vec / p_norm) if p_norm > 1e-5 else fib_vec
-                blended = p_dir * 0.68 + fib_vec * 0.32
-                b_norm = float(np.linalg.norm(blended))
-                if b_norm > 1e-5:
-                    blended /= b_norm
-                # Largest cluster sits gently nearer focal core; others orbit gracefully outward
-                ring_r = 0.26 if pos == 0 and num_c >= 4 else (0.58 + 0.26 * (pos / max(1, num_c - 1)))
-                c_centers[pos] = blended * ring_r
-
-            # Pairwise inter-cluster force relaxation: semantic neighbors attract, all galaxies keep breathing room
-            c_cos = np.clip(c_z @ c_z.T, -1.0, 1.0)
-            for step in range(48):
-                lr = 0.22 * (1.0 - 0.65 * (step / 48.0))
-                forces = np.zeros_like(c_centers)
-                for a in range(num_c):
-                    for b in range(a + 1, num_c):
-                        diff = c_centers[a] - c_centers[b]
-                        dist = float(np.linalg.norm(diff)) + 1e-5
-                        direction = diff / dist
-                        min_sep = float((c_rad[a] + c_rad[b]) * 1.46 + 0.11)
-                        if dist < min_sep:
-                            push = (min_sep - dist) * 1.15
-                            forces[a] += direction * push
-                            forces[b] -= direction * push
-                        else:
-                            # Mild semantic spring between related galaxies
-                            sim_ab = float(c_cos[a, b])
-                            if sim_ab > 0.22:
-                                pull = (dist - min_sep) * (sim_ab - 0.18) * 0.14
-                                forces[a] -= direction * pull
-                                forces[b] += direction * pull
-                            # Gentle inverse-square cosmic spacing
-                            rep = 0.012 / (dist * dist + 0.08)
-                            forces[a] += direction * rep
-                            forces[b] -= direction * rep
-                # Soft spherical containment
-                radii = np.linalg.norm(c_centers, axis=1, keepdims=True)
-                overflow = np.maximum(0.0, radii - 0.94)
-                forces -= np.where(radii > 1e-5, (c_centers / np.maximum(radii, 1e-5)) * overflow * 0.85, 0.0)
-                c_centers += np.clip(forces * lr, -0.14, 0.14)
-                c_centers -= c_centers.mean(axis=0, keepdims=True)
-
-        # Step 2: Arrange stars organically inside each semantic galaxy
-        coords = np.zeros((n, 3), dtype=np.float32)
-        for pos, cid in enumerate(cids):
-            idx_list = members_by_cid[cid]
-            arr_idx = np.asarray(idx_list, dtype=np.int32)
-            m = len(idx_list)
-            center = c_centers[pos]
-            g_rad = float(c_rad[pos])
-
-            if m == 1:
-                coords[arr_idx[0]] = center
-                continue
-
-            # True semantic centrality inside cluster + subtle boost for pinned/important stars
-            sim_c = z_norm[arr_idx] @ c_z[pos]
-            boosts = np.zeros(m, dtype=np.float32)
-            seeds = np.zeros((m, 3), dtype=np.float32)
-            for k_i, orig_i in enumerate(idx_list):
-                mid = ids[orig_i]
-                info = meta_map.get(mid) or {}
-                imp = float(info.get("importance") or 0.3)
-                dur = info.get("durability") or "normal"
-                dur_b = 0.16 if dur == "pinned" else (0.06 if dur == "durable" else 0.0)
-                boosts[k_i] = 0.14 * imp + dur_b
-                ux, uy, uz = _deterministic_unit_vec(mid)
-                seeds[k_i, 0] = ux
-                seeds[k_i, 1] = uy
-                seeds[k_i, 2] = uz
-
-            centrality = sim_c + boosts
-            order = np.argsort(-centrality)
-            ranks = np.empty(m, dtype=np.float32)
-            ranks[order] = np.linspace(0.0, 1.0, m, dtype=np.float32)
-
-            # Derive natural angular structure from local 3D SVD residual
-            local_pca = pca_coords[arr_idx] - c_pca[pos]
-            lp_norm = np.linalg.norm(local_pca, axis=1, keepdims=True)
-            local_dir = np.where(lp_norm > 1e-4, local_pca / np.maximum(lp_norm, 1e-4), seeds)
-
-            base_theta = np.arctan2(local_dir[:, 1], local_dir[:, 0])
-            # Graceful spiral galaxy curl + organic nebula dispersion
-            arm_count = 3.0 if m >= 40 else 2.0
-            arm_phase = np.floor((seeds[:, 0] + 1.0) * 0.5 * arm_count) * (2.0 * math.pi / arm_count)
-            blended_angle = base_theta * 0.68 + arm_phase * 0.32 + 1.25 * (ranks ** 0.82) + seeds[:, 1] * 0.42
-
-            # Volumetric radial distribution (ranks**0.46 opens dense inner cores ~6x vs 0.70 while keeping centrality order)
-            radial = g_rad * (0.08 + 0.92 * (ranks ** 0.46)) * (0.86 + 0.24 * np.abs(seeds[:, 2]))
-            # Volumetric galactic disc thickness (richer 3D depth prevents core stacking in dense clusters)
-            z_thick = g_rad * (0.36 + 0.26 * (1.0 - 0.45 * ranks)) * (local_dir[:, 2] * 0.65 + seeds[:, 2] * 0.35)
-
-            local_xyz = np.stack(
-                [
-                    radial * np.cos(blended_angle),
-                    radial * np.sin(blended_angle),
-                    z_thick,
-                ],
-                axis=1,
-            ).astype(np.float32)
-
-            # Give each galaxy a gentle deterministic 3D cosmic tilt so 3D rotation reveals layered depth
-            tilt_x = 0.42 * math.sin((cid + 1) * 1.73)
-            tilt_y = 0.42 * math.cos((cid + 1) * 2.19)
-            cx_t, sx_t = math.cos(tilt_x), math.sin(tilt_x)
-            cy_t, sy_t = math.cos(tilt_y), math.sin(tilt_y)
-            rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx_t, -sx_t], [0.0, sx_t, cx_t]], dtype=np.float32)
-            rot_y = np.array([[cy_t, 0.0, sy_t], [0.0, 1.0, 0.0], [-sy_t, 0.0, cy_t]], dtype=np.float32)
-            tilted = local_xyz @ (rot_x @ rot_y).T
-            coords[arr_idx] = center + tilted
-
-        # Step 3: Light intra-cluster kNN smoothing so close memory pairs sit beside each other
-        if knn_idx is not None and knn_idx.shape[1] > 0:
-            cid_arr = np.asarray(cluster_ids, dtype=np.int32)
-            k_use = min(8, int(knn_idx.shape[1]))
-            sub_idx = knn_idx[:, :k_use]
-            same_mask = (cid_arr[sub_idx] == cid_arr[:, None]).astype(np.float32)
-            w = (np.clip(knn_sim[:, :k_use], 0.0, 1.0) ** 2) * same_mask
-            w_sum = w.sum(axis=1, keepdims=True)
-            has_nbr = w_sum > 1e-6
-            w_norm = np.where(has_nbr, w / np.maximum(w_sum, 1e-6), 0.0)
-            anchor = coords.copy()
-            for _ in range(8):
-                nbr_pos = coords[sub_idx]
-                target = (nbr_pos * w_norm[:, :, None]).sum(axis=1)
-                coords = np.where(has_nbr, coords * 0.80 + target * 0.16 + anchor * 0.04, coords)
-
-        # Global centering & clean normalization into [-1.12, 1.12]
-        coords -= coords.mean(axis=0, keepdims=True)
-        norms = np.linalg.norm(coords, axis=1)
-        scale_r = float(np.percentile(norms, 98.5)) if n >= 20 else float(np.max(norms))
-        if not math.isfinite(scale_r) or scale_r < 1e-6:
-            scale_r = 1.0
-        coords = np.clip((coords / scale_r) * 0.98, -1.16, 1.16)
-        return coords.astype(np.float32, copy=False)
+        """True 3D astronomical spiral galaxy layout preserving semantic core-to-arm proximity."""
+        coords, _meta = cls._layout_galaxy_manifold_3d_with_meta(
+            pca_coords=pca_coords,
+            z_proj=z_proj,
+            knn_idx=knn_idx,
+            knn_sim=knn_sim,
+            cluster_ids=cluster_ids,
+            ids=ids,
+            meta_map=meta_map,
+        )
+        return coords
 
     @staticmethod
     def _refine_manifold_3d(pca_coords: Any, knn_idx: Any, knn_sim: Any) -> Any:
@@ -3047,90 +3639,323 @@ class AtlasService:
         return np.clip(coords / max_rad, -1.18, 1.18)
 
     @staticmethod
+    def _spherical_bisect_24d(
+        z_norm: Any,
+        member_indices: list[int],
+        *,
+        min_split_size: int,
+        force_gain_floor: float = 0.012,
+    ) -> tuple[list[int], list[int]] | None:
+        """Deterministic pure-NumPy PCA-seeded Spherical 2-Means bisection for oversized high-variance clusters."""
+        np = _numpy()
+        m = len(member_indices)
+        if np is None or m < max(8, min_split_size * 2):
+            return None
+        arr_idx = np.asarray(member_indices, dtype=np.int32)
+        sub_z = z_norm[arr_idx]
+        mu = sub_z.mean(axis=0)
+        mu_n = float(np.linalg.norm(mu))
+        if mu_n < 1e-6:
+            return None
+        mu = mu / mu_n
+        old_mean_cos = float((sub_z @ mu).mean())
+        dispersion = 1.0 - old_mean_cos
+        if dispersion < 0.05:
+            return None
+
+        centered = sub_z - sub_z.mean(axis=0, keepdims=True)
+        norms = np.linalg.norm(centered, axis=1)
+        pivot = int(np.argmax(norms))
+        if float(norms[pivot]) < 1e-6:
+            return None
+        v = centered[pivot].astype(np.float32, copy=True)
+        v /= float(np.linalg.norm(v))
+        for _ in range(6):
+            v_next = centered.T @ (centered @ v)
+            vn = float(np.linalg.norm(v_next))
+            if vn < 1e-6:
+                break
+            v = v_next / vn
+
+        proj = centered @ v
+        order = np.argsort(proj)
+        seed_k = max(1, min(m // 4, max(3, m // 8)))
+        c0 = sub_z[order[:seed_k]].mean(axis=0)
+        c1 = sub_z[order[-seed_k:]].mean(axis=0)
+        n0, n1 = float(np.linalg.norm(c0)), float(np.linalg.norm(c1))
+        if n0 < 1e-6 or n1 < 1e-6:
+            return None
+        c0 /= n0
+        c1 /= n1
+
+        mask = (sub_z @ c1) > (sub_z @ c0)
+        for _ in range(8):
+            cnt1 = int(mask.sum())
+            cnt0 = m - cnt1
+            if cnt0 < min_split_size or cnt1 < min_split_size:
+                break
+            c0 = sub_z[~mask].mean(axis=0)
+            c1 = sub_z[mask].mean(axis=0)
+            n0, n1 = float(np.linalg.norm(c0)), float(np.linalg.norm(c1))
+            if n0 < 1e-6 or n1 < 1e-6:
+                break
+            c0 /= n0
+            c1 /= n1
+            new_mask = (sub_z @ c1) > (sub_z @ c0)
+            if bool(np.array_equal(new_mask, mask)):
+                break
+            mask = new_mask
+
+        cnt1 = int(mask.sum())
+        cnt0 = m - cnt1
+        if cnt0 < min_split_size or cnt1 < min_split_size:
+            return None
+        c0 = sub_z[~mask].mean(axis=0)
+        c1 = sub_z[mask].mean(axis=0)
+        n0, n1 = float(np.linalg.norm(c0)), float(np.linalg.norm(c1))
+        if n0 < 1e-6 or n1 < 1e-6:
+            return None
+        c0 /= n0
+        c1 /= n1
+        new_mean_cos = float(((sub_z[~mask] @ c0).sum() + (sub_z[mask] @ c1).sum()) / float(m))
+        if (new_mean_cos - old_mean_cos) < force_gain_floor:
+            return None
+
+        left = [member_indices[i] for i in range(m) if not bool(mask[i])]
+        right = [member_indices[i] for i in range(m) if bool(mask[i])]
+        return left, right
+
+    @classmethod
     def _label_propagation_clusters(
+        cls,
         n: int,
         knn_idx: Any,
         knn_sim: Any,
         *,
         max_clusters: int = 20,
+        z_proj: Any = None,
     ) -> list[int]:
-        """Deterministic weighted Label Propagation on the 24D kNN graph (zero external deps)."""
+        """Balanced community clustering on the 24D kNN graph with adaptive subdivision & centroid orphan routing."""
         if n == 0:
             return []
         if n <= 3 or knn_idx.shape[1] == 0:
             return [0] * n
 
-        # Build sparse symmetric adjacency with similarity floor
-        adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+        np = _numpy()
+        z_norm = None
+        if np is not None and z_proj is not None and getattr(z_proj, "ndim", 0) == 2 and int(z_proj.shape[0]) == n:
+            z_norms = np.linalg.norm(z_proj, axis=1, keepdims=True)
+            z_norms = np.where(z_norms > 1e-6, z_norms, 1.0)
+            z_norm = np.ascontiguousarray(z_proj / z_norms, dtype=np.float32)
+
+        # Adaptive similarity floor + mutual-kNN weighting prevents weak bridges causing giant component snowball
         k_use = min(10, int(knn_idx.shape[1]))
         idx_list = knn_idx[:, :k_use].tolist()
         sim_list = knn_sim[:, :k_use].tolist()
+        if np is not None and n >= 24:
+            k_stat = min(6, k_use)
+            sim_p50 = float(np.percentile(knn_sim[:, :k_stat], 50))
+            sim_floor = max(0.32, min(0.56, sim_p50 * 0.88))
+        else:
+            sim_floor = 0.28
+
+        nbr_sets = [set(row[: min(6, k_use)]) for row in idx_list]
+        adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+        denom = max(0.08, 1.0 - sim_floor)
         for i in range(n):
             nbrs = idx_list[i]
             sims = sim_list[i]
-            for j, s in zip(nbrs, sims):
-                if s >= 0.22 and j != i:
-                    w = float(s)
+            added = 0
+            for slot, (j, s) in enumerate(zip(nbrs, sims)):
+                if j == i:
+                    continue
+                if s >= sim_floor or (slot < 2 and s >= 0.26):
+                    excess = max(0.0, (float(s) - sim_floor) / denom)
+                    base_w = (excess ** 1.5) + 0.08 * max(0.0, float(s))
+                    mutual = 1.45 if i in nbr_sets[j] else 0.72
+                    w = base_w * mutual
                     adj[i].append((j, w))
-                    adj[j].append((i, w * 0.7))
+                    adj[j].append((i, w * 0.65))
+                    added += 1
+            if added == 0 and nbrs and sims[0] >= 0.20 and nbrs[0] != i:
+                j0 = nbrs[0]
+                w0 = max(0.05, float(sims[0]) * 0.5)
+                adj[i].append((j0, w0))
+                adj[j0].append((i, w0 * 0.5))
 
-        # Order nodes by descending weighted degree for deterministic high-centrality seeding
+        # Order nodes by descending weighted degree for deterministic seeding
         degrees = [sum(w for _, w in adj[i]) for i in range(n)]
         order = sorted(range(n), key=lambda i: (-degrees[i], i))
         labels = list(range(n))
+        label_sizes: Counter[int] = Counter(labels)
+        soft_cap = max(8, int(n * 0.14)) if n >= 32 else n + 1
 
-        for _ in range(10):
+        for _ in range(12):
             changed = 0
             for i in order:
                 nbr_edges = adj[i]
                 if not nbr_edges:
                     continue
                 scores: dict[int, float] = {}
-                best_lbl = labels[i]
-                best_score = -1.0
                 for j, w in nbr_edges:
                     lbl = labels[j]
-                    sc = scores.get(lbl, 0.0) + w
-                    scores[lbl] = sc
-                    if sc > best_score or (sc == best_score and lbl < best_lbl):
-                        best_score = sc
+                    scores[lbl] = scores.get(lbl, 0.0) + w
+                cur_lbl = labels[i]
+                best_lbl = cur_lbl
+                best_score = -1.0
+                for lbl, raw_sc in scores.items():
+                    sz = label_sizes[lbl] - (1 if lbl == cur_lbl else 0)
+                    if sz > soft_cap:
+                        damped = raw_sc / (1.0 + ((sz - soft_cap) / float(soft_cap)) * 1.25)
+                    else:
+                        damped = raw_sc
+                    if damped > best_score or (damped == best_score and lbl < best_lbl):
+                        best_score = damped
                         best_lbl = lbl
-                if best_lbl != labels[i]:
+                if best_lbl != cur_lbl:
+                    label_sizes[cur_lbl] -= 1
+                    label_sizes[best_lbl] += 1
                     labels[i] = best_lbl
                     changed += 1
             if changed <= max(1, n // 400):
                 break
 
-        # Consolidate into at most `max_clusters` clean clusters by folding micro-clusters into nearest neighbor
+        # Consolidate into at most `max_clusters` clean clusters; route orphans to nearest 24D cosine centroid
         counts = Counter(labels)
         min_size = max(2, n // 90) if n >= 30 else 1
         cluster_cap = max(4, min(48, int(max_clusters or 20)))
-        top_labels = {
+        top_label_list = [
             lbl
             for lbl, cnt in counts.most_common(cluster_cap)
             if cnt >= min_size
-        }
-        if not top_labels:
-            top_labels = {counts.most_common(1)[0][0]}
+        ]
+        if not top_label_list:
+            top_label_list = [counts.most_common(1)[0][0]]
+        top_labels = set(top_label_list)
 
-        for i in range(n):
-            if labels[i] in top_labels:
-                continue
-            reassigned = None
-            for j, _w in adj[i]:
-                if labels[j] in top_labels:
-                    reassigned = labels[j]
-                    break
-            if reassigned is not None:
-                labels[i] = reassigned
+        orphans = [i for i in range(n) if labels[i] not in top_labels]
+        if orphans:
+            if z_norm is not None and len(top_label_list) >= 1:
+                rank = int(z_norm.shape[1])
+                c_mat = np.zeros((len(top_label_list), rank), dtype=np.float32)
+                members_by_top: dict[int, list[int]] = defaultdict(list)
+                for idx in range(n):
+                    lbl = labels[idx]
+                    if lbl in top_labels:
+                        members_by_top[lbl].append(idx)
+                for pos, lbl in enumerate(top_label_list):
+                    idxs = members_by_top.get(lbl)
+                    if not idxs:
+                        continue
+                    mu = z_norm[np.asarray(idxs, dtype=np.int32)].mean(axis=0)
+                    mu_n = float(np.linalg.norm(mu))
+                    c_mat[pos] = (mu / mu_n) if mu_n > 1e-6 else mu
+                orphan_arr = np.asarray(orphans, dtype=np.int32)
+                sims_mat = z_norm[orphan_arr] @ c_mat.T
+                nearest_pos = np.argmax(sims_mat, axis=1).tolist()
+                for row_i, node_i in enumerate(orphans):
+                    labels[node_i] = top_label_list[nearest_pos[row_i]]
             else:
-                # Assign to largest cluster so no orphans remain
-                labels[i] = counts.most_common(1)[0][0]
+                # Fallback without z_proj: scan full kNN list for nearest kept cluster before balanced fallback
+                for node_i in orphans:
+                    reassigned = None
+                    for j in idx_list[node_i]:
+                        if labels[j] in top_labels:
+                            reassigned = labels[j]
+                            break
+                    if reassigned is not None:
+                        labels[node_i] = reassigned
+                    else:
+                        labels[node_i] = top_label_list[node_i % len(top_label_list)]
+
+        # Adaptive subdivision: cleanly split oversized high-variance clusters (>18% of corpus)
+        if z_norm is not None and n >= 40:
+            max_share = max(12, int(math.ceil(n * 0.18)))
+            min_split = max(4, min_size)
+            groups: dict[int, list[int]] = defaultdict(list)
+            for idx, lbl in enumerate(labels):
+                groups[lbl].append(idx)
+            next_lbl = (max(groups.keys()) + 1) if groups else 0
+            unsplit: set[int] = set()
+            while len(groups) < cluster_cap:
+                oversized = [
+                    (len(mems), lbl)
+                    for lbl, mems in groups.items()
+                    if len(mems) > max_share and lbl not in unsplit
+                ]
+                if not oversized:
+                    break
+                oversized.sort(key=lambda kv: (-kv[0], kv[1]))
+                target_len, target_lbl = oversized[0]
+                gain_floor = 0.004 if target_len > int(n * 0.24) else 0.012
+                bisected = cls._spherical_bisect_24d(
+                    z_norm,
+                    groups[target_lbl],
+                    min_split_size=min_split,
+                    force_gain_floor=gain_floor,
+                )
+                if bisected is None:
+                    unsplit.add(target_lbl)
+                    continue
+                left, right = bisected
+                groups[target_lbl] = left
+                new_lbl = next_lbl
+                next_lbl += 1
+                groups[new_lbl] = right
+                for idx in right:
+                    labels[idx] = new_lbl
 
         # Re-index cluster IDs 0..C-1 sorted by descending member count
         final_counts = Counter(labels)
         remap = {lbl: cid for cid, (lbl, _cnt) in enumerate(final_counts.most_common())}
         return [remap[lbl] for lbl in labels]
+
+    @staticmethod
+    def _disambiguate_cluster_label(
+        *,
+        base_label: str,
+        keywords: list[str],
+        dom_scope: str,
+        dom_type: str,
+        fallback_idx: int,
+        used_labels: set[str],
+        known_names: tuple[str, ...] | list[str] | set[str] | None = None,
+    ) -> str:
+        """Guarantee a clean, human-readable, globally unique cluster title on collision."""
+        base_parts = [p.strip() for p in base_label.split("·") if p.strip()]
+        primary = base_parts[0] if base_parts else base_label
+        # 1. Try promoting alternate distinctive keywords from the same cluster
+        for kw in keywords:
+            if not kw or kw in base_parts or any(kw in bp or bp in kw for bp in base_parts):
+                continue
+            cand = _humanize_cluster_label(
+                f"{primary} · {kw}",
+                fallback=base_label,
+                known_names=known_names,
+            )
+            if cand and cand not in used_labels:
+                return cand
+        # 2. Try qualifying by scope or memory type in natural Chinese
+        scope_zh = _SCOPE_ZH.get(dom_scope or "", "")
+        type_zh = MEMORY_TYPE_ZH.get(dom_type or "", "")
+        for qualifier in (scope_zh, type_zh):
+            if qualifier and qualifier not in primary and primary not in qualifier:
+                cand = f"{primary} · {qualifier}"
+                if cand not in used_labels:
+                    return cand
+        # 3. Cycle clean fallback themes, then append Chinese chapter numerals if exhausted
+        for offset in range(len(_FALLBACK_CLUSTER_TITLES)):
+            fb = f"{_FALLBACK_CLUSTER_TITLES[(fallback_idx + offset) % len(_FALLBACK_CLUSTER_TITLES)]}星团"
+            if fb not in used_labels:
+                return fb
+        for ordinal in _ORDINAL_ZH:
+            cand = f"{primary} · {ordinal}"
+            if cand not in used_labels:
+                return cand
+        suffix = len(used_labels) + 1
+        while f"{primary} · {suffix}" in used_labels:
+            suffix += 1
+        return f"{primary} · {suffix}"
 
     def _summarize_clusters_and_links(
         self,
@@ -3144,32 +3969,61 @@ class AtlasService:
         topic_map: dict[str, list[str]],
         identity_names: dict[str, str] | None = None,
         max_links: int = 7500,
+        galaxy_meta: dict[int, dict[str, Any]] | None = None,
+        z_proj: Any = None,
     ) -> tuple[list[dict[str, Any]], list[list[Any]]]:
-        """Compute clean Chinese cluster titles, centroids, hulls, and constellation links."""
+        """Compute globally unique c-TF-IDF Chinese cluster titles, centroids, hulls, and constellation links."""
         n = len(ids)
         id_names = identity_names or {}
         known_name_set: set[str] = set()
-        for nm in id_names.values():
+        bot_name_set: set[str] = set(_BOT_SELF_GENERIC_NAMES)
+        bot_ids: set[str] = set()
+        for info in meta_map.values():
+            bid = clean_text(info.get("owner_bot_id"), 120)
+            if bid:
+                bot_ids.add(bid)
+                bot_ids.add(f"bot:{bid}")
+        for raw_key, nm in id_names.items():
             cn = clean_text(nm, 40).strip()
             if len(cn) >= 2 and not _is_numeric_like_id(cn) and not _is_technical_term(cn):
                 known_name_set.add(cn)
+                key_low = clean_text(raw_key, 120).lower()
+                if key_low.startswith("bot:") or raw_key in bot_ids:
+                    bot_name_set.add(cn)
+                    bot_name_set.add(cn.lower())
         for info in meta_map.values():
             cn = clean_text(info.get("subject_name"), 40).strip()
             if len(cn) >= 2 and not _is_numeric_like_id(cn) and not _is_technical_term(cn):
                 known_name_set.add(cn)
-        # Longest-first matching guarantees full display names are preserved intact
+        # Longest-first matching guarantees full display names and structured topic/tag terms stay intact
         known_names_ordered = sorted(known_name_set, key=lambda s: (-len(s), s))
         sliced_name_frags = _build_sliced_name_fragments(known_name_set)
+
+        structured_term_set: set[str] = set()
+        for mid in ids:
+            for t in topic_map.get(mid, ()):
+                tc = _translate_cluster_token(t)
+                if len(tc) >= 2 and tc not in sliced_name_frags:
+                    structured_term_set.add(tc)
+            for t in (meta_map.get(mid) or {}).get("tags") or ():
+                tc = _translate_cluster_token(t)
+                if len(tc) >= 2 and tc not in sliced_name_frags:
+                    structured_term_set.add(tc)
+        known_terms_ordered = sorted(structured_term_set - known_name_set, key=lambda s: (-len(s), s))[:240]
 
         members_by_cluster: dict[int, list[int]] = defaultdict(list)
         for i, cid in enumerate(cluster_ids):
             members_by_cluster[cid].append(i)
 
-        # Compute document frequency of candidate terms across clusters for TF-IDF distinctiveness
+        # Compute document frequency of candidate terms across clusters for true c-TF-IDF
         cluster_terms: dict[int, Counter[str]] = {}
+        cluster_entity_terms: dict[int, set[str]] = {}
+        cluster_topic_terms: dict[int, set[str]] = {}
         df: Counter[str] = Counter()
         for cid, indices in members_by_cluster.items():
             term_scores: Counter[str] = Counter()
+            ent_terms: set[str] = set()
+            top_terms: set[str] = set()
             m_len = len(indices)
             # For large clusters, stride-sample up to 250 members for regex snippet tokenization
             # while still counting 100% of structured topics, tags, and subjects across every member.
@@ -3181,10 +4035,12 @@ class AtlasService:
                     t_clean = _translate_cluster_token(topic)
                     if t_clean and t_clean not in sliced_name_frags:
                         term_scores[t_clean] += 4.2
+                        top_terms.add(t_clean)
                 for tag in info.get("tags") or ():
                     t_clean = _translate_cluster_token(tag)
                     if t_clean and t_clean not in sliced_name_frags:
                         term_scores[t_clean] += 3.0
+                        top_terms.add(t_clean)
                 raw_subj_id = clean_text(info.get("subject_id"), 120)
                 raw_subj_name = clean_text(info.get("subject_name"), 40)
                 subj = self._resolve_person_display_name(
@@ -3192,29 +4048,39 @@ class AtlasService:
                 )
                 subj_clean = _translate_cluster_token(subj) if subj else ""
                 if subj_clean and subj_clean not in sliced_name_frags:
-                    term_scores[subj_clean] += 1.6
+                    term_scores[subj_clean] += 1.25
+                    ent_terms.add(subj_clean)
                 if (
                     snippet_stride == 1
                     or (pos_in_c % snippet_stride) == 0
                     or float(info.get("importance") or 0.0) >= 0.85
                 ):
                     w_tok = float(snippet_stride) if snippet_stride > 1 and (pos_in_c % snippet_stride) == 0 else 1.0
+                    seen_in_doc: set[str] = {subj_clean} if subj_clean else set()
                     for tok in _extract_tokens(
                         info.get("content_snippet") or "",
                         known_names=known_names_ordered,
                         sliced_fragments=sliced_name_frags,
+                        known_terms=known_terms_ordered,
                     ):
                         tok_clean = _translate_cluster_token(tok)
-                        if tok_clean and tok_clean not in sliced_name_frags:
-                            term_scores[tok_clean] += w_tok
+                        if not tok_clean or tok_clean in sliced_name_frags or tok_clean in seen_in_doc:
+                            continue
+                        seen_in_doc.add(tok_clean)
+                        term_scores[tok_clean] += w_tok
+                        if tok_clean in known_name_set:
+                            ent_terms.add(tok_clean)
             cluster_terms[cid] = term_scores
+            cluster_entity_terms[cid] = ent_terms
+            cluster_topic_terms[cid] = top_terms
             for term in term_scores:
                 df[term] += 1
 
         num_clusters = max(1, len(members_by_cluster))
-        clusters: list[dict[str, Any]] = []
         coords_list = coords.tolist() if hasattr(coords, "tolist") else coords
 
+        # Stage 1: Compute cluster geometry & true c-TF-IDF ranked term candidates per cluster
+        cluster_drafts: dict[int, dict[str, Any]] = {}
         for cid in sorted(members_by_cluster.keys()):
             indices = members_by_cluster[cid]
             pts = [coords_list[i] for i in indices]
@@ -3230,26 +4096,27 @@ class AtlasService:
             core_2d = [(p[0], p[1]) for p, d in zip(pts, dists) if d <= cutoff] or [(p[0], p[1]) for p in pts]
             hull = _convex_hull_2d(core_2d)
 
-            # Score terms with IDF weighting and strongly prefer natural Chinese words over ASCII fragments
+            # True c-TF-IDF (no +0.45 floor): strongly suppress ubiquitous terms (>40% of clusters -> 0.15x) & bot names
             scored_terms: list[tuple[float, str]] = []
+            ent_set = cluster_entity_terms[cid]
+            top_set = cluster_topic_terms[cid]
             for term, tf in cluster_terms[cid].items():
                 if _is_technical_term(term):
                     continue
-                idf = math.log(1.0 + num_clusters / (1.0 + df[term])) + 0.45
+                if num_clusters == 1:
+                    idf = 1.0
+                else:
+                    idf = max(0.02, math.log((num_clusters + 0.5) / (df[term] + 0.5)))
+                ubiquitous_mult = 0.15 if (df[term] >= 2 and (df[term] / float(num_clusters)) > 0.40) else 1.0
+                bot_mult = 0.15 if (term in bot_name_set or term.lower() in bot_name_set) else 1.0
+                topic_bonus = 1.25 if term in top_set else (0.85 if term in ent_set else 1.0)
                 cjk_bonus = 1.65 if _has_cjk(term) else 0.42
-                scored_terms.append((tf * idf * cjk_bonus, term))
+                tf_sub = float(tf) ** 0.75
+                scored_terms.append((tf_sub * idf * ubiquitous_mult * bot_mult * topic_bonus * cjk_bonus, term))
             scored_terms.sort(key=lambda kv: (-kv[0], kv[1]))
-            # Prefer pure-Chinese terms whenever Chinese keywords exist so cluster pills stay harmonious
-            cjk_ranked = [term for _sc, term in scored_terms if _has_cjk(term)]
-            ascii_ranked = [term for _sc, term in scored_terms if not _has_cjk(term)]
-            ordered_candidates = cjk_ranked + ascii_ranked if cjk_ranked else ascii_ranked
-            chosen_terms: list[str] = []
-            for term in ordered_candidates:
-                if any(term in prev or prev in term for prev in chosen_terms):
-                    continue
-                chosen_terms.append(term)
-                if len(chosen_terms) >= 3:
-                    break
+            cjk_ranked = [(sc, term) for sc, term in scored_terms if _has_cjk(term)]
+            ascii_ranked = [(sc, term) for sc, term in scored_terms if not _has_cjk(term)]
+            ranked_scored = (cjk_ranked + ascii_ranked) if cjk_ranked else ascii_ranked
 
             scope_counts = Counter((meta_map.get(ids[i]) or {}).get("scope") or "unknown" for i in indices)
             type_counts = Counter((meta_map.get(ids[i]) or {}).get("memory_type") or "fact" for i in indices)
@@ -3259,76 +4126,157 @@ class AtlasService:
             zh_type = MEMORY_TYPE_ZH.get(dom_type)
             fallback_base = zh_type if zh_type else _FALLBACK_CLUSTER_TITLES[cid % len(_FALLBACK_CLUSTER_TITLES)]
             fallback_label = f"{fallback_base}星团"
-            if chosen_terms:
-                label = _humanize_cluster_label(
-                    " · ".join(chosen_terms[:2]),
-                    fallback=fallback_label,
-                    known_names=known_names_ordered,
-                )
-            else:
-                label = fallback_label
 
-            clusters.append(
-                {
-                    "id": cid,
-                    "label": label,
-                    "keywords": chosen_terms,
-                    "count": len(indices),
-                    "cx": round(cx, 4),
-                    "cy": round(cy, 4),
-                    "cz": round(cz, 4),
-                    "radius": round(max(0.06, mean_d + 0.65 * std_d), 4),
-                    "dominant_scope": dom_scope,
-                    "dominant_type": dom_type,
-                    "hull": hull,
-                }
-            )
+            cluster_drafts[cid] = {
+                "id": cid,
+                "count": len(indices),
+                "cx": round(cx, 4),
+                "cy": round(cy, 4),
+                "cz": round(cz, 4),
+                "radius": round(max(0.06, mean_d + 0.65 * std_d), 4),
+                "dominant_scope": dom_scope,
+                "dominant_type": dom_type,
+                "hull": hull,
+                "ranked_scored": ranked_scored[:16],
+                "entity_set": ent_set,
+                "fallback_label": fallback_label,
+            }
 
-        # Compact sparse constellation filaments: top-3 strong kNN neighbors + inter-cluster semantic bridges
-        knn_links: list[list[Any]] = []
-        if knn_idx is not None and hasattr(knn_idx, "shape") and knn_idx.shape[1] > 0:
-            link_cap = min(max(200, int(max_links)), n * 3)
-            seen_pairs: set[tuple[int, int]] = set()
-            k_scan = min(3, int(knn_idx.shape[1]))
-            idx_k = knn_idx[:, :k_scan].tolist()
-            sim_k = knn_sim[:, :k_scan].tolist()
-            thresholds = (0.30, 0.42, 0.56)
-            for i in range(n):
-                for slot, (j, s) in enumerate(zip(idx_k[i], sim_k[i])):
-                    if i == j or s < thresholds[min(slot, len(thresholds) - 1)]:
+        # Stage 2: Global Unique Cluster-Name Allocator (largest clusters claim cleanest distinct themes first)
+        used_labels: set[str] = set()
+        used_headline_terms: Counter[str] = Counter()
+        alloc_order = sorted(cluster_drafts.keys(), key=lambda c: (-cluster_drafts[c]["count"], c))
+        allocated: dict[int, tuple[str, list[str]]] = {}
+
+        for cid in alloc_order:
+            draft = cluster_drafts[cid]
+            ranked = draft["ranked_scored"]
+            ent_set = draft["entity_set"]
+            fallback_label = draft["fallback_label"]
+            cand_terms = [t for _sc, t in ranked]
+
+            # Build distinct candidate titles ordered by adjusted distinctive score (penalizing repeated headline terms)
+            pair_options: list[tuple[float, str, list[str]]] = []
+            top_m = min(10, len(ranked))
+            for a in range(top_m):
+                sc_a, ta = ranked[a]
+                adj_a = sc_a * (0.52 ** used_headline_terms[ta])
+                for b in range(a + 1, top_m):
+                    sc_b, tb = ranked[b]
+                    if ta in tb or tb in ta:
                         continue
-                    pair = (i, j) if i < j else (j, i)
-                    if pair in seen_pairs:
-                        continue
-                    seen_pairs.add(pair)
-                    knn_links.append([pair[0], pair[1], round(float(s), 2)])
-                    if len(knn_links) >= link_cap:
-                        break
-                if len(knn_links) >= link_cap:
+                    adj_b = sc_b * (0.52 ** used_headline_terms[tb])
+                    # Gently prefer (topic, topic) or (topic, entity) over (entity, entity)
+                    both_ent_pen = 0.72 if (ta in ent_set and tb in ent_set) else 1.0
+                    lbl = _humanize_cluster_label(
+                        f"{ta} · {tb}",
+                        fallback=fallback_label,
+                        known_names=known_names_ordered,
+                    )
+                    if lbl:
+                        pair_options.append(((adj_a + adj_b) * both_ent_pen, lbl, [ta, tb]))
+
+            pair_options.sort(key=lambda item: (-item[0], item[1]))
+            chosen_label = ""
+            chosen_headline: list[str] = []
+
+            for _sc, lbl, pair_terms in pair_options:
+                if lbl not in used_labels:
+                    chosen_label = lbl
+                    chosen_headline = list(pair_terms)
                     break
 
-            # Guarantee clean semantic bridges between neighboring clusters when links exist
-            bridge_best: dict[tuple[int, int], tuple[float, int, int]] = {}
-            k_bridge = min(6, int(knn_idx.shape[1]))
-            idx_b = knn_idx[:, :k_bridge].tolist()
-            sim_b = knn_sim[:, :k_bridge].tolist()
-            for i in range(n):
-                ca = cluster_ids[i]
-                for j, s in zip(idx_b[i], sim_b[i]):
-                    if s < 0.28 or i == j:
-                        continue
-                    cb = cluster_ids[j]
-                    if ca == cb:
-                        continue
-                    cp = (ca, cb) if ca < cb else (cb, ca)
-                    prev = bridge_best.get(cp)
-                    if prev is None or s > prev[0]:
-                        pair = (i, j) if i < j else (j, i)
-                        bridge_best[cp] = (float(s), pair[0], pair[1])
-            for s, u, v in sorted(bridge_best.values(), key=lambda x: -x[0])[:36]:
-                if (u, v) not in seen_pairs:
-                    seen_pairs.add((u, v))
-                    knn_links.append([u, v, round(s, 2)])
+            if not chosen_label:
+                # Try single distinctive terms before disambiguated fallback
+                single_options = sorted(
+                    ((sc * (0.52 ** used_headline_terms[t]), t) for sc, t in ranked[:12]),
+                    key=lambda item: (-item[0], item[1]),
+                )
+                for _sc, term in single_options:
+                    lbl = _humanize_cluster_label(term, fallback=fallback_label, known_names=known_names_ordered)
+                    if lbl and lbl not in used_labels:
+                        chosen_label = lbl
+                        chosen_headline = [term]
+                        break
+
+            if not chosen_label:
+                seed_lbl = pair_options[0][1] if pair_options else (
+                    _humanize_cluster_label(cand_terms[0], fallback=fallback_label, known_names=known_names_ordered)
+                    if cand_terms
+                    else fallback_label
+                )
+                if seed_lbl and seed_lbl not in used_labels:
+                    chosen_label = seed_lbl
+                else:
+                    chosen_label = self._disambiguate_cluster_label(
+                        base_label=seed_lbl or fallback_label,
+                        keywords=cand_terms,
+                        dom_scope=draft["dominant_scope"],
+                        dom_type=draft["dominant_type"],
+                        fallback_idx=cid,
+                        used_labels=used_labels,
+                        known_names=known_names_ordered,
+                    )
+
+            used_labels.add(chosen_label)
+            for ht in chosen_headline:
+                used_headline_terms[ht] += 1
+
+            keywords: list[str] = list(chosen_headline)
+            for term in cand_terms:
+                if any(term in prev or prev in term for prev in keywords):
+                    continue
+                keywords.append(term)
+                if len(keywords) >= 3:
+                    break
+            allocated[cid] = (chosen_label, keywords[:3])
+
+        clusters: list[dict[str, Any]] = []
+        g_meta_map = galaxy_meta or {}
+        for cid in sorted(cluster_drafts.keys()):
+            draft = cluster_drafts[cid]
+            label, keywords = allocated[cid]
+            cl_entry: dict[str, Any] = {
+                "id": cid,
+                "label": label,
+                "keywords": keywords,
+                "count": draft["count"],
+                "cx": draft["cx"],
+                "cy": draft["cy"],
+                "cz": draft["cz"],
+                "radius": draft["radius"],
+                "dominant_scope": draft["dominant_scope"],
+                "dominant_type": draft["dominant_type"],
+                "hull": draft["hull"],
+            }
+            gm = g_meta_map.get(cid)
+            if isinstance(gm, dict):
+                for key in (
+                    "morphology",
+                    "arm_count",
+                    "winding_k",
+                    "spiral_log_c",
+                    "core_radius",
+                    "disk_radius",
+                    "plane_u",
+                    "plane_v",
+                    "plane_normal",
+                    "spin_dir",
+                    "spin_speed",
+                ):
+                    if key in gm:
+                        cl_entry[key] = gm[key]
+            clusters.append(cl_entry)
+
+        # Quality-sorted, span-balanced intra-galaxy spanning backbone + multi-strand inter-galaxy bridges
+        knn_links = build_constellation_links(
+            n=n,
+            cluster_ids=cluster_ids,
+            knn_idx=knn_idx,
+            knn_sim=knn_sim,
+            z_proj=z_proj,
+            max_links=max_links,
+        )
 
         return clusters, knn_links
 
@@ -3363,26 +4311,11 @@ class AtlasService:
         other_cid = len(top_buckets)
 
         cluster_ids: list[int] = [bucket_to_cid.get(b, other_cid) for b in bucket_of]
-        num_c = max(1, len(set(cluster_ids)))
-        centers: dict[int, tuple[float, float, float]] = {}
-        for idx, cid in enumerate(sorted(set(cluster_ids))):
-            angle = (2.0 * math.pi * idx) / max(1, num_c)
-            r = 0.62 if num_c > 1 else 0.0
-            z = 0.25 * math.sin(angle * 2.0)
-            centers[cid] = (r * math.cos(angle), r * math.sin(angle), z)
-
-        coords: list[list[float]] = []
-        for mid, cid in zip(ids, cluster_ids):
-            cx, cy, cz = centers[cid]
-            ux, uy, uz = _deterministic_unit_vec(mid)
-            spread = 0.22 if num_c > 1 else 0.65
-            coords.append(
-                [
-                    round(cx + ux * spread, 4),
-                    round(cy + uy * spread, 4),
-                    round(cz + uz * spread, 4),
-                ]
-            )
+        coords, galaxy_meta = layout_metadata_fallback_spirals_3d(
+            ids=ids,
+            cluster_ids=cluster_ids,
+            meta_map=meta_map,
+        )
 
         clusters, _ = self._summarize_clusters_and_links(
             ids=ids,
@@ -3393,6 +4326,7 @@ class AtlasService:
             meta_map=meta_map,
             topic_map=topic_map,
             identity_names=identity_names,
+            galaxy_meta=galaxy_meta,
         )
         payload = self._assemble_vector_payload(
             vec_rev=vec_rev,
@@ -3611,6 +4545,302 @@ class AtlasService:
         }
 
     # ------------------------------------------------------------------
+    # Pre-Compressed HTTP Gzip Wire Cache (Zero Decompress / JSON Parse)
+    # ------------------------------------------------------------------
+
+    def _wire_mem_put(self, wire_key: str, revision: int, gz_bytes: bytes, raw_size: int) -> None:
+        with self._mem_lock:
+            if len(self._wire_mem) >= _HTTP_WIRE_MEM_MAX_ENTRIES and wire_key not in self._wire_mem:
+                oldest_key = min(self._wire_mem.items(), key=lambda kv: kv[1][3])[0]
+                self._wire_mem.pop(oldest_key, None)
+            self._wire_mem[wire_key] = (int(revision), gz_bytes, int(raw_size), time.time())
+
+    def _vector_wire_key(
+        self,
+        *,
+        mode: str,
+        scope: str,
+        bot_id: str,
+        provider_id: str,
+        include_archived: bool,
+        compact: bool,
+        policy: AtlasTierPolicy,
+    ) -> str:
+        resolved_mode = "pca" if clean_text(mode, 20).lower() == "pca" else "manifold"
+        cache_key = self._vector_cache_key(
+            scope=clean_text(scope, 40).lower(),
+            bot_id=clean_text(bot_id, 120),
+            provider_id=clean_text(provider_id, 120),
+            include_archived=include_archived,
+            max_stars=policy.max_stars,
+        )
+        ee = int(self._embedding_enabled_flag())
+        return f"http:v1:vec:{cache_key}:m={resolved_mode}:c={int(bool(compact))}:t={policy.effective_tier}:ee={ee}"
+
+    def _graph_wire_key(
+        self,
+        *,
+        tier: str,
+        scope: str,
+        bot_id: str,
+        min_degree: int,
+        include_cues: bool,
+        max_nodes: int | None,
+        max_edges: int | None,
+        compact: bool,
+        policy: AtlasTierPolicy,
+    ) -> str:
+        tier_clean = "full" if clean_text(tier, 20).lower() == "full" else "macro"
+        scope_clean = clean_text(scope, 40).lower()
+        bot_clean = clean_text(bot_id, 120)
+        deg_floor = max(0, min(50, int(min_degree)))
+        if tier_clean == "macro":
+            node_cap = max(20, min(600, int(max_nodes or policy.graph_macro_nodes)))
+            edge_cap = max(40, min(2000, int(max_edges or policy.graph_macro_edges)))
+        else:
+            node_cap = max(50, min(15000, int(max_nodes or policy.graph_full_nodes)))
+            edge_cap = max(100, min(40000, int(max_edges or policy.graph_full_edges)))
+        cache_key = (
+            f"graph:t={tier_clean}:s={scope_clean or '*'}:b={bot_clean or '*'}:"
+            f"d={deg_floor}:c={int(bool(include_cues))}:n={node_cap}:e={edge_cap}:lv=2"
+        )
+        return f"http:v1:{cache_key}:cmp={int(bool(compact))}:t={policy.effective_tier}"
+
+    def _try_get_vector_space_wire_gzip_sync(
+        self,
+        *,
+        mode: str,
+        scope: str,
+        bot_id: str,
+        provider_id: str,
+        include_archived: bool,
+        compact: bool,
+    ) -> tuple[bytes, int] | None:
+        policy = self.tier_policy()
+        wire_key = self._vector_wire_key(
+            mode=mode,
+            scope=scope,
+            bot_id=bot_id,
+            provider_id=provider_id,
+            include_archived=include_archived,
+            compact=compact,
+            policy=policy,
+        )
+        conn, close_after = self._open_ro_conn()
+        try:
+            vec_rev, _kg_rev = self._read_revisions_sync(conn)
+        finally:
+            if close_after:
+                conn.close()
+        with self._mem_lock:
+            mem = self._wire_mem.get(wire_key)
+            if mem is not None and mem[0] == vec_rev:
+                return mem[1], mem[2]
+        disk = self._sidecar.get_http_wire(wire_key, vec_rev)
+        if disk is not None:
+            gz_bytes, raw_size = disk
+            self._wire_mem_put(wire_key, vec_rev, gz_bytes, raw_size)
+            return gz_bytes, raw_size
+        return None
+
+    async def try_get_vector_space_wire_gzip(
+        self,
+        *,
+        mode: str = "manifold",
+        scope: str = "",
+        bot_id: str = "",
+        provider_id: str = "",
+        include_archived: bool = False,
+        compact: bool = False,
+    ) -> tuple[bytes, int] | None:
+        return await asyncio.to_thread(
+            self._try_get_vector_space_wire_gzip_sync,
+            mode=mode,
+            scope=scope,
+            bot_id=bot_id,
+            provider_id=provider_id,
+            include_archived=include_archived,
+            compact=compact,
+        )
+
+    def _put_vector_space_wire_gzip_sync(
+        self,
+        *,
+        mode: str,
+        scope: str,
+        bot_id: str,
+        provider_id: str,
+        include_archived: bool,
+        compact: bool,
+        revision: int,
+        gz_bytes: bytes,
+        raw_size: int,
+    ) -> None:
+        policy = self.tier_policy()
+        wire_key = self._vector_wire_key(
+            mode=mode,
+            scope=scope,
+            bot_id=bot_id,
+            provider_id=provider_id,
+            include_archived=include_archived,
+            compact=compact,
+            policy=policy,
+        )
+        self._sidecar.put_http_wire(wire_key, revision, gz_bytes, raw_size)
+        self._wire_mem_put(wire_key, revision, gz_bytes, raw_size)
+
+    async def put_vector_space_wire_gzip(
+        self,
+        *,
+        mode: str,
+        scope: str,
+        bot_id: str,
+        provider_id: str,
+        include_archived: bool,
+        compact: bool,
+        revision: int,
+        gz_bytes: bytes,
+        raw_size: int,
+    ) -> None:
+        await asyncio.to_thread(
+            self._put_vector_space_wire_gzip_sync,
+            mode=mode,
+            scope=scope,
+            bot_id=bot_id,
+            provider_id=provider_id,
+            include_archived=include_archived,
+            compact=compact,
+            revision=revision,
+            gz_bytes=gz_bytes,
+            raw_size=raw_size,
+        )
+
+    def _try_get_graph_wire_gzip_sync(
+        self,
+        *,
+        tier: str,
+        scope: str,
+        bot_id: str,
+        min_degree: int,
+        include_cues: bool,
+        max_nodes: int | None,
+        max_edges: int | None,
+        compact: bool,
+    ) -> tuple[bytes, int] | None:
+        policy = self.tier_policy()
+        wire_key = self._graph_wire_key(
+            tier=tier,
+            scope=scope,
+            bot_id=bot_id,
+            min_degree=min_degree,
+            include_cues=include_cues,
+            max_nodes=max_nodes,
+            max_edges=max_edges,
+            compact=compact,
+            policy=policy,
+        )
+        conn, close_after = self._open_ro_conn()
+        try:
+            _vec_rev, kg_rev = self._read_revisions_sync(conn)
+        finally:
+            if close_after:
+                conn.close()
+        with self._mem_lock:
+            mem = self._wire_mem.get(wire_key)
+            if mem is not None and mem[0] == kg_rev:
+                return mem[1], mem[2]
+        disk = self._sidecar.get_http_wire(wire_key, kg_rev)
+        if disk is not None:
+            gz_bytes, raw_size = disk
+            self._wire_mem_put(wire_key, kg_rev, gz_bytes, raw_size)
+            return gz_bytes, raw_size
+        return None
+
+    async def try_get_graph_wire_gzip(
+        self,
+        *,
+        tier: str = "macro",
+        scope: str = "",
+        bot_id: str = "",
+        min_degree: int = 2,
+        include_cues: bool = False,
+        max_nodes: int | None = None,
+        max_edges: int | None = None,
+        compact: bool = False,
+    ) -> tuple[bytes, int] | None:
+        return await asyncio.to_thread(
+            self._try_get_graph_wire_gzip_sync,
+            tier=tier,
+            scope=scope,
+            bot_id=bot_id,
+            min_degree=min_degree,
+            include_cues=include_cues,
+            max_nodes=max_nodes,
+            max_edges=max_edges,
+            compact=compact,
+        )
+
+    def _put_graph_wire_gzip_sync(
+        self,
+        *,
+        tier: str,
+        scope: str,
+        bot_id: str,
+        min_degree: int,
+        include_cues: bool,
+        max_nodes: int | None,
+        max_edges: int | None,
+        compact: bool,
+        revision: int,
+        gz_bytes: bytes,
+        raw_size: int,
+    ) -> None:
+        policy = self.tier_policy()
+        wire_key = self._graph_wire_key(
+            tier=tier,
+            scope=scope,
+            bot_id=bot_id,
+            min_degree=min_degree,
+            include_cues=include_cues,
+            max_nodes=max_nodes,
+            max_edges=max_edges,
+            compact=compact,
+            policy=policy,
+        )
+        self._sidecar.put_http_wire(wire_key, revision, gz_bytes, raw_size)
+        self._wire_mem_put(wire_key, revision, gz_bytes, raw_size)
+
+    async def put_graph_wire_gzip(
+        self,
+        *,
+        tier: str,
+        scope: str,
+        bot_id: str,
+        min_degree: int,
+        include_cues: bool,
+        max_nodes: int | None,
+        max_edges: int | None,
+        compact: bool,
+        revision: int,
+        gz_bytes: bytes,
+        raw_size: int,
+    ) -> None:
+        await asyncio.to_thread(
+            self._put_graph_wire_gzip_sync,
+            tier=tier,
+            scope=scope,
+            bot_id=bot_id,
+            min_degree=min_degree,
+            include_cues=include_cues,
+            max_nodes=max_nodes,
+            max_edges=max_edges,
+            compact=compact,
+            revision=revision,
+            gz_bytes=gz_bytes,
+            raw_size=raw_size,
+        )
+
+    # ------------------------------------------------------------------
     # 3-Tier Progressive LOD Knowledge & Relationship Graph Builder
     # ------------------------------------------------------------------
 
@@ -3628,6 +4858,7 @@ class AtlasService:
         known_revision: int | None = None,
         known_policy: str = "",
         allow_stale: bool = False,
+        compact: bool = False,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self._get_graph_sync,
@@ -3642,7 +4873,273 @@ class AtlasService:
             known_revision=known_revision,
             known_policy=known_policy,
             allow_stale=allow_stale,
+            compact=compact,
         )
+
+    @staticmethod
+    def _mark_graph_backbone_edges(
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        *,
+        per_hub_cap: int = _GRAPH_BACKBONE_PER_HUB_CAP,
+    ) -> None:
+        """Compute per-hub PMI/disparity backbone ranking (`is_backbone`) so super-hubs never drown the graph."""
+        if not edges:
+            return
+        structured_types = {"bot", "person", "group", "topic", "fact"}
+        structural_rels = {
+            "knows", "member_of_group", "related_to", "about_topic", "has_fact",
+            "family", "friend", "partner", "colleague", "classmate", "belongs_to",
+        }
+        node_type_by_id: dict[str, str] = {}
+        for n in nodes:
+            if isinstance(n, dict):
+                node_type_by_id[str(n.get("id") or "")] = str(n.get("node_type") or "")
+
+        deg: Counter[str] = Counter()
+        incident: dict[str, list[int]] = defaultdict(list)
+        for idx, e in enumerate(edges):
+            u = str(e.get("source") or "")
+            v = str(e.get("target") or "")
+            deg[u] += 1
+            deg[v] += 1
+            incident[u].append(idx)
+            incident[v].append(idx)
+
+        salience: list[float] = [0.0] * len(edges)
+        for idx, e in enumerate(edges):
+            u = str(e.get("source") or "")
+            v = str(e.get("target") or "")
+            tu = node_type_by_id.get(u, "")
+            tv = node_type_by_id.get(v, "")
+            su = tu in structured_types
+            sv = tv in structured_types
+            struct_mult = 1.65 if (su and sv) else (0.85 if (su or sv) else 0.55)
+            rel = str(e.get("relation_type") or "").lower()
+            rel_mult = 1.15 if rel in structural_rels else (0.95 if rel in {"mentions", "co_memory"} else 1.0)
+            conf = max(0.05, float(e.get("confidence") or 0.5))
+            wt = max(1, int(e.get("weight") or 1))
+            base = conf * (1.0 + math.log1p(wt))
+            du = max(1, deg[u])
+            dv = max(1, deg[v])
+            pmi_factor = 1.0 / math.sqrt(math.sqrt(float(du * dv)))
+            sc = base * struct_mult * rel_mult * pmi_factor
+            salience[idx] = sc
+            e["backbone_score"] = round(sc, 4)
+
+        cap_eff = max(1, int(per_hub_cap))
+        cap_by_node: dict[str, int] = {}
+        for nid in incident:
+            d = deg[nid]
+            ntype = node_type_by_id.get(nid, "")
+            if d >= 24:
+                cap_by_node[nid] = cap_eff
+            elif d >= 8:
+                cap_by_node[nid] = min(cap_eff, 8)
+            elif ntype in structured_types:
+                cap_by_node[nid] = min(cap_eff, 4)
+            else:
+                cap_by_node[nid] = 1
+
+        all_ranked = sorted(
+            range(len(edges)),
+            key=lambda i: (
+                -salience[i],
+                -float(edges[i].get("confidence") or 0.0),
+                -int(edges[i].get("weight") or 1),
+                str(edges[i].get("id") or ""),
+            ),
+        )
+
+        # Pass 1: Maximum-salience spanning backbone forest respecting super-hub caps
+        uf_parent: dict[str, str] = {nid: nid for nid in incident}
+
+        def _uf_find(x: str) -> str:
+            while uf_parent[x] != x:
+                uf_parent[x] = uf_parent[uf_parent[x]]
+                x = uf_parent[x]
+            return x
+
+        bb_used: Counter[str] = Counter()
+        backbone_indices: set[int] = set()
+
+        for idx in all_ranked:
+            e = edges[idx]
+            u = str(e.get("source") or "")
+            v = str(e.get("target") or "")
+            if not u or not v or u == v:
+                continue
+            ru, rv = _uf_find(u), _uf_find(v)
+            if ru == rv:
+                continue
+            u_super = deg[u] > cap_eff
+            v_super = deg[v] > cap_eff
+            if u_super and bb_used[u] >= cap_eff:
+                continue
+            if v_super and bb_used[v] >= cap_eff:
+                continue
+            uf_parent[ru] = rv
+            backbone_indices.add(idx)
+            bb_used[u] += 1
+            bb_used[v] += 1
+
+        # Pass 2: Top-salience span-balanced constellation fill up to per-hub caps
+        for idx in all_ranked:
+            if idx in backbone_indices:
+                continue
+            e = edges[idx]
+            u = str(e.get("source") or "")
+            v = str(e.get("target") or "")
+            if not u or not v or u == v:
+                continue
+            u_super = deg[u] > cap_eff
+            v_super = deg[v] > cap_eff
+            u_ok = bb_used[u] < cap_by_node.get(u, 1)
+            v_ok = bb_used[v] < cap_by_node.get(v, 1)
+            if u_super and v_super:
+                take = u_ok and v_ok
+            elif u_super:
+                take = u_ok and (v_ok or bb_used[v] < min(cap_eff, cap_by_node.get(v, 1) + 1))
+            elif v_super:
+                take = v_ok and (u_ok or bb_used[u] < min(cap_eff, cap_by_node.get(u, 1) + 1))
+            else:
+                take = (u_ok or v_ok) and bb_used[u] < cap_eff and bb_used[v] < cap_eff
+            if take:
+                backbone_indices.add(idx)
+                bb_used[u] += 1
+                bb_used[v] += 1
+
+        for idx, e in enumerate(edges):
+            e["is_backbone"] = idx in backbone_indices
+
+        # Quality-sorted edge order: spanning & constellation backbone first, descending by salience
+        edges.sort(
+            key=lambda e: (
+                0 if e.get("is_backbone") else 1,
+                -float(e.get("backbone_score") or 0.0),
+                -float(e.get("confidence") or 0.0),
+                -int(e.get("weight") or 1),
+                str(e.get("id") or ""),
+            )
+        )
+
+    @staticmethod
+    def _pack_graph_compact(payload: dict[str, Any]) -> dict[str, Any]:
+        """Dictionary-encoded columnar graph wire format omitting inline edge evidence for lazy preview."""
+        nodes = payload.get("nodes") or []
+        edges = payload.get("edges") or []
+        node_type_dict: list[str] = []
+        node_type_map: dict[str, int] = {}
+        scope_dict: list[str] = []
+        scope_map: dict[str, int] = {}
+        band_dict: list[str] = []
+        band_map: dict[str, int] = {}
+        relation_dict: list[list[str]] = []
+        relation_map: dict[tuple[str, str], int] = {}
+
+        def intern(val: str, lst: list[str], idx_map: dict[str, int]) -> int:
+            pos = idx_map.get(val)
+            if pos is None:
+                pos = len(lst)
+                lst.append(val)
+                idx_map[val] = pos
+            return pos
+
+        node_index: dict[str, int] = {}
+        n_id: list[str] = []
+        n_t: list[int] = []
+        n_lbl: list[str] = []
+        n_x: list[float] = []
+        n_y: list[float] = []
+        n_z: list[float] = []
+        n_deg: list[int] = []
+        n_pw: list[int] = []
+        n_b: list[int] = []
+        n_s: list[int] = []
+        n_c: list[int] = []
+        n_conf: list[float] = []
+
+        for idx, node in enumerate(nodes):
+            nid = str(node.get("id") or "")
+            node_index[nid] = idx
+            n_id.append(nid)
+            n_t.append(intern(str(node.get("node_type") or ""), node_type_dict, node_type_map))
+            n_lbl.append(str(node.get("label") or ""))
+            n_x.append(round(float(node.get("x") or 0.0), 3))
+            n_y.append(round(float(node.get("y") or 0.0), 3))
+            n_z.append(round(float(node.get("z") or 0.0), 3))
+            n_deg.append(int(node.get("degree") or 0))
+            n_pw.append(int(node.get("person_weight") or 0))
+            n_b.append(intern(str(node.get("band") or ""), band_dict, band_map))
+            n_s.append(intern(str(node.get("scope") or ""), scope_dict, scope_map))
+            n_c.append(int(node.get("community") or 0))
+            n_conf.append(round(float(node.get("confidence") or 0.5), 3))
+
+        e_id: list[str] = []
+        e_s: list[int] = []
+        e_t: list[int] = []
+        e_r: list[int] = []
+        e_w: list[int] = []
+        e_conf: list[float] = []
+        e_bb: list[int] = []
+        e_ev: list[int] = []
+        e_mid: list[str] = []
+
+        for edge in edges:
+            si = node_index.get(str(edge.get("source") or ""))
+            ti = node_index.get(str(edge.get("target") or ""))
+            if si is None or ti is None:
+                continue
+            r_pair = (str(edge.get("relation_type") or ""), str(edge.get("relation_label") or ""))
+            r_idx = relation_map.get(r_pair)
+            if r_idx is None:
+                r_idx = len(relation_dict)
+                relation_dict.append([r_pair[0], r_pair[1]])
+                relation_map[r_pair] = r_idx
+            e_id.append(str(edge.get("id") or ""))
+            e_s.append(si)
+            e_t.append(ti)
+            e_r.append(r_idx)
+            e_w.append(int(edge.get("weight") or 1))
+            e_conf.append(round(float(edge.get("confidence") or 0.5), 3))
+            e_bb.append(1 if edge.get("is_backbone") else 0)
+            e_ev.append(1 if edge.get("evidence") else 0)
+            e_mid.append(str(edge.get("source_memory_id") or ""))
+
+        compact_out = dict(payload)
+        compact_out.pop("nodes", None)
+        compact_out.pop("edges", None)
+        compact_out["compact"] = True
+        compact_out["node_type_dict"] = node_type_dict
+        compact_out["scope_dict"] = scope_dict
+        compact_out["band_dict"] = band_dict
+        compact_out["relation_dict"] = relation_dict
+        compact_out["node_columns"] = {
+            "id": n_id,
+            "t": n_t,
+            "lbl": n_lbl,
+            "x": n_x,
+            "y": n_y,
+            "z": n_z,
+            "deg": n_deg,
+            "pw": n_pw,
+            "b": n_b,
+            "s": n_s,
+            "c": n_c,
+            "conf": n_conf,
+        }
+        compact_out["edge_columns"] = {
+            "id": e_id,
+            "s": e_s,
+            "t": e_t,
+            "r": e_r,
+            "w": e_w,
+            "conf": e_conf,
+            "bb": e_bb,
+            "ev": e_ev,
+            "mid": e_mid,
+        }
+        return compact_out
 
     def _format_graph_response(
         self,
@@ -3654,8 +5151,14 @@ class AtlasService:
         live_revision: int,
         revalidating: bool,
         policy: AtlasTierPolicy,
+        compact: bool = False,
     ) -> dict[str, Any]:
         out = dict(stored)
+        raw_edges = out.get("edges")
+        if isinstance(raw_edges, list) and raw_edges and "is_backbone" not in raw_edges[0]:
+            edges_copy = [dict(e) for e in raw_edges]
+            self._mark_graph_backbone_edges(out.get("nodes") or [], edges_copy)
+            out["edges"] = edges_copy
         out["not_modified"] = False
         out["cache_hit"] = bool(cache_hit)
         out["is_stale"] = bool(stale)
@@ -3663,6 +5166,8 @@ class AtlasService:
         out["live_revision"] = int(live_revision)
         out["revalidating"] = bool(revalidating)
         out["perf_tier"] = policy.to_dict()
+        if compact:
+            return self._pack_graph_compact(out)
         return out
 
     def _get_graph_sync(
@@ -3679,6 +5184,7 @@ class AtlasService:
         known_revision: int | None = None,
         known_policy: str = "",
         allow_stale: bool = False,
+        compact: bool = False,
     ) -> dict[str, Any]:
         tier_clean = "full" if clean_text(tier, 20).lower() == "full" else "macro"
         scope_clean = clean_text(scope, 40).lower()
@@ -3793,6 +5299,7 @@ class AtlasService:
                             live_revision=kg_rev,
                             revalidating=revalidating,
                             policy=policy,
+                            compact=compact,
                         )
 
             if tier_clean == "macro":
@@ -3831,6 +5338,7 @@ class AtlasService:
             live_revision=kg_rev,
             revalidating=False,
             policy=policy,
+            compact=compact,
         )
 
     @staticmethod
@@ -4185,7 +5693,7 @@ class AtlasService:
                     "relation_label": _relation_label(rel),
                     "weight": 1,
                     "confidence": round(float(conf or 0.5), 3),
-                    "evidence": clean_text(evidence, 140),
+                    "evidence": clean_text(redact_sensitive_text(evidence), 140),
                     "source_memory_id": clean_text(source_memory_id, 120),
                 }
             else:
@@ -4309,8 +5817,9 @@ class AtlasService:
         truncated_edges = max(0, len(edges_sorted) - max_edges)
         final_edges = edges_sorted[:max_edges]
 
-        self._layout_graph_nodes(selected_nodes, final_edges)
-        communities = self._detect_graph_communities(selected_nodes, final_edges)
+        self._mark_graph_backbone_edges(selected_nodes, final_edges)
+        community_meta = self._layout_graph_nodes(selected_nodes, final_edges)
+        communities = self._detect_graph_communities(selected_nodes, final_edges, community_meta=community_meta)
 
         return {
             "revision": kg_rev,
@@ -4451,14 +5960,65 @@ class AtlasService:
                 candidates.append(item_obj)
 
         deduped_bots, bot_alias_map = self._dedupe_bot_nodes(bot_candidates, identity_names)
-        candidates.extend(deduped_bots)
-        candidates.sort(key=lambda x: (-x["person_weight"], -x["degree"], x["id"]))
-        selected_nodes = candidates[:max_nodes]
-        selected_ids = {n["id"] for n in selected_nodes}
+        # Priority quota: guarantee structured entities (bot/person/group/topic/fact) before filling with memory dust
+        persons = sorted(
+            (c for c in candidates if c["node_type"] == "person"),
+            key=lambda x: (-x["person_weight"], -x["degree"], x["id"]),
+        )
+        groups_topics = sorted(
+            (c for c in candidates if c["node_type"] in {"group", "topic"}),
+            key=lambda x: (0 if x["node_type"] == "group" else 1, -x["degree"], -x["confidence"], x["id"]),
+        )
+        facts_other = sorted(
+            (c for c in candidates if c["node_type"] not in {"bot", "person", "group", "topic", "memory", "cue"}),
+            key=lambda x: (0 if x["node_type"] == "fact" else 1, -x["degree"], -x["confidence"], x["id"]),
+        )
+        memories_cues = sorted(
+            (c for c in candidates if c["node_type"] in {"memory", "cue"}),
+            key=lambda x: (0 if x["node_type"] == "memory" else 1, -x["degree"], -x["confidence"], x["id"]),
+        )
+        total_candidates = len(deduped_bots) + len(candidates)
 
-        edges: list[dict[str, Any]] = []
+        selected_nodes: list[dict[str, Any]] = []
+        selected_ids: set[str] = set()
+
+        def _take_nodes(pool: list[dict[str, Any]], quota: int) -> None:
+            taken = 0
+            for item in pool:
+                if len(selected_nodes) >= max_nodes or taken >= quota:
+                    break
+                nid = item["id"]
+                if nid in selected_ids:
+                    continue
+                selected_ids.add(nid)
+                selected_nodes.append(item)
+                taken += 1
+
+        structured_total = len(deduped_bots) + len(persons) + len(groups_topics) + len(facts_other)
+        if structured_total <= max_nodes:
+            _take_nodes(deduped_bots, max_nodes)
+            _take_nodes(persons, max_nodes)
+            _take_nodes(groups_topics, max_nodes)
+            _take_nodes(facts_other, max_nodes)
+        else:
+            # Fair structured priority quotas when structured entities alone exceed max_nodes
+            _take_nodes(deduped_bots, min(30, max_nodes))
+            _take_nodes(persons, max(20, int(max_nodes * 0.40)))
+            _take_nodes(groups_topics, max(20, int(max_nodes * 0.35)))
+            _take_nodes(facts_other, max(10, int(max_nodes * 0.15)))
+            for overflow_pool in (persons, groups_topics, facts_other, deduped_bots):
+                if len(selected_nodes) < max_nodes:
+                    _take_nodes(overflow_pool, max_nodes - len(selected_nodes))
+
+        # Fill all remaining slots with top-degree memory (and optional cue) nodes
+        if len(selected_nodes) < max_nodes:
+            _take_nodes(memories_cues, max_nodes - len(selected_nodes))
+
+        node_type_by_id = {n["id"]: n["node_type"] for n in selected_nodes}
+        structured_types = {"bot", "person", "group", "topic", "fact"}
+
+        raw_edges: list[dict[str, Any]] = []
         seen_edge_keys: set[tuple[str, str, str]] = set()
-        skipped_edges = 0
         if self._table_exists(conn, "knowledge_edges") and selected_ids:
             for row in conn.execute(
                 f"SELECT id, source_node_id, target_node_id, relation_type, confidence, evidence, source_memory_id "
@@ -4473,11 +6033,8 @@ class AtlasService:
                 ekey = (s_id, t_id, rel)
                 if ekey in seen_edge_keys:
                     continue
-                if len(edges) >= max_edges:
-                    skipped_edges += 1
-                    continue
                 seen_edge_keys.add(ekey)
-                edges.append(
+                raw_edges.append(
                     {
                         "id": str(row[0]),
                         "source": s_id,
@@ -4491,16 +6048,48 @@ class AtlasService:
                     }
                 )
 
-        self._layout_graph_nodes(selected_nodes, edges)
-        communities = self._detect_graph_communities(selected_nodes, edges)
+        if len(raw_edges) <= max_edges:
+            edges = raw_edges
+            skipped_edges = 0
+        else:
+            # Structured-first + per-hub fair pass prevents a super-hub from starving the rest of the graph
+            def _edge_priority(e: dict[str, Any]) -> tuple[int, float, str]:
+                s_st = node_type_by_id.get(e["source"], "") in structured_types
+                t_st = node_type_by_id.get(e["target"], "") in structured_types
+                tier_rank = 0 if (s_st and t_st) else (1 if (s_st or t_st) else 2)
+                return (tier_rank, -float(e["confidence"]), e["id"])
+
+            raw_edges.sort(key=_edge_priority)
+            fair_cap = max(24, (max_edges * 2) // max(1, len(selected_nodes)))
+            hub_used: Counter[str] = Counter()
+            edges = []
+            deferred: list[dict[str, Any]] = []
+            for e in raw_edges:
+                if len(edges) >= max_edges:
+                    break
+                u, v = e["source"], e["target"]
+                if hub_used[u] < fair_cap and hub_used[v] < fair_cap:
+                    edges.append(e)
+                    hub_used[u] += 1
+                    hub_used[v] += 1
+                else:
+                    deferred.append(e)
+            if len(edges) < max_edges and deferred:
+                need = max_edges - len(edges)
+                edges.extend(deferred[:need])
+            skipped_edges = max(0, len(raw_edges) - len(edges))
+
+        self._mark_graph_backbone_edges(selected_nodes, edges)
+        community_meta = self._layout_graph_nodes(selected_nodes, edges)
+        communities = self._detect_graph_communities(selected_nodes, edges, community_meta=community_meta)
 
         return {
             "revision": kg_rev,
             "tier": "full",
             "min_degree": min_degree,
             "include_cues": bool(include_cues),
-            "truncated": (len(candidates) > len(selected_nodes)) or (skipped_edges > 0),
-            "truncated_node_count": max(0, len(candidates) - len(selected_nodes)),
+            "truncated": (total_candidates > len(selected_nodes)) or (skipped_edges > 0),
+            "truncated_node_count": max(0, total_candidates - len(selected_nodes)),
             "truncated_edge_count": skipped_edges,
             "filtered_cue_nodes": filtered_cue_nodes,
             "filtered_route_edges": filtered_route_edges,
@@ -4794,6 +6383,7 @@ class AtlasService:
                 nodes_by_id[e["target"]]["degree"] += 1
 
             nodes_list = list(nodes_by_id.values())
+            self._mark_graph_backbone_edges(nodes_list, valid_edges)
             self._layout_ego_nodes(nodes_list, seed_ids)
             communities = self._detect_graph_communities(nodes_list, valid_edges)
 
@@ -4868,327 +6458,15 @@ class AtlasService:
         return by_cid
 
     @staticmethod
-    def _layout_graph_nodes(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
-        """16:9 widescreen golden-angle elliptical galaxy with organic hub-and-filament barycentric layout.
-
-        Eliminates vertical snowman stacking and circular polka-dot petri dishes even on 6,000+ node full graphs:
-        1. Communities spread horizontally across a balanced 16:9 widescreen ellipse (rx ≈ 1.38, ry ≈ 0.84).
-        2. Structural hubs (bot/person/topic/group/window/fact) are laid out on spacious non-colliding inner
-           constellation orbits and refined via fast hub-only spring + repulsion forces.
-        3. Memory/cue dust nodes anchor organically via weighted barycentric pull between their connected hubs
-           with soft deterministic Gaussian filament spread, creating luminous bridges & nebulae between people.
-        """
+    def _layout_graph_nodes(
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+    ) -> dict[int, dict[str, Any]]:
+        """16:9 widescreen tilted 3D logarithmic spiral constellation layout for Knowledge Graph."""
         if not nodes:
-            return
-
+            return {}
         by_cid = AtlasService._assign_graph_communities(nodes, edges)
-        cids = sorted(by_cid.keys(), key=lambda c: (-len(by_cid[c]), c))
-        num_c = len(cids)
-        cid_to_idx = {cid: idx for idx, cid in enumerate(cids)}
-
-        # Compute cross-community edge affinity so related constellations sit near each other
-        comm_edges: dict[tuple[int, int], float] = defaultdict(float)
-        node_comm = {n["id"]: int(n.get("community", 0)) for n in nodes}
-        for e in edges:
-            ca = node_comm.get(e["source"])
-            cb = node_comm.get(e["target"])
-            if ca is None or cb is None or ca == cb:
-                continue
-            pair = (ca, cb) if ca < cb else (cb, ca)
-            comm_edges[pair] += min(5.0, float(e.get("weight") or 1.0))
-
-        # 16:9 widescreen elliptical galaxy geometry (rx=1.38, ry=0.84)
-        ellipse_rx = 1.38
-        ellipse_ry = 0.84
-        max_members = max(len(by_cid[c]) for c in cids)
-        c_rad: dict[int, float] = {}
-        c_pos: list[list[float]] = []
-        golden_angle = math.pi * (3.0 - math.sqrt(5.0))
-
-        # Horizontal-first major-hub anchors prevent top-3 communities from stacking vertically down x=0!
-        major_anchors = (
-            (-0.46, 0.04, 0.06),
-            (0.54, -0.06, -0.06),
-            (0.02, 0.42, 0.14),
-            (-0.88, -0.34, -0.10),
-            (0.86, 0.34, 0.08),
-        )
-        for idx, cid in enumerate(cids):
-            m = len(by_cid[cid])
-            size_ratio = math.sqrt(m / max(1.0, float(max_members)))
-            c_rad[cid] = 0.78 if num_c == 1 else (0.15 + 0.24 * size_ratio)
-            if num_c == 1:
-                c_pos.append([0.0, 0.0, 0.0])
-            elif idx < len(major_anchors) and num_c >= 3:
-                ax, ay, az = major_anchors[idx]
-                c_pos.append([ax, ay, az])
-            else:
-                angle = golden_angle * (idx + 1) + 0.35
-                frac = math.sqrt((idx + 0.5) / max(1.0, float(num_c)))
-                rx = (0.48 + 0.72 * frac) * (ellipse_rx / 1.15)
-                ry = (0.36 + 0.44 * frac) * (ellipse_ry / 0.80)
-                z_wave = 0.28 * math.sin(angle * 1.7 + idx * 0.6)
-                c_pos.append([rx * math.cos(angle), ry * math.sin(angle), z_wave])
-
-        # Relax community centers cleanly inside 16:9 widescreen ellipse
-        if num_c >= 2:
-            for step in range(44):
-                lr = 0.24 * (1.0 - 0.65 * (step / 44.0))
-                forces = [[0.0, 0.0, 0.0] for _ in range(num_c)]
-                for a in range(num_c):
-                    ca = cids[a]
-                    for b in range(a + 1, num_c):
-                        cb = cids[b]
-                        dx = c_pos[a][0] - c_pos[b][0]
-                        dy = c_pos[a][1] - c_pos[b][1]
-                        dz = c_pos[a][2] - c_pos[b][2]
-                        dist = math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-5
-                        ux, uy, uz = dx / dist, dy / dist, dz / dist
-                        min_sep = (c_rad[ca] + c_rad[cb]) * 1.42 + 0.14
-                        if dist < min_sep:
-                            push = (min_sep - dist) * 1.15
-                            forces[a][0] += ux * push * 1.18
-                            forces[a][1] += uy * push * 0.88
-                            forces[a][2] += uz * push * 0.65
-                            forces[b][0] -= ux * push * 1.18
-                            forces[b][1] -= uy * push * 0.88
-                            forces[b][2] -= uz * push * 0.65
-                        else:
-                            pair = (ca, cb) if ca < cb else (cb, ca)
-                            aff = comm_edges.get(pair, 0.0)
-                            if aff > 0.0:
-                                pull = min(0.32, 0.045 * math.log1p(aff)) * (dist - min_sep)
-                                forces[a][0] -= ux * pull
-                                forces[a][1] -= uy * pull
-                                forces[a][2] -= uz * pull * 0.6
-                                forces[b][0] += ux * pull
-                                forces[b][1] += uy * pull
-                                forces[b][2] += uz * pull * 0.6
-                # Gentle 16:9 elliptical boundary containment so layout stays widescreen (no vertical snowman!)
-                for a in range(num_c):
-                    ex = c_pos[a][0] / ellipse_rx
-                    ey = c_pos[a][1] / ellipse_ry
-                    er = math.sqrt(ex * ex + ey * ey)
-                    if er > 0.92:
-                        excess = (er - 0.92) * 0.95
-                        forces[a][0] -= (ex / er) * excess * ellipse_rx
-                        forces[a][1] -= (ey / er) * excess * ellipse_ry
-                    c_pos[a][0] += max(-0.14, min(0.14, forces[a][0] * lr))
-                    c_pos[a][1] += max(-0.10, min(0.10, forces[a][1] * lr))
-                    c_pos[a][2] += max(-0.08, min(0.08, forces[a][2] * lr))
-
-        # Partition structural hubs vs memory/cue nebula dust
-        dust_types = {"memory", "cue"}
-        hub_nodes: list[dict[str, Any]] = []
-        dust_nodes: list[dict[str, Any]] = []
-        hub_ids: set[str] = set()
-        for n in nodes:
-            if n.get("node_type") in dust_types:
-                dust_nodes.append(n)
-            else:
-                hub_nodes.append(n)
-                hub_ids.add(n["id"])
-
-        # Step 2A: Place structural hubs on spacious non-colliding inner orbits inside each community
-        hubs_by_cid: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for n in hub_nodes:
-            hubs_by_cid[int(n.get("community", 0))].append(n)
-
-        type_rank = {"bot": 0, "person": 1, "group": 2, "window": 3, "topic": 4, "fact": 5}
-        for cid in cids:
-            members = hubs_by_cid.get(cid) or []
-            if not members:
-                continue
-            members.sort(
-                key=lambda x: (
-                    type_rank.get(str(x.get("node_type") or ""), 6),
-                    -float(x.get("person_weight") or 0),
-                    -int(x.get("degree") or 0),
-                    x["id"],
-                )
-            )
-            cx, cy, cz = c_pos[cid_to_idx[cid]]
-            rad = c_rad[cid]
-            m = len(members)
-            for idx, node in enumerate(members):
-                if m == 1:
-                    node["x"] = round(cx, 4)
-                    node["y"] = round(cy, 4)
-                    node["z"] = round(cz, 4)
-                    continue
-                t = idx / max(1, m - 1)
-                ux, uy, uz = _deterministic_unit_vec(node["id"])
-                # Core bot/top-person sits near center; remaining people & topics fan out on spacious elliptical orbits
-                r_local = 0.0 if (idx == 0 and node.get("node_type") == "bot") else rad * (0.20 + 0.72 * math.sqrt(t))
-                angle = golden_angle * (idx + 1) + (cid * 0.89) + ux * 0.22
-                z_local = rad * 0.44 * math.sin(angle * 1.5 + uz * 1.4) * (0.35 + 0.65 * t)
-                node["x"] = round(cx + r_local * math.cos(angle) * 1.12, 4)
-                node["y"] = round(cy + r_local * math.sin(angle) * 0.90, 4)
-                node["z"] = round(cz + z_local, 4)
-
-        # Step 2B: Fast hub-only spring attraction + pairwise repulsion (scales cleanly even on 6,000+ node full graphs!)
-        n_hubs = len(hub_nodes)
-        if 2 <= n_hubs <= 1400:
-            h_pos = [[float(n.get("x", 0.0)), float(n.get("y", 0.0)), float(n.get("z", 0.0))] for n in hub_nodes]
-            h_id_to_i = {n["id"]: i for i, n in enumerate(hub_nodes)}
-            h_adj: list[list[tuple[int, float]]] = [[] for _ in range(n_hubs)]
-            for e in edges:
-                u = h_id_to_i.get(e["source"])
-                v = h_id_to_i.get(e["target"])
-                if u is None or v is None or u == v:
-                    continue
-                w = min(4.0, float(e.get("weight") or 1.0))
-                h_adj[u].append((v, w))
-                h_adj[v].append((u, w))
-
-            k_sep = max(0.085, min(0.20, 1.45 / math.sqrt(max(4, n_hubs))))
-            steps = 18 if n_hubs <= 450 else 11
-            for step in range(steps):
-                lr = 0.22 * (1.0 - 0.65 * (step / max(1, steps)))
-                disp = [[0.0, 0.0, 0.0] for _ in range(n_hubs)]
-
-                for i in range(n_hubs):
-                    nbrs = h_adj[i]
-                    if not nbrs:
-                        continue
-                    px, py, pz = h_pos[i]
-                    for j, w in nbrs:
-                        dx = h_pos[j][0] - px
-                        dy = h_pos[j][1] - py
-                        dz = h_pos[j][2] - pz
-                        dist = math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-5
-                        same_c = hub_nodes[i].get("community") == hub_nodes[j].get("community")
-                        target_len = k_sep * (1.45 if same_c else 2.8)
-                        if dist > target_len:
-                            pull = (dist - target_len) * (0.12 if same_c else 0.04) * (0.7 + 0.14 * w)
-                            disp[i][0] += (dx / dist) * pull
-                            disp[i][1] += (dy / dist) * pull
-                            disp[i][2] += (dz / dist) * pull * 0.65
-
-                rep_radius = k_sep * 2.6
-                rep_rad_sq = rep_radius * rep_radius
-                stride = 1 if n_hubs <= 420 else max(1, n_hubs // 300)
-                for i in range(n_hubs):
-                    px, py, pz = h_pos[i]
-                    is_hero_i = hub_nodes[i].get("node_type") in ("bot", "person")
-                    for j in range(i + 1, n_hubs, stride):
-                        dx = px - h_pos[j][0]
-                        dy = py - h_pos[j][1]
-                        dz = pz - h_pos[j][2]
-                        d2 = dx * dx + dy * dy + dz * dz
-                        if d2 >= rep_rad_sq:
-                            continue
-                        dist = math.sqrt(d2) + 1e-4
-                        hero_boost = 1.38 if (is_hero_i and hub_nodes[j].get("node_type") in ("bot", "person")) else 1.0
-                        push = ((rep_radius - dist) / rep_radius) * k_sep * 0.68 * hero_boost
-                        ux, uy, uz = dx / dist, dy / dist, dz / dist
-                        disp[i][0] += ux * push * 1.15
-                        disp[i][1] += uy * push * 0.90
-                        disp[i][2] += uz * push * 0.45
-                        disp[j][0] -= ux * push * 1.15
-                        disp[j][1] -= uy * push * 0.90
-                        disp[j][2] -= uz * push * 0.45
-
-                for i in range(n_hubs):
-                    h_pos[i][0] += max(-0.09, min(0.09, disp[i][0] * lr))
-                    h_pos[i][1] += max(-0.08, min(0.08, disp[i][1] * lr))
-                    h_pos[i][2] += max(-0.06, min(0.06, disp[i][2] * lr))
-
-            for i, node in enumerate(hub_nodes):
-                node["x"] = round(h_pos[i][0], 4)
-                node["y"] = round(h_pos[i][1], 4)
-                node["z"] = round(h_pos[i][2], 4)
-
-        # Step 3: Barycentric Hub-and-Filament placement for memory/cue dust (luminous nebulae & bridges, NOT polka-dot discs!)
-        if dust_nodes:
-            hub_coords: dict[str, tuple[float, float, float]] = {
-                n["id"]: (float(n.get("x", 0.0)), float(n.get("y", 0.0)), float(n.get("z", 0.0)))
-                for n in hub_nodes
-            }
-            dust_links: dict[str, list[tuple[str, float]]] = defaultdict(list)
-            for e in edges:
-                src, dst = e["source"], e["target"]
-                w = min(4.0, float(e.get("weight") or 1.0))
-                if src in hub_ids and dst not in hub_ids:
-                    dust_links[dst].append((src, w))
-                elif dst in hub_ids and src not in hub_ids:
-                    dust_links[src].append((dst, w))
-
-            for idx, node in enumerate(dust_nodes):
-                nid = node["id"]
-                cid = int(node.get("community", 0))
-                cx, cy, cz = c_pos[cid_to_idx.get(cid, 0)]
-                rad = c_rad.get(cid, 0.28)
-                ux, uy, uz = _deterministic_unit_vec(nid)
-                ux2, uy2, uz2 = _deterministic_unit_vec(nid + ":g")
-                # Deterministic pseudo-Gaussian radial factor for soft organic cosmic nebula density
-                gauss_r = min(2.2, math.sqrt(-2.0 * math.log(max(0.04, (abs(ux2) + 0.04) * 0.92)))) * 0.45
-                linked = dust_links.get(nid)
-                if linked and len(linked) >= 2:
-                    # Multi-hub memory: form a curved starlight filament bridge between connected person/topic hubs!
-                    w_sum = 0.0
-                    bx = by = bz = 0.0
-                    h0 = hub_coords[linked[0][0]]
-                    h1 = hub_coords[linked[1][0]]
-                    for hid, w in linked[:5]:
-                        hx, hy, hz = hub_coords[hid]
-                        bx += hx * w
-                        by += hy * w
-                        bz += hz * w
-                        w_sum += w
-                    bx /= max(1e-5, w_sum)
-                    by /= max(1e-5, w_sum)
-                    bz /= max(1e-5, w_sum)
-                    # Gentle perpendicular filament bow + soft nebula thickness along the bridge
-                    seg_dx = h1[0] - h0[0]
-                    seg_dy = h1[1] - h0[1]
-                    seg_len = math.hypot(seg_dx, seg_dy) + 1e-4
-                    px_n, py_n = -seg_dy / seg_len, seg_dx / seg_len
-                    along = ux * min(0.18, seg_len * 0.30)
-                    perp = (uy * gauss_r) * min(0.12, max(0.035, seg_len * 0.22))
-                    node["x"] = round(bx + (seg_dx / seg_len) * along + px_n * perp, 4)
-                    node["y"] = round(by + (seg_dy / seg_len) * along + py_n * perp, 4)
-                    node["z"] = round(bz + uz * max(0.04, rad * 0.28) * gauss_r, 4)
-                elif linked:
-                    # Single-hub memory: soft radial Gaussian nebula halo orbiting its parent person/topic hub
-                    hx, hy, hz = hub_coords[linked[0][0]]
-                    sigma = max(0.055, min(0.24, rad * 0.52)) * (0.28 + gauss_r)
-                    ang = math.atan2(uy, ux) + uz2 * 0.8
-                    node["x"] = round(hx + math.cos(ang) * sigma * 1.12, 4)
-                    node["y"] = round(hy + math.sin(ang) * sigma * 0.90, 4)
-                    node["z"] = round(hz + uz * sigma * 0.55, 4)
-                else:
-                    # Unlinked memory: soft elliptical galactic veil around its community centroid
-                    ang = golden_angle * (idx + 1) + ux * 0.45
-                    r_veil = rad * (0.25 + 0.82 * math.sqrt(((idx * 37) % 97) / 97.0)) * (0.7 + 0.4 * gauss_r)
-                    node["x"] = round(cx + math.cos(ang) * r_veil * 1.18, 4)
-                    node["y"] = round(cy + math.sin(ang) * r_veil * 0.84, 4)
-                    node["z"] = round(cz + uz * rad * 0.38, 4)
-
-        # Step 4: Normalize final constellation cleanly into 16:9 widescreen [-1.36, 1.36] x [-0.84, 0.84] x [-0.54, 0.54]
-        n_total = len(nodes)
-        if n_total >= 2:
-            mx = sum(float(n.get("x", 0.0)) for n in nodes) / n_total
-            my = sum(float(n.get("y", 0.0)) for n in nodes) / n_total
-            mz = sum(float(n.get("z", 0.0)) for n in nodes) / n_total
-            max_x = max(abs(float(n.get("x", 0.0)) - mx) for n in nodes)
-            max_y = max(abs(float(n.get("y", 0.0)) - my) for n in nodes)
-            max_z = max(abs(float(n.get("z", 0.0)) - mz) for n in nodes)
-            # Preserve natural proportions while filling 16:9 widescreen cleanly (zero snowman column!)
-            scale_x = (1.36 / max_x) if max_x > 1e-5 else 1.0
-            scale_y = (0.84 / max_y) if max_y > 1e-5 else 1.0
-            # Keep aspect gentle (don't over-stretch tiny 2-node graphs!)
-            if n_total >= 12:
-                sx_eff = min(scale_x, scale_y * 1.65)
-                sy_eff = min(scale_y, scale_x * 0.85)
-            else:
-                uni = min(scale_x, scale_y)
-                sx_eff = sy_eff = uni
-            sz_eff = (0.54 / max_z) if max_z > 0.54 else 1.0
-            for node in nodes:
-                node["x"] = round((float(node.get("x", 0.0)) - mx) * sx_eff, 4)
-                node["y"] = round((float(node.get("y", 0.0)) - my) * sy_eff, 4)
-                node["z"] = round((float(node.get("z", 0.0)) - mz) * sz_eff, 4)
+        return layout_graph_spiral_constellations_3d(nodes=nodes, edges=edges, by_cid=by_cid)
 
     @staticmethod
     def _layout_ego_nodes(nodes: list[dict[str, Any]], center_ids: list[str]) -> None:
@@ -5211,9 +6489,12 @@ class AtlasService:
 
     @staticmethod
     def _detect_graph_communities(
-        nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        *,
+        community_meta: dict[int, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Summarize graph communities with clean post-layout centroids and Chinese titles."""
+        """Summarize graph communities with clean post-layout centroids, titles, and galaxy geometry."""
         if not nodes:
             return []
         if all("community" in n for n in nodes):
@@ -5223,6 +6504,7 @@ class AtlasService:
         else:
             by_cid = AtlasService._assign_graph_communities(nodes, edges)
 
+        c_meta_map = community_meta or {}
         communities: list[dict[str, Any]] = []
         for cid in sorted(by_cid.keys()):
             members = by_cid[cid]
@@ -5241,16 +6523,32 @@ class AtlasService:
             cx = sum(float(m.get("x", 0.0)) for m in members) / len(members)
             cy = sum(float(m.get("y", 0.0)) for m in members) / len(members)
             cz = sum(float(m.get("z", 0.0)) for m in members) / len(members)
-            communities.append(
-                {
-                    "id": cid,
-                    "label": " · ".join(title_parts) if title_parts else f"关系星群 #{cid + 1}",
-                    "count": len(members),
-                    "cx": round(cx, 4),
-                    "cy": round(cy, 4),
-                    "cz": round(cz, 4),
-                }
-            )
+            entry: dict[str, Any] = {
+                "id": cid,
+                "label": " · ".join(title_parts) if title_parts else f"关系星群 #{cid + 1}",
+                "count": len(members),
+                "cx": round(cx, 4),
+                "cy": round(cy, 4),
+                "cz": round(cz, 4),
+            }
+            gm = c_meta_map.get(cid)
+            if isinstance(gm, dict):
+                for key in (
+                    "morphology",
+                    "arm_count",
+                    "winding_k",
+                    "spiral_log_c",
+                    "core_radius",
+                    "disk_radius",
+                    "plane_u",
+                    "plane_v",
+                    "plane_normal",
+                    "spin_dir",
+                    "spin_speed",
+                ):
+                    if key in gm:
+                        entry[key] = gm[key]
+            communities.append(entry)
         return communities
 
     # ------------------------------------------------------------------
@@ -5393,12 +6691,10 @@ class AtlasService:
             q_centered = q_arr - mean
             q_proj = q_centered @ v_basis
 
-            px = float(q_proj[0] / (pca_scale[0] or 1.0)) if q_proj.shape[0] >= 1 else 0.0
-            py = float(q_proj[1] / (pca_scale[1] or 1.0)) if q_proj.shape[0] >= 2 else 0.0
-            pz = float(q_proj[2] / (pca_scale[2] or 1.0)) if q_proj.shape[0] >= 3 else 0.0
-            px = max(-1.35, min(1.35, px))
-            py = max(-1.35, min(1.35, py))
-            pz = max(-1.35, min(1.35, pz))
+            scaled_pca = _scale_pca_coords(q_proj, pca_scale)
+            px = float(scaled_pca[0])
+            py = float(scaled_pca[1])
+            pz = float(scaled_pca[2])
 
             # Score exact cosine similarity against vectors read-only
             conn, close_after = self._open_ro_conn()
@@ -5432,7 +6728,15 @@ class AtlasService:
 
                 scored_pairs.sort(key=lambda kv: (-kv[0], kv[1]))
                 top_pairs = scored_pairs[:top_k]
-                snippets = self._fetch_snippets_sync(conn, [mid for _, mid in top_pairs])
+                top_mids = [mid for _, mid in top_pairs]
+                snippets = self._fetch_snippets_sync(conn, top_mids)
+                route_meta = self._compute_probe_route_scores_sync(
+                    conn,
+                    query=query,
+                    memory_ids=top_mids,
+                    snippets=snippets,
+                    bot_id=bot_id,
+                )
             finally:
                 if close_after:
                     conn.close()
@@ -5458,11 +6762,29 @@ class AtlasService:
                 for rank, (sc, mid) in enumerate(top_pairs, start=1):
                     pos = id_to_pos[mid]
                     snip = snippets.get(mid) or {}
+                    rm = route_meta.get(mid) or {}
+                    vec_sc = round(max(0.0, min(1.0, float(sc))), 4)
+                    lex_sc = round(float(rm.get("lexical_score") or 0.0), 4)
+                    grp_sc = round(float(rm.get("graph_score") or 0.0), 4)
+                    pw_sc = round(float(rm.get("person_weight") or 0.0), 4)
+                    final_sc = round(float(sc), 4)
                     hits.append(
                         {
                             "rank": rank,
                             "memory_id": mid,
-                            "score": round(float(sc), 4),
+                            "score": final_sc,
+                            "vector_score": vec_sc,
+                            "lexical_score": lex_sc,
+                            "graph_score": grp_sc,
+                            "person_weight": pw_sc,
+                            "final_score": final_sc,
+                            "route_scores": {
+                                "vector_score": vec_sc,
+                                "lexical_score": lex_sc,
+                                "graph_score": grp_sc,
+                                "person_weight": pw_sc,
+                                "final_score": final_sc,
+                            },
                             "x": cols["x"][pos],
                             "y": cols["y"][pos],
                             "z": cols["z"][pos],
@@ -5504,6 +6826,169 @@ class AtlasService:
             vs_payload=vs_payload,
             fallback_reason=fallback_reason,
         )
+
+    def _compute_probe_route_scores_sync(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        query: str,
+        memory_ids: list[str],
+        snippets: dict[str, dict[str, Any]],
+        bot_id: str = "",
+    ) -> dict[str, dict[str, float]]:
+        """Read-only per-hit multi-route score signals (lexical, knowledge graph, person weight)."""
+        if not memory_ids:
+            return {}
+
+        q_lower = query.lower().strip()
+        tokens = [t.lower() for t in _extract_tokens(query)]
+        cjk_only = "".join(ch for ch in query if "\u4e00" <= ch <= "\u9fff")
+        for i in range(max(0, len(cjk_only) - 1)):
+            bg = cjk_only[i : i + 2]
+            if bg not in tokens:
+                tokens.append(bg)
+        if not tokens and q_lower:
+            tokens = [q_lower]
+
+        # 1. Lexical score from snippet + tags
+        lex_scores: dict[str, float] = {}
+        subj_by_mid: dict[str, str] = {}
+        subj_lookup_keys: set[str] = set()
+        for mid in memory_ids:
+            info = snippets.get(mid) or {}
+            text_part = str(info.get("raw_text") or info.get("snippet") or "")
+            raw_tags = info.get("tags") or ()
+            tags_str = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple)) else str(raw_tags)
+            hay = (text_part + " " + tags_str).lower()
+            sc = 0.0
+            if q_lower and q_lower in hay:
+                sc += 0.65
+            matched = sum(1 for tok in tokens if tok in hay)
+            if matched:
+                sc += 0.35 * (matched / max(1, len(tokens)))
+            lex_scores[mid] = round(max(0.0, min(1.0, sc)), 4)
+
+            sid = clean_text(info.get("subject_id"), 120)
+            if sid:
+                subj_by_mid[mid] = sid
+                subj_lookup_keys.add(sid)
+                if ":" in sid:
+                    tail = sid.rsplit(":", 1)[-1]
+                    if tail:
+                        subj_lookup_keys.add(tail)
+
+        # 2. Knowledge graph participation + query-matching connected entity/topic bonus
+        graph_scores: dict[str, float] = {}
+        if self._table_exists(conn, "knowledge_edges") and self._table_exists(conn, "knowledge_nodes"):
+            try:
+                mid_set = set(memory_ids)
+                marks = ",".join("?" for _ in memory_ids)
+                # Map memory node IDs that reference memory_ids via id or node_key
+                node_to_mid: dict[str, str] = {mid: mid for mid in memory_ids}
+                for row in conn.execute(
+                    f"SELECT id, node_key FROM knowledge_nodes WHERE id IN ({marks}) OR node_key IN ({marks})",
+                    memory_ids + memory_ids,
+                ):
+                    nid = str(row[0] or "")
+                    nkey = str(row[1] or "")
+                    if nid in mid_set:
+                        node_to_mid[nid] = nid
+                    elif nkey in mid_set:
+                        node_to_mid[nid] = nkey
+
+                edge_count_by_mid: Counter[str] = Counter()
+                nbr_nodes_by_mid: dict[str, set[str]] = defaultdict(set)
+                all_nbr_ids: set[str] = set()
+                node_keys = list(node_to_mid.keys())
+                n_marks = ",".join("?" for _ in node_keys)
+                for row in conn.execute(
+                    f"""
+                    SELECT source_node_id, target_node_id, source_memory_id
+                    FROM knowledge_edges
+                    WHERE source_memory_id IN ({marks})
+                       OR source_node_id IN ({n_marks})
+                       OR target_node_id IN ({n_marks})
+                    """,
+                    memory_ids + node_keys + node_keys,
+                ):
+                    s_id = str(row[0] or "")
+                    t_id = str(row[1] or "")
+                    sm_id = str(row[2] or "")
+                    matched_mids: set[str] = set()
+                    if sm_id in mid_set:
+                        matched_mids.add(sm_id)
+                    if s_id in node_to_mid:
+                        matched_mids.add(node_to_mid[s_id])
+                    if t_id in node_to_mid:
+                        matched_mids.add(node_to_mid[t_id])
+                    for mm in matched_mids:
+                        edge_count_by_mid[mm] += 1
+                        if s_id and s_id != mm:
+                            nbr_nodes_by_mid[mm].add(s_id)
+                            all_nbr_ids.add(s_id)
+                        if t_id and t_id != mm:
+                            nbr_nodes_by_mid[mm].add(t_id)
+                            all_nbr_ids.add(t_id)
+
+                matched_node_ids: set[str] = set()
+                if all_nbr_ids and (q_lower or tokens):
+                    nbr_list = list(all_nbr_ids)[:250]
+                    lbl_marks = ",".join("?" for _ in nbr_list)
+                    for row in conn.execute(
+                        f"SELECT id, label FROM knowledge_nodes WHERE id IN ({lbl_marks})",
+                        nbr_list,
+                    ):
+                        lbl = redact_sensitive_text(str(row[1] or "")).lower()
+                        if not lbl:
+                            continue
+                        if (q_lower and q_lower in lbl) or any(tok in lbl for tok in tokens):
+                            matched_node_ids.add(str(row[0] or ""))
+
+                for mid in memory_ids:
+                    ec = int(edge_count_by_mid.get(mid, 0))
+                    if ec <= 0:
+                        graph_scores[mid] = 0.0
+                        continue
+                    ent_hit = any(nid in matched_node_ids for nid in nbr_nodes_by_mid.get(mid, ()))
+                    g_val = 0.24 * math.log1p(ec) + (0.42 if ent_hit else 0.0)
+                    graph_scores[mid] = round(max(0.0, min(1.0, g_val)), 4)
+            except sqlite3.OperationalError:
+                pass
+
+        # 3. Normalized person weight [0.0, 1.0] from person_weights
+        pw_by_uid: dict[str, float] = {}
+        if subj_lookup_keys and self._table_exists(conn, "person_weights"):
+            try:
+                u_list = sorted(subj_lookup_keys)
+                u_marks = ",".join("?" for _ in u_list)
+                sql = f"SELECT user_id, MAX(weight) FROM person_weights WHERE user_id IN ({u_marks})"
+                params: list[Any] = list(u_list)
+                if bot_id:
+                    sql += " AND (bot_id = ? OR bot_id = '')"
+                    params.append(bot_id)
+                sql += " GROUP BY user_id"
+                for row in conn.execute(sql, params):
+                    uid = clean_text(row[0], 120)
+                    raw_w = float(row[1] or 0.0)
+                    if uid:
+                        pw_by_uid[uid] = round(max(0.0, min(1.0, raw_w / 100.0)), 4)
+            except sqlite3.OperationalError:
+                pass
+
+        out: dict[str, dict[str, float]] = {}
+        for mid in memory_ids:
+            sid = subj_by_mid.get(mid, "")
+            pw_val = 0.0
+            if sid:
+                pw_val = pw_by_uid.get(sid, 0.0)
+                if pw_val == 0.0 and ":" in sid:
+                    pw_val = pw_by_uid.get(sid.rsplit(":", 1)[-1], 0.0)
+            out[mid] = {
+                "lexical_score": lex_scores.get(mid, 0.0),
+                "graph_score": graph_scores.get(mid, 0.0),
+                "person_weight": pw_val,
+            }
+        return out
 
     def _probe_fts_fallback_sync(
         self,
@@ -5551,28 +7036,33 @@ class AtlasService:
             total_searched = 0
             for row in conn.execute(
                 f"""
-                SELECT id, content, tags, scope, memory_type, durability, importance, occurred_at
+                SELECT id, content, tags, scope, memory_type, durability, importance, occurred_at, subject_id
                 FROM memories
                 WHERE {' AND '.join(where)}
                 """,
                 params,
             ):
                 total_searched += 1
-                content = str(row["content"] or "")
-                hay = (content + " " + str(row["tags"] or "")).lower()
-                score = 0.0
+                content = redact_sensitive_text(str(row["content"] or ""))
+                raw_tags = redact_sensitive_text(str(row["tags"] or ""))
+                hay = (content + " " + raw_tags).lower()
+                raw_lex = 0.0
                 if q_lower in hay:
-                    score += 0.65
+                    raw_lex += 0.65
                 matched = sum(1 for tok in tokens if tok in hay)
                 if matched:
-                    score += 0.35 * (matched / max(1, len(tokens)))
-                if score > 0.0:
-                    score = min(0.99, score + 0.05 * float(row["importance"] or 0.3))
+                    raw_lex += 0.35 * (matched / max(1, len(tokens)))
+                if raw_lex > 0.0:
+                    score = min(0.99, raw_lex + 0.05 * float(row["importance"] or 0.3))
                     scored.append(
                         (
                             score,
                             {
                                 "id": str(row["id"]),
+                                "raw_text": content,
+                                "tags": raw_tags,
+                                "raw_lex": min(1.0, raw_lex),
+                                "subject_id": clean_text(row["subject_id"], 120),
                                 "snippet": clean_text(content, 140),
                                 "scope": clean_text(row["scope"], 40).lower(),
                                 "memory_type": clean_text(row["memory_type"], 60),
@@ -5581,12 +7071,21 @@ class AtlasService:
                             },
                         )
                     )
+
+            scored.sort(key=lambda kv: (-kv[0], kv[1]["id"]))
+            top_rows = scored[:top_k]
+            top_mids = [info["id"] for _sc, info in top_rows]
+            top_snip_map = {info["id"]: info for _sc, info in top_rows}
+            route_meta = self._compute_probe_route_scores_sync(
+                conn,
+                query=query,
+                memory_ids=top_mids,
+                snippets=top_snip_map,
+                bot_id=bot_id,
+            )
         finally:
             if close_after:
                 conn.close()
-
-        scored.sort(key=lambda kv: (-kv[0], kv[1]["id"]))
-        top_rows = scored[:top_k]
 
         hits: list[dict[str, Any]] = []
         pts: list[tuple[float, float, float, float]] = []
@@ -5599,11 +7098,29 @@ class AtlasService:
                 pts.append((x, y, z, sc))
             else:
                 x = y = z = px = py = pz = 0.0
+            rm = route_meta.get(mid) or {}
+            vec_sc = 0.0
+            lex_sc = round(max(0.0, min(1.0, float(info.get("raw_lex") or rm.get("lexical_score") or 0.0))), 4)
+            grp_sc = round(float(rm.get("graph_score") or 0.0), 4)
+            pw_sc = round(float(rm.get("person_weight") or 0.0), 4)
+            final_sc = round(float(sc), 4)
             hits.append(
                 {
                     "rank": rank,
                     "memory_id": mid,
-                    "score": round(float(sc), 4),
+                    "score": final_sc,
+                    "vector_score": vec_sc,
+                    "lexical_score": lex_sc,
+                    "graph_score": grp_sc,
+                    "person_weight": pw_sc,
+                    "final_score": final_sc,
+                    "route_scores": {
+                        "vector_score": vec_sc,
+                        "lexical_score": lex_sc,
+                        "graph_score": grp_sc,
+                        "person_weight": pw_sc,
+                        "final_score": final_sc,
+                    },
                     "x": x,
                     "y": y,
                     "z": z,
@@ -5674,16 +7191,92 @@ class AtlasService:
             }
         return out
 
-    async def get_preview(self, memory_ids: list[str]) -> dict[str, Any]:
-        bounded = [clean_text(mid, 120) for mid in memory_ids[:24] if clean_text(mid, 120)]
-        return await asyncio.to_thread(self._get_preview_sync, bounded)
+    @classmethod
+    def _fetch_edge_evidence_sync(
+        cls,
+        conn: sqlite3.Connection,
+        edge_ids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Lazy-fetch full edge evidence & source memory links on hover/click for compact graph clients."""
+        clean_ids = [clean_text(eid, 120) for eid in edge_ids if clean_text(eid, 120)]
+        if not clean_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        ke_ids = [eid for eid in clean_ids if not eid.startswith("re:")]
+        re_ids = [eid[3:] for eid in clean_ids if eid.startswith("re:") and len(eid) > 3]
 
-    def _get_preview_sync(self, memory_ids: list[str]) -> dict[str, Any]:
-        if not memory_ids:
+        if ke_ids and cls._table_exists(conn, "knowledge_edges"):
+            marks = ",".join("?" for _ in ke_ids)
+            for row in conn.execute(
+                f"""
+                SELECT id, source_node_id, target_node_id, relation_type, confidence, evidence, source_memory_id
+                FROM knowledge_edges
+                WHERE id IN ({marks})
+                """,
+                ke_ids,
+            ):
+                rel = clean_text(row["relation_type"], 80) or "related_to"
+                eid = str(row["id"])
+                out[eid] = {
+                    "id": eid,
+                    "source": str(row["source_node_id"]),
+                    "target": str(row["target_node_id"]),
+                    "relation_type": rel,
+                    "relation_label": _relation_label(rel),
+                    "confidence": round(float(row["confidence"] or 0.5), 3),
+                    "evidence": clean_text(redact_sensitive_text(row["evidence"]), 240),
+                    "source_memory_id": clean_text(row["source_memory_id"], 120),
+                }
+
+        if re_ids and cls._table_exists(conn, "relationship_edges"):
+            marks = ",".join("?" for _ in re_ids)
+            for row in conn.execute(
+                f"""
+                SELECT id, subject_id, object_id, relation_type, confidence, evidence, source_memory_id
+                FROM relationship_edges
+                WHERE id IN ({marks})
+                """,
+                re_ids,
+            ):
+                rel = clean_text(row["relation_type"], 80) or "related_to"
+                eid = f"re:{row['id']}"
+                out[eid] = {
+                    "id": eid,
+                    "source": str(row["subject_id"]),
+                    "target": str(row["object_id"]),
+                    "relation_type": rel,
+                    "relation_label": _relation_label(rel),
+                    "confidence": round(float(row["confidence"] or 0.6), 3),
+                    "evidence": clean_text(redact_sensitive_text(row["evidence"]), 240),
+                    "source_memory_id": clean_text(row["source_memory_id"], 120),
+                }
+        return out
+
+    async def get_preview(
+        self,
+        memory_ids: list[str],
+        *,
+        edge_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        bounded_mems = [clean_text(mid, 120) for mid in memory_ids[:24] if clean_text(mid, 120)]
+        bounded_edges = [clean_text(eid, 120) for eid in (edge_ids or ())[:48] if clean_text(eid, 120)]
+        return await asyncio.to_thread(self._get_preview_sync, bounded_mems, bounded_edges)
+
+    def _get_preview_sync(
+        self,
+        memory_ids: list[str],
+        edge_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_edges = list(edge_ids or ())
+        if not memory_ids and not clean_edges:
             return {"items": {}}
         conn, close_after = self._open_ro_conn()
         try:
-            return {"items": self._fetch_snippets_sync(conn, memory_ids)}
+            items = self._fetch_snippets_sync(conn, memory_ids) if memory_ids else {}
+            if not clean_edges:
+                return {"items": items}
+            edges = self._fetch_edge_evidence_sync(conn, clean_edges)
+            return {"items": items, "edges": edges}
         finally:
             if close_after:
                 conn.close()
@@ -5694,6 +7287,7 @@ class AtlasService:
             with self._mem_lock:
                 self._vector_mem.clear()
                 self._graph_mem.clear()
+                self._wire_mem.clear()
                 self._overview_counts_cache = None
             await asyncio.to_thread(self._sidecar.clear)
         vs = await self.get_vector_space(force_rebuild=True)

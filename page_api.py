@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import gzip
 import json
 import hashlib
 import inspect
@@ -19,17 +20,54 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from quart import jsonify, request, send_file
+try:
+    from starlette.responses import Response as StarletteResponse
+except Exception:  # pragma: no cover - optional outside FastAPI/Starlette hosts.
+    StarletteResponse = None
+
+try:
+    from quart import (
+        jsonify as _quart_jsonify,
+        request as _quart_request,
+        send_file as _quart_send_file,
+    )
+except ImportError:  # pragma: no cover - AstrBot 4.30+ FastAPI-only hosts without quart.
+    _quart_jsonify = None
+    _quart_request = None
+    _quart_send_file = None
 
 try:
     from quart import Response as QuartResponse
-except Exception:  # pragma: no cover - optional in stubbed quart test environments.
+except Exception:  # pragma: no cover - optional in stubbed or quart-free environments.
     QuartResponse = None
+
+_ORIGINAL_QUART_RESPONSE = QuartResponse
 
 try:
     from astrbot.api.web import request as astrbot_web_request
 except Exception:  # pragma: no cover - optional in isolated page tests.
     astrbot_web_request = None
+
+if _quart_jsonify is not None:
+    jsonify = _quart_jsonify
+else:
+    def jsonify(data: Any = None, **kwargs: Any):  # type: ignore[misc]
+        payload = data if data is not None else kwargs
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if StarletteResponse is not None:
+            return StarletteResponse(
+                content=raw,
+                status_code=200,
+                media_type="application/json; charset=utf-8",
+            )
+        return _RawBytesResponse(
+            raw,
+            status_code=200,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+        )
+
+request = _quart_request if _quart_request is not None else astrbot_web_request
+send_file = _quart_send_file
 
 from .core.astrbot_compat import logger
 from .core.atlas_service import AtlasService
@@ -86,6 +124,26 @@ from .companion_page_bridge import (
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
 PAGE_API_PREFIXES = (f"/{PLUGIN_NAME}/page",)
+HTTP_GZIP_MIN_BYTES = 16 * 1024
+
+
+class _RawBytesResponse:
+    """Fallback binary HTTP response wrapper when neither Starlette nor Quart is loaded."""
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.data = data
+        self.body = data
+        self.status_code = status_code
+        self.headers = dict(headers or {})
+
+    async def get_data(self) -> bytes:
+        return self.body
 
 # Windows 绝对路径（盘符或 UNC）：非 Windows 平台上必须显式拒绝，
 # 否则 Path() 会把它当成普通相对路径拼到当前目录下。
@@ -285,6 +343,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "perf_tier",
         "min_degree",
         "include_cues",
+        "compact",
         "truncated",
         "truncated_node_count",
         "truncated_edge_count",
@@ -292,6 +351,12 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "filtered_route_edges",
         "nodes",
         "edges",
+        "node_type_dict",
+        "scope_dict",
+        "band_dict",
+        "relation_dict",
+        "node_columns",
+        "edge_columns",
         "communities",
         "stats",
     ),
@@ -317,7 +382,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "hits",
         "total_searched",
     ),
-    "/atlas/preview": ("items",),
+    "/atlas/preview": ("items", "edges"),
     "/atlas/rebuild": (
         "rebuilt",
         "vector_count",
@@ -1012,6 +1077,13 @@ class PluginPageApi:
         self._unregistered = True
         self._csrf_tokens.clear()
         self._confirm_nonces.clear()
+        atlas_cached = getattr(self, "_atlas_service_cache", None)
+        if atlas_cached is not None:
+            self._atlas_service_cache = None
+            try:
+                atlas_cached[1].shutdown()
+            except Exception:
+                pass
         context = getattr(self.plugin, "context", None)
         removed = 0
         for path in list(getattr(self, "_registered_routes", [])):
@@ -1132,7 +1204,10 @@ class PluginPageApi:
 
     @staticmethod
     def _request_header(name: str) -> str:
-        headers = getattr(request, "headers", None)
+        try:
+            headers = getattr(request, "headers", None)
+        except RuntimeError:
+            return ""
         if headers is None:
             return ""
         try:
@@ -1156,7 +1231,10 @@ class PluginPageApi:
         测试与本地脚本的请求桩没有 headers 属性，按非浏览器上下文处理——
         CSRF 保护的是被浏览器自动带上凭据的请求，非浏览器客户端不属于这个面。
         """
-        headers = getattr(request, "headers", None)
+        try:
+            headers = getattr(request, "headers", None)
+        except RuntimeError:
+            return False
         if headers is None:
             return False
         for name in ("Origin", "Referer"):
@@ -4375,8 +4453,24 @@ class PluginPageApi:
         if known_revision is not None and known_revision < 0:
             known_revision = None
         known_policy = clean_text(request.args.get("known_policy", ""), 128)
+        accepts_gzip = self._client_accepts_gzip()
         try:
-            data = await self._atlas_service().get_vector_space(
+            atlas = self._atlas_service()
+            if accepts_gzip and known_revision is None:
+                wire_hit = await atlas.try_get_vector_space_wire_gzip(
+                    mode=mode,
+                    scope=scope,
+                    bot_id=bot_id,
+                    provider_id=provider_id,
+                    include_archived=include_archived,
+                    compact=compact,
+                )
+                if wire_hit is not None:
+                    gz_bytes, raw_size = wire_hit
+                    if raw_size > HTTP_GZIP_MIN_BYTES:
+                        return self._no_store(self._gzip_json_response(gz_bytes, cache_status="hit"))
+
+            data = await atlas.get_vector_space(
                 mode=mode,
                 scope=scope,
                 bot_id=bot_id,
@@ -4387,7 +4481,38 @@ class PluginPageApi:
                 allow_stale=allow_stale,
                 compact=compact,
             )
-            return self._no_store(self._ok(self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)))
+            declared = self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)
+            if accepts_gzip and not declared.get("not_modified"):
+                body = {"success": True, **declared}
+                raw_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(raw_bytes) > HTTP_GZIP_MIN_BYTES:
+                    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+                    if (
+                        not declared.get("is_stale")
+                        and not declared.get("revalidating")
+                        and declared.get("revision") is not None
+                    ):
+                        if declared.get("cache_hit"):
+                            cached_gz = gz_bytes
+                            cached_raw_size = len(raw_bytes)
+                        else:
+                            cached_body = dict(body, cache_hit=True)
+                            cached_raw = json.dumps(cached_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            cached_gz = gzip.compress(cached_raw, compresslevel=5)
+                            cached_raw_size = len(cached_raw)
+                        await atlas.put_vector_space_wire_gzip(
+                            mode=mode,
+                            scope=scope,
+                            bot_id=bot_id,
+                            provider_id=provider_id,
+                            include_archived=include_archived,
+                            compact=compact,
+                            revision=int(declared["revision"]),
+                            gz_bytes=cached_gz,
+                            raw_size=cached_raw_size,
+                        )
+                    return self._no_store(self._gzip_json_response(gz_bytes, cache_status="miss"))
+            return self._no_store(self._ok(declared))
         except MemoryStoreUnavailableError:
             return self._err("memory_store_unavailable", 503)
         except Exception as exc:
@@ -4403,6 +4528,7 @@ class PluginPageApi:
         min_degree = max(0, min(50, self._query_int("min_degree", 2)))
         include_cues = self._query_bool("include_cues", False)
         allow_stale = self._query_bool("allow_stale", True)
+        compact = self._query_bool("compact", False)
         raw_known_rev = request.args.get("known_revision")
         known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
         if known_revision is not None and known_revision < 0:
@@ -4410,22 +4536,84 @@ class PluginPageApi:
         known_policy = clean_text(request.args.get("known_policy", ""), 128)
         raw_max_nodes = request.args.get("max_nodes")
         raw_max_edges = request.args.get("max_edges")
-        max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
-        max_edges = self._int(raw_max_edges, 0) if raw_max_edges not in (None, "") else None
+        max_nodes = (
+            max(10, min(20000, self._int(raw_max_nodes, 0)))
+            if raw_max_nodes not in (None, "") and self._int(raw_max_nodes, 0) > 0
+            else None
+        )
+        max_edges = (
+            max(20, min(40000, self._int(raw_max_edges, 0)))
+            if raw_max_edges not in (None, "") and self._int(raw_max_edges, 0) > 0
+            else None
+        )
+        resolved_max_nodes = max_nodes if (max_nodes and max_nodes > 0) else None
+        resolved_max_edges = max_edges if (max_edges and max_edges > 0) else None
+        accepts_gzip = self._client_accepts_gzip()
         try:
-            data = await self._atlas_service().get_graph(
+            atlas = self._atlas_service()
+            if accepts_gzip and known_revision is None:
+                wire_hit = await atlas.try_get_graph_wire_gzip(
+                    tier=tier,
+                    scope=scope,
+                    bot_id=bot_id,
+                    min_degree=min_degree,
+                    include_cues=include_cues,
+                    max_nodes=resolved_max_nodes,
+                    max_edges=resolved_max_edges,
+                    compact=compact,
+                )
+                if wire_hit is not None:
+                    gz_bytes, raw_size = wire_hit
+                    if raw_size > HTTP_GZIP_MIN_BYTES:
+                        return self._no_store(self._gzip_json_response(gz_bytes, cache_status="hit"))
+
+            data = await atlas.get_graph(
                 tier=tier,
                 scope=scope,
                 bot_id=bot_id,
                 min_degree=min_degree,
                 include_cues=include_cues,
-                max_nodes=max_nodes if (max_nodes and max_nodes > 0) else None,
-                max_edges=max_edges if (max_edges and max_edges > 0) else None,
+                max_nodes=resolved_max_nodes,
+                max_edges=resolved_max_edges,
                 known_revision=known_revision,
                 known_policy=known_policy,
                 allow_stale=allow_stale,
+                compact=compact,
             )
-            return self._no_store(self._ok(self._declared_payload(data, ATLAS_GRAPH_FIELDS)))
+            declared = self._declared_payload(data, ATLAS_GRAPH_FIELDS)
+            if accepts_gzip and not declared.get("not_modified"):
+                body = {"success": True, **declared}
+                raw_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(raw_bytes) > HTTP_GZIP_MIN_BYTES:
+                    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+                    if (
+                        not declared.get("is_stale")
+                        and not declared.get("revalidating")
+                        and declared.get("revision") is not None
+                    ):
+                        if declared.get("cache_hit"):
+                            cached_gz = gz_bytes
+                            cached_raw_size = len(raw_bytes)
+                        else:
+                            cached_body = dict(body, cache_hit=True)
+                            cached_raw = json.dumps(cached_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            cached_gz = gzip.compress(cached_raw, compresslevel=5)
+                            cached_raw_size = len(cached_raw)
+                        await atlas.put_graph_wire_gzip(
+                            tier=tier,
+                            scope=scope,
+                            bot_id=bot_id,
+                            min_degree=min_degree,
+                            include_cues=include_cues,
+                            max_nodes=resolved_max_nodes,
+                            max_edges=resolved_max_edges,
+                            compact=compact,
+                            revision=int(declared["revision"]),
+                            gz_bytes=cached_gz,
+                            raw_size=cached_raw_size,
+                        )
+                    return self._no_store(self._gzip_json_response(gz_bytes, cache_status="miss"))
+            return self._no_store(self._ok(declared))
         except MemoryStoreUnavailableError:
             return self._err("memory_store_unavailable", 503)
         except Exception as exc:
@@ -4487,8 +4675,10 @@ class PluginPageApi:
     async def atlas_preview(self):
         raw_ids = clean_text(request.args.get("ids", ""), 2400)
         memory_ids = [clean_text(item, 120) for item in raw_ids.split(",") if clean_text(item, 120)][:24]
+        raw_edge_ids = clean_text(request.args.get("edge_ids", ""), 3200)
+        edge_ids = [clean_text(item, 120) for item in raw_edge_ids.split(",") if clean_text(item, 120)][:48]
         try:
-            data = await self._atlas_service().get_preview(memory_ids)
+            data = await self._atlas_service().get_preview(memory_ids, edge_ids=edge_ids or None)
             return self._no_store(self._ok(self._declared_payload(data, ATLAS_PREVIEW_FIELDS)))
         except MemoryStoreUnavailableError:
             return self._err("memory_store_unavailable", 503)
@@ -6773,17 +6963,77 @@ class PluginPageApi:
         )
         return self._ok({"data": result})
 
+    @classmethod
+    def _client_accepts_gzip(cls) -> bool:
+        raw = cls._request_header("Accept-Encoding")
+        if not raw:
+            return False
+        for part in raw.split(","):
+            tokens = [seg.strip().lower() for seg in part.split(";") if seg.strip()]
+            if not tokens:
+                continue
+            encoding = tokens[0]
+            if encoding not in {"gzip", "x-gzip"}:
+                continue
+            q_val = 1.0
+            for param in tokens[1:]:
+                if param.startswith("q="):
+                    try:
+                        q_val = float(param[2:])
+                    except ValueError:
+                        q_val = 0.0
+            if q_val > 0.0:
+                return True
+        return False
+
     @staticmethod
-    def _ok(data: dict[str, Any] | None = None):
+    def _gzip_json_response(gz_bytes: bytes, *, cache_status: str = ""):
+        """Return a gzip-compressed JSON response using Starlette first, honoring test patches on QuartResponse."""
+        headers = {
+            "Content-Encoding": "gzip",
+            "Vary": "Accept-Encoding",
+            "Content-Length": str(len(gz_bytes)),
+        }
+        if cache_status:
+            headers["X-Atlas-Wire-Cache"] = cache_status
+        if QuartResponse is not None and QuartResponse is not _ORIGINAL_QUART_RESPONSE:
+            response = QuartResponse(gz_bytes, status=200, mimetype="application/json")
+            response.headers["Content-Type"] = "application/json; charset=utf-8"
+            for k, v in headers.items():
+                response.headers[k] = v
+            return response
+        if StarletteResponse is not None:
+            return StarletteResponse(
+                content=gz_bytes,
+                status_code=200,
+                media_type="application/json; charset=utf-8",
+                headers=headers,
+            )
+        if QuartResponse is not None:
+            response = QuartResponse(gz_bytes, status=200, mimetype="application/json")
+            response.headers["Content-Type"] = "application/json; charset=utf-8"
+            for k, v in headers.items():
+                response.headers[k] = v
+            return response
+        fallback_headers = {"Content-Type": "application/json; charset=utf-8", **headers}
+        return _RawBytesResponse(gz_bytes, status_code=200, headers=fallback_headers)
+
+    @classmethod
+    def _ok(cls, data: dict[str, Any] | None = None):
         """单一响应信封：业务负载整体放在 `data` 键下。
 
         前端 `pages/记忆面板/app.js` 按 `data.data !== undefined ? data.data : data`
         解包，因此扁平端点（业务字段平铺在顶层）与包裹端点共用同一条解包规则；
         `result` 键不属于信封，不得再引入。
+        当客户端声明 `Accept-Encoding: gzip` 且响应体超过 16KB 时自动透明 gzip 压缩。
         """
         body = {"success": True}
         if data:
             body.update(data)
+        if cls._client_accepts_gzip():
+            raw_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(raw_bytes) > HTTP_GZIP_MIN_BYTES:
+                return cls._gzip_json_response(gzip.compress(raw_bytes, compresslevel=5))
         return jsonify(body)
 
     @staticmethod
