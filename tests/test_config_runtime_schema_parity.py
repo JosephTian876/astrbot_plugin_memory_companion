@@ -164,7 +164,6 @@ class RuntimeConfigSchemaParityTests(unittest.TestCase):
             "retrieval.temporal_llm_provider_id": "",
             "retrieval_advanced.embedding_failure_cooldown_threshold": 2,
             "retrieval_advanced.embedding_failure_cooldown_seconds": 30.0,
-            "retrieval_advanced.short_message_embedding_cache_ttl_seconds": 600.0,
             "conversation_memory.observe_inline_timeout_seconds": 0.04,
         }
         for full_key, expected_default in expected_defaults.items():
