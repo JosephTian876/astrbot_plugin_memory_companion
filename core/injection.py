@@ -525,7 +525,7 @@ class InjectionComposer:
             ]
         )
         closing_lines = ["</inner_memory_hints>", "", "</memory_companion_context>"]
-        minimum_memory_reserve = 140 if results else 0
+        minimum_memory_reserve = 280 if results else 0
         has_dynamic_fact_section = False
 
         if core_memories:
