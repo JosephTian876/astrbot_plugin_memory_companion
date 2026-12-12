@@ -864,16 +864,16 @@ class MemorySummarizer:
         """
         p1_rules = self._p1_prompt_rules(is_group=is_group, has_injected_memories=has_injected_memories)
         p1_fields = self._p1_schema_fields(is_group=is_group, has_injected_memories=has_injected_memories)
-        participant_rule = '\n  "participants": ["参与者昵称1", "参与者昵称2"],' if is_group else ""
+        participant_rule = '\n  "participants": ["仅群聊填写参与者锚点（如 [P1]）或具体昵称，私聊留空数组"],' if is_group else ""
         bot_self_fact_field = (
             '\n  "bot_self_facts": [{"event_id": "Bot 回复事件 ID", "fact": "Bot 明确说过的自身事实", "kind": "schedule|commitment|action"}],'
             if is_group
             else ""
         )
         bot_self_fact_rule = (
-            "17. 仅群聊可填写 bot_self_facts。每项必须引用 event_type=bot_response 的 event_id，"
-            "并且 fact 只能复述该条 Bot 回复中明确说出的自身日程、承诺或已做行为；"
-            "群成员替 Bot 转述、猜测或要求的内容一律不能填写。没有就输出空数组。\n"
+            "18b. 仅群聊可填写 bot_self_facts（私聊留空数组）。每项必须引用 event_type=bot_response 的 event_id，"
+            "且 fact 只能如实摘记该条 Bot 回复中亲口说出的自身日程、承诺或已做行为；"
+            "群友替 Bot 转述、起哄猜测或单方面要求的内容一律不填。没有就输出空数组。\n"
             if is_group
             else ""
         )
@@ -908,7 +908,8 @@ class MemorySummarizer:
             "refs 只填写直接支持该事实的真实 event_id；evidence 是短引文数组，每项包含 ref 和 quote，quote 必须逐字摘自对应消息，"
             "只保留足以核对该事实的最短片段，不要复制整条聊天。没有直接证据的内容不要输出。\n"
             "若重要事件由一问一答共同说明，保留回答中的具体信息及其来源；问题只能证明问过，不能替代答案。相似话题和后来的复述不是独立证据。\n"
-            "6. 必须使用消息前缀里的具体昵称或稳定 ID，禁止用“用户、某用户、某人、有人、群成员、对方、unknown”替代。\n"
+            "6. 指代人物必须精确到人，禁止用“用户、某用户、某人、有人、群成员、对方、unknown”含糊替代；"
+            "群聊提供 <participant_directory> 与 speaker_anchor（[P1]、[P2]、[BOT]）时，结构化身份字段（assertions[*].subject、key_facts[*].subject_ids、participants）优先直接填写 [P1]/[P2] 锚点，彻底杜绝同名昵称张冠李戴。\n"
             f"7. 每条消息的 time 字段都是 {timezone_name()} 本地绝对时间；总结时必须按各条消息自己的 time 判断上午/中午/晚上，不能只按总结触发时间判断。\n"
             "time 首先表示消息记录时间；消息可能在追问或回忆更早的事，事情的实际日期须由原文和明确的时间锚点支持，无法确定时保留未知。\n"
             "8. 长期记忆正文、canonical_summary 和 key_facts 禁止使用“今天、昨天、明天、今晚、昨晚、刚才、现在”等相对时间词；必须写成“YYYY-MM-DD 中午/晚上”这类绝对日期表达。\n"
@@ -955,14 +956,14 @@ class MemorySummarizer:
             "不确定归哪类时选最接近的一类，不要自创新词；\n"
             "- polarity 必须是 positive 或 negative，且与原文完全一致，原文没有说的一律不许补；\n"
             "- durability 区分 stable（长期成立）和 situational（临时或只在本窗口成立），只有 stable 会进入长期断言库；\n"
-            "- subject 必须使用直接陈述者的稳定 subject_id；群聊逐个核对说话者，不要把别人的事实归到本轮触发总结的用户。\n"
+            "- subject 必须填写直接陈述者的稳定标识（群聊有 speaker_anchor 时优先填 [P1]/[P2]，否则填 speaker_id）；群聊逐条核对说话人，绝不把甲说的事记到乙或本轮触发者头上。\n"
             "- 必须区分发言者本人的真实事实、第三方转述、双方明确临时起意演的小剧场或念作品台词、尚未落地的打算、以及已完成的行为。"
             "平时的日常陪伴与自然交谈都属于真实生活相处，只有对话中双方明确在即兴演情景小剧场、模仿他人或对作品台词时才归入小剧场台词。"
             "第三方转述、小剧场台词与未经完成确认的计划留在摘要；临时状态标 situational，不要改写成 stable。\n"
             "- 每条断言只判断直接支持该事实的分句；同一条消息的其他临时状态、计划和否定不应改变这条事实。"
             "住址用 residence，希望被怎样称呼用 preferred_address，不要混合两者；"
             "缺少归属或持续性的证据时留在摘要。\n"
-            "- refs 必须列出直接支持它的 event_id，没有直接证据就不要输出这一项；\n"
+            "- refs 必须列出直接支持它的 event_id，没有直接证据就不要输出这一项；当 predicate=relation（人物关系）时，必须有本批 key_facts 中的明确事实支撑（非受限 Schema 模式下可附 relation_support_indices 指向对应 key_facts 的 0 起始下标），无直接事实支撑的推测关系一律丢弃；\n"
             "- 同一件事的不同属性或不同有效时间不要互相覆盖（家庭地址与公司地址、过去计划与已经完成），要分别写成独立项；"
             "同一属性改了口（原来住上海、现在住北京）写成同一条的新值，系统会自动接上修订关系；\n"
             "- 宁可少提炼。把「他一累就咬后槽牙」「他生气时会先沉默三秒」「他母亲的忌日是每年十一月三号」"
@@ -1049,7 +1050,7 @@ class MemorySummarizer:
             _a_map, _s_map, dir_lines = self.build_group_participant_anchors(rows)
             if dir_lines:
                 participant_directory_block = (
-                    '<participant_directory note="同昵称群成员按锚点区分，禁止混淆不同ID">\n'
+                    '<participant_directory note="群成员唯一身份锚点表：结构化字段 subject / subject_ids / participants 请填 [P1]/[P2]，严禁把同名不同ID的成员混为一人">\n'
                     + "\n".join(dir_lines)
                     + "\n</participant_directory>\n"
                 )
