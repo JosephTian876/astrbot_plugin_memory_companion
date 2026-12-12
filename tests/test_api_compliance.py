@@ -45,10 +45,15 @@ EXPECTED_TOOL_PARAMS = {
     },
     "memory_companion_core_memory": {
         "action", "label", "content", "kind", "priority", "enabled",
+        "valid_from", "valid_to",
     },
     "memory_companion_person_weight": {
         "action", "weight", "label", "address", "note", "rationale",
         "user_explicitly_requested",
+    },
+    "memory_companion_people": {
+        "action", "query", "user_id", "role", "filter", "sort",
+        "limit", "offset", "fresh",
     },
     "memory_companion_note": {"action", "title", "content", "query", "limit", "memory_id"},
 }

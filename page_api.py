@@ -465,7 +465,9 @@ from .core.chat_import_upload import (
 from .core.coordination_status import build_coordination_status, project_p6_status
 from .core.structured_llm import (
     DEFAULT_CAPABILITY_CACHE,
+    DEFAULT_SUMMARY_THINKING_MODE,
     normalize_structured_output_mode,
+    normalize_thinking_mode,
     tier_label_zh,
 )
 from .core.write_gates import normalize_write_gate_engine
@@ -672,6 +674,31 @@ UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
         "慢盘兼容",
         "0跟随档位",
         "自动预算",
+    ),
+    "memory_summary.thinking_mode": (
+        "思考模式",
+        "低思考",
+        "省流思考",
+        "总结思考强度",
+        "reasoning",
+        "reasoning_effort",
+        "thinking_mode",
+    ),
+    "memory_summary.group_coalesce_quiet_seconds": (
+        "群聊合批",
+        "批量总结",
+        "合批等待",
+        "活跃群静默合批",
+        "group_coalesce",
+        "group_coalesce_quiet_seconds",
+    ),
+    "memory_summary.group_coalesce_max_wait_seconds": (
+        "群聊合批",
+        "批量总结",
+        "合批等待",
+        "合批最长等待",
+        "group_coalesce",
+        "group_coalesce_max_wait_seconds",
     ),
 }
 
@@ -2960,6 +2987,8 @@ class PluginPageApi:
         for key, val in (items_obj or {}).items():
             if not isinstance(val, dict):
                 continue
+            if val.get("invisible") is True:
+                continue
             rel = f"{prefix}.{key}" if prefix else str(key)
             if val.get("type") == "object" and isinstance(val.get("items"), dict):
                 leaves.extend(cls._walk_schema_leaves_with_depth(val["items"], rel, depth + 1))
@@ -2985,6 +3014,8 @@ class PluginPageApi:
         shadow_leaves: list[tuple[str, str, str, dict[str, Any], int]] = []
         for mod_id, mod_schema in schema.items():
             if not isinstance(mod_schema, dict):
+                continue
+            if mod_schema.get("invisible") is True:
                 continue
             mod_label = UI_SEARCH_MODULE_LABELS.get(mod_id) or clean_text(mod_schema.get("description"), 80) or mod_id
             mod_hint = clean_text(mod_schema.get("hint") or mod_schema.get("description"), 220)
@@ -5368,6 +5399,8 @@ class PluginPageApi:
             "priority": priority,
             "enabled": metadata.get("core_enabled", True) is True,
             "revision": revision,
+            "valid_from": clean_text(record.valid_from, 80),
+            "valid_to": clean_text(record.valid_to, 80),
             "updated_at": clean_text(record.updated_at, 80),
         }
 
@@ -7055,6 +7088,10 @@ class PluginPageApi:
                     "structured_output_mode": normalize_structured_output_mode(
                         config.get("memory_summary.structured_output_mode", "auto")
                     ),
+                    "thinking_mode": normalize_thinking_mode(
+                        config.get("memory_summary.thinking_mode", DEFAULT_SUMMARY_THINKING_MODE),
+                        default=DEFAULT_SUMMARY_THINKING_MODE,
+                    ),
                 },
                 "memory_capture": {
                     "write_gate_engine": normalize_write_gate_engine(
@@ -7393,6 +7430,11 @@ class PluginPageApi:
             if "structured_output_mode" in target:
                 target["structured_output_mode"] = normalize_structured_output_mode(
                     target.get("structured_output_mode")
+                )
+            if "thinking_mode" in target:
+                target["thinking_mode"] = normalize_thinking_mode(
+                    target.get("thinking_mode"),
+                    default=DEFAULT_SUMMARY_THINKING_MODE,
                 )
         if module == "memory_capture":
             if "write_gate_engine" in target:

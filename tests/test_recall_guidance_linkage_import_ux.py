@@ -19,7 +19,7 @@ from core.injection import InjectionComposer
 from core.migration_livingmemory import LivingMemoryMigrator
 from core.models import EntityRef, MemoryRecord, SearchResult, SessionContext, json_dumps
 from core.operations import PortableMemoryArchive
-from core.service import _RECALL_STATIC_GUIDANCE
+from core.service import _RECALL_STATIC_GUIDANCE, _recall_static_guidance
 from core.source_query import source_visible
 from core.store import MemoryStore
 from core.visibility import VisibilityPolicy
@@ -123,8 +123,13 @@ def test_humanized_no_recall_hint_is_suppressed_when_recall_tools_available():
 
 def test_static_recall_guidance_is_compact_and_covers_routing_rules():
     assert len(_RECALL_STATIC_GUIDANCE) < 340
-    for token in ("先查后认忘", "recall", "sources", "range_batch", "events", "0命中"):
+    for token in ("先查后认忘", "recall", "sources", "sources(range)", "events", "0命中"):
         assert token in _RECALL_STATIC_GUIDANCE
+    assert "range_batch" not in _RECALL_STATIC_GUIDANCE
+    v2_guidance = _recall_static_guidance(range_batch_enabled=True)
+    assert len(v2_guidance) < 340
+    for token in ("先查后认忘", "recall", "sources", "range_batch", "events", "0命中"):
+        assert token in v2_guidance
 
 
 def test_recall_tools_available_for_request_tracks_mounted_tools(service, ctx):
@@ -460,11 +465,13 @@ async def test_companion_linkage_query_recalls_core_topic_and_continuity_with_is
         assert "mem_other_persona" not in ids
         assert "mem_other_user" not in ids
 
-        # 2) Empty query: skips search_context_slots and falls back to occurred_at DESC.
+        # 2) Empty query: skips search_context_slots while still returning pinned <core_memory> + recent continuity.
         search_calls.clear()
         no_query = await linkage._read({"query": "", "limit": 3, "max_chars": 4000})
         assert search_calls == []
-        assert [item["id"] for item in no_query["items"]] == ["mem_recent_5", "mem_recent_4", "mem_recent_3"]
+        assert [item["id"] for item in no_query["items"]] == ["mem_core", "mem_recent_5", "mem_recent_4"]
+        assert "<core_memory>" in no_query["items"][0]["content"]
+        assert "</core_memory>" in no_query["items"][0]["content"]
 
         # 3) Timeout in search_context_slots gracefully falls back to recent authorized memories.
         async def slow_search(*_args, **_kwargs):

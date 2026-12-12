@@ -216,6 +216,19 @@
       "response_format",
     ],
     [
+      "总结思考强度",
+      "思考强度",
+      "思考模式",
+      "推理思考",
+      "智能省流",
+      "跟随模型提供商设置",
+      "thinking_mode",
+      "reasoning_effort",
+      "inherit",
+      "smart",
+      "minimal",
+    ],
+    [
       "写入与伤痕智能门控引擎",
       "写入门控",
       "伤痕门控",
@@ -765,6 +778,33 @@
       "撤销认领",
       "livingmemory认领",
       "livingmemory-orphans",
+    ],
+    [
+      "总结思考强度",
+      "思考模式",
+      "低思考",
+      "低档思考",
+      "省流思考",
+      "关闭思考",
+      "推理思考",
+      "思考强度",
+      "reasoning",
+      "reasoning_effort",
+      "thinking_mode",
+    ],
+    [
+      "群聊合批",
+      "批量总结",
+      "合批等待",
+      "静默合批",
+      "动态合批",
+      "活跃群合批",
+      "活跃群静默合批",
+      "合批最长等待",
+      "防碎裂总结",
+      "group_coalesce",
+      "group_coalesce_quiet_seconds",
+      "group_coalesce_max_wait_seconds",
     ],
   ];
 
@@ -1986,6 +2026,10 @@
 
   // 字段级规范别名表（legacy.html 与 people.html 共享，确保 UI 卡片文案、俗称与底层配置键双向命中）
   const PANEL_FIELD_ALIASES = Object.freeze({
+    "persona_memory.group_regulars_enabled": ["群聊熟人锚点", "群熟人", "常见熟人", "群聊熟人", "group_regulars"],
+    "persona_memory.group_regulars_limit": ["群聊熟人展示人数", "群熟人人数", "熟人上限", "group_regulars_limit"],
+    "persona_memory.group_regulars_max_chars": ["群聊熟人锚点字数上限", "群熟人字数", "group_regulars_max_chars"],
+    "memory_tools.enable_people_tool": ["群成员与熟人查询工具", "群成员查询", "群熟人工具", "memory_companion_people"],
     "retrieval.mode": ["自动（有重排模型时自动启用）", "基础检索（语义 + 关键词）", "强制重排"],
     "memory_capture.proposal_mode": ["混合模式（推荐）", "阶段总结优先", "仅显式记住"],
     "context_orchestration.query_mode": ["按当前消息检索", "带保护的陪伴协同", "陪伴上下文增强"],
@@ -2091,6 +2135,48 @@
       "语义召回门控超时（秒）",
       "门控超时",
       "召回门控超时",
+    ],
+    "memory_summary.thinking_mode": [
+      "总结思考强度",
+      "思考模式",
+      "低思考",
+      "低档思考",
+      "省流思考",
+      "关闭思考",
+      "推理思考",
+      "思考强度",
+      "reasoning",
+      "reasoning_effort",
+      "thinking_mode",
+      "低档思考（推荐，兼顾质量与省流）",
+      "关闭思考（最低延迟）",
+      "沿用模型默认配置",
+    ],
+    "memory_summary.group_coalesce_quiet_seconds": [
+      "活跃群静默合批等待",
+      "活跃群静默合批",
+      "群聊合批",
+      "批量总结",
+      "合批等待",
+      "静默合批",
+      "动态合批",
+      "活跃群合批",
+      "防碎裂总结",
+      "group_coalesce",
+      "group_coalesce_quiet_seconds",
+    ],
+    "memory_summary.group_coalesce_max_wait_seconds": [
+      "活跃群合批最长等待",
+      "合批最长等待",
+      "群聊合批",
+      "批量总结",
+      "合批等待",
+      "静默合批",
+      "动态合批",
+      "活跃群合批",
+      "防碎裂总结",
+      "group_coalesce",
+      "group_coalesce_max_wait_seconds",
     ],
   });
 
@@ -2908,6 +2994,10 @@
         "安全归档",
         "meta_narrative",
         "meta_narrative_pollution",
+        "人物关联",
+        "人物-群聊记忆关联",
+        "群聊记忆回溯",
+        "分量新鲜度",
         "person_links_and_weight_freshness",
         "ooc",
         "fcx",
@@ -3727,6 +3817,7 @@
       const key = keys[i];
       const item = itemsObj[key];
       if (!item || typeof item !== "object") continue;
+      if (item.invisible === true) continue;
       const relKey = relPrefix ? relPrefix + "." + key : key;
       if (item.type === "object" && item.items && typeof item.items === "object") {
         collectSchemaLeafItems(item.items, relKey, out);
@@ -3764,6 +3855,7 @@
     for (let m = 0; m < moduleIds.length; m += 1) {
       const moduleId = moduleIds[m];
       const modSchema = schema[moduleId] || {};
+      if (modSchema.invisible === true) continue;
       const modLabel = resolvePanelModuleLabel(moduleId, modSchema, moduleLabels);
       const rawHint = String(modSchema.hint || "").trim();
       const rawDesc = String(modSchema.description || "").trim();

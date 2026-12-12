@@ -2640,6 +2640,8 @@ class MemoryStore(SummaryBatchStore):
                     ON memory_person_links(bot_id, link_role, user_id);
                 CREATE INDEX IF NOT EXISTS idx_mpl_memory
                     ON memory_person_links(memory_id);
+                CREATE INDEX IF NOT EXISTS idx_mpl_bot_group_user
+                    ON memory_person_links(bot_id, group_id, user_id, occurred_at DESC);
 
                 -- 单人维度的共享群聊记忆解绑/屏蔽记录：忘掉某条共享群聊记忆时只解绑该人，
                 -- 绝不删除其他群友共享的群聊摘要本体，也防止后续回溯重新挂回。
@@ -11839,10 +11841,13 @@ class MemoryStore(SummaryBatchStore):
             ]
             merged_aliases = list(dict.fromkeys(old_aliases + aliases))
             merged_profile = json_loads(old["profile"], {})
-            merged_profile.update(profile)
+            if not isinstance(merged_profile, dict):
+                merged_profile = {}
+            self._merge_identity_profile_fields(merged_profile, profile, now=now)
         else:
             merged_aliases = list(dict.fromkeys(aliases))
-            merged_profile = profile
+            merged_profile = {}
+            self._merge_identity_profile_fields(merged_profile, profile, now=now)
         self._conn.execute(
             """
             INSERT INTO identities(
@@ -11876,6 +11881,76 @@ class MemoryStore(SummaryBatchStore):
             ),
         )
         return row_id
+
+    @staticmethod
+    def _merge_identity_profile_fields(
+        target: dict[str, Any],
+        incoming: dict[str, Any],
+        *,
+        now: str,
+    ) -> None:
+        """Merge identity profile while deep-merging per-group cards/aliases safely."""
+        if not isinstance(incoming, dict):
+            return
+        for key, value in incoming.items():
+            if key == "group_names":
+                if not isinstance(value, dict):
+                    continue
+                existing_groups = target.get("group_names")
+                merged_groups = dict(existing_groups) if isinstance(existing_groups, dict) else {}
+                for raw_gid, raw_entry in value.items():
+                    gid = clean_text(raw_gid, 120)
+                    if not gid:
+                        continue
+                    if isinstance(raw_entry, dict):
+                        gname = sanitize_display_name(raw_entry.get("name"), 80)
+                        updated = clean_text(raw_entry.get("updated_at"), 80) or now
+                    else:
+                        gname = sanitize_display_name(raw_entry, 80)
+                        updated = now
+                    if gname:
+                        merged_groups[gid] = {"name": gname, "updated_at": updated}
+                if len(merged_groups) > 64:
+                    ordered = sorted(
+                        merged_groups.items(),
+                        key=lambda item: clean_text(
+                            item[1].get("updated_at") if isinstance(item[1], dict) else "", 80
+                        ),
+                        reverse=True,
+                    )[:64]
+                    merged_groups = dict(ordered)
+                target["group_names"] = merged_groups
+            elif key == "group_aliases":
+                if not isinstance(value, dict):
+                    continue
+                existing_ga = target.get("group_aliases")
+                merged_ga = dict(existing_ga) if isinstance(existing_ga, dict) else {}
+                for raw_gid, raw_names in value.items():
+                    gid = clean_text(raw_gid, 120)
+                    if not gid or not isinstance(raw_names, (list, tuple)):
+                        continue
+                    prev_list = merged_ga.get(gid)
+                    combined: list[str] = [
+                        cleaned
+                        for item in (prev_list if isinstance(prev_list, list) else [])
+                        if (cleaned := sanitize_display_name(item, 80))
+                    ]
+                    for item in raw_names:
+                        cleaned = sanitize_display_name(item, 80)
+                        if cleaned and cleaned not in combined:
+                            combined.append(cleaned)
+                    if combined:
+                        merged_ga[gid] = combined[-8:]
+                if len(merged_ga) > 64:
+                    keep_keys = list(merged_ga.keys())[-64:]
+                    merged_ga = {k: merged_ga[k] for k in keep_keys}
+                target["group_aliases"] = merged_ga
+            elif key == "platform_nickname":
+                cleaned_nick = sanitize_display_name(value, 80)
+                if cleaned_nick:
+                    target["platform_nickname"] = cleaned_nick
+            else:
+                target[key] = value
 
     def _upsert_identity_sync(
         self,
@@ -12806,6 +12881,95 @@ class MemoryStore(SummaryBatchStore):
             self._person_weight_sync, user_id, platform, bot_id, max_age_seconds
         )
 
+    @staticmethod
+    def _canonical_weight_platform(platform: str = "") -> str:
+        from .scope_envelope import normalize_platform_family
+
+        return normalize_platform_family(clean_text(platform, 40))
+
+    @classmethod
+    def _person_weight_platform_match_values(cls, platform: str = "") -> tuple[str, ...]:
+        from .visibility import _platform_family_sql_values
+
+        cleaned = clean_text(platform, 40)
+        if not cleaned:
+            return ()
+        return _platform_family_sql_values(cleaned)
+
+    def _person_weight_family_rows_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> list[dict[str, Any]]:
+        match_values = self._person_weight_platform_match_values(platform)
+        if match_values:
+            placeholders = ",".join("?" for _ in match_values)
+            rows = conn.execute(
+                f"SELECT * FROM person_weights WHERE bot_id=? AND user_id=? AND platform IN ({placeholders})",
+                [bot_id, user_id, *match_values],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM person_weights WHERE bot_id=? AND user_id=?",
+                (bot_id, user_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @classmethod
+    def _select_best_person_weight_row(
+        cls,
+        rows: list[dict[str, Any]],
+        *,
+        canonical_platform: str = "",
+        raw_platform: str = "",
+    ) -> dict[str, Any] | None:
+        if not rows:
+            return None
+        canon_cf = canonical_platform.casefold()
+        raw_cf = clean_text(raw_platform, 40).casefold()
+
+        def _row_mem_count(item: dict[str, Any]) -> int:
+            comps = json_loads(item.get("components"), {})
+            if isinstance(comps, dict):
+                try:
+                    return max(0, int(comps.get("memory_count") or 0))
+                except (TypeError, ValueError):
+                    return 0
+            return 0
+
+        def _manual_rank(item: dict[str, Any]) -> tuple[int, int, int, str]:
+            r_plat = clean_text(item.get("platform"), 40)
+            r_plat_cf = r_plat.casefold()
+            r_family = cls._canonical_weight_platform(r_plat)
+            same_family = 1 if (canon_cf and r_family == canon_cf) else 0
+            exact_plat = 2 if (canon_cf and r_plat_cf == canon_cf) else (1 if (raw_cf and r_plat_cf == raw_cf) else 0)
+            non_empty_plat = 1 if r_plat_cf else 0
+            return (same_family, exact_plat, non_empty_plat, clean_text(item.get("updated_at"), 80))
+
+        manual_rows = [item for item in rows if cls._is_manual_person_weight_row(item)]
+        if manual_rows:
+            return max(manual_rows, key=_manual_rank)
+
+        def _auto_rank(item: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
+            r_plat = clean_text(item.get("platform"), 40)
+            r_plat_cf = r_plat.casefold()
+            r_family = cls._canonical_weight_platform(r_plat)
+            weight = clamp_weight(item.get("weight"))
+            mem_cnt = _row_mem_count(item)
+            has_evidence = 1 if (mem_cnt > 0 or weight > 0) else 0
+            # When caller asks for a specific platform family (e.g. telegram or qq),
+            # prefer rows belonging to that concrete family over unattributed "" rows
+            # so a wildcard "" row from another platform never leaks into telegram,
+            # while all aliases inside the same family (aiocqhttp/onebot_qq/qq) compete equally by weight.
+            same_family = 1 if (canon_cf and r_family == canon_cf) else 0
+            exact_canon = 1 if (canon_cf and r_plat_cf == canon_cf) else 0
+            return (has_evidence, same_family, weight, mem_cnt, exact_canon, clean_text(item.get("updated_at"), 80))
+
+        return max(rows, key=_auto_rank)
+
     def _person_weight_sync(
         self,
         user_id: str,
@@ -12814,7 +12978,8 @@ class MemoryStore(SummaryBatchStore):
         max_age_seconds: int | None = None,
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
-        platform = clean_text(platform, 40)
+        raw_platform = clean_text(platform, 40)
+        canon_platform = self._canonical_weight_platform(raw_platform)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
             return self._empty_person_weight("")
@@ -12824,23 +12989,32 @@ class MemoryStore(SummaryBatchStore):
             else max(0, int(max_age_seconds))
         )
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM person_weights WHERE bot_id=? AND platform=? AND user_id=?",
-                (bot_id, platform, user_id),
-            ).fetchone()
-        if row is not None:
-            current = dict(row)
-            if self._person_weight_is_fresh(current, max_age):
-                return self._person_weight_to_dict(current)
-        refreshed = self._refresh_person_weight_sync(user_id, platform, bot_id)
+            family_rows = self._person_weight_family_rows_locked(
+                self._conn,
+                user_id=user_id,
+                platform=raw_platform,
+                bot_id=bot_id,
+            )
+        best_existing = self._select_best_person_weight_row(
+            family_rows,
+            canonical_platform=canon_platform,
+            raw_platform=raw_platform,
+        )
+        if best_existing is not None:
+            if self._is_manual_person_weight_row(best_existing):
+                return self._person_weight_to_dict(best_existing)
+            if self._person_weight_is_fresh(best_existing, max_age):
+                return self._person_weight_to_dict(best_existing)
+        refreshed = self._refresh_person_weight_sync(user_id, canon_platform, bot_id)
         if (
-            row is None
-            and clamp_weight(refreshed.get("weight")) == 0
+            clamp_weight(refreshed.get("weight")) == 0
             and int(refreshed.get("correction") or 0) == 0
             and int((refreshed.get("components") or {}).get("memory_count") or 0) == 0
         ):
+            if best_existing is not None and clamp_weight(best_existing.get("weight")) > 0:
+                return self._person_weight_to_dict(best_existing)
             fallback = self._best_existing_person_weight_fallback_sync(
-                user_id, platform, bot_id
+                user_id, canon_platform, bot_id
             )
             if fallback is not None:
                 return fallback
@@ -12957,14 +13131,14 @@ class MemoryStore(SummaryBatchStore):
             where_parts.append(f"platform IN ({plat_placeholders})")
             params.extend(platform_values)
         sql = (
-            "SELECT user_id, bot_id, platform, weight "
+            "SELECT user_id, bot_id, platform, weight, source, correction "
             "FROM person_weights "
             f"WHERE {' AND '.join(where_parts)}"
         )
         with self._read_conn_sync() as conn:
             rows = conn.execute(sql, params).fetchall()
         result: dict[str, float] = {}
-        best_rank: dict[str, tuple[int, int]] = {}
+        best_rank: dict[str, tuple[int, int, int, float]] = {}
         platform_cf = platform.casefold()
         for row in rows:
             row_bot = clean_text(row["bot_id"], 120)
@@ -12982,20 +13156,25 @@ class MemoryStore(SummaryBatchStore):
                 else:
                     continue
             else:
-                plat_spec = 2 if (row_platform == "" or row_family == "") else 0
+                plat_spec = 2 if (row_platform == "" or row_family == "") else 1
             bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
-            rank = (bot_spec, plat_spec)
+            is_manual = 1 if self._is_manual_person_weight_row(dict(row)) else 0
+            weight_val = float(row["weight"] or 0.0)
+            same_family = 1 if (caller_family and row_family == caller_family) else 0
+            rank = (bot_spec, is_manual, same_family, weight_val)
             user_id = str(row["user_id"])
             prev = best_rank.get(user_id)
             if prev is not None and prev >= rank:
                 continue
             best_rank[user_id] = rank
-            result[user_id] = float(row["weight"] or 0.0)
+            result[user_id] = weight_val
         return result
 
     def _person_weight_map_sync(
         self, user_ids: list[str], platform: str = "", bot_id: str = ""
     ) -> dict[str, float]:
+        from .visibility import _platform_family
+
         ids = [
             key
             for key in dict.fromkeys(
@@ -13005,29 +13184,48 @@ class MemoryStore(SummaryBatchStore):
         if not ids:
             return {}
         platform = clean_text(platform, 40)
+        caller_family = _platform_family(platform)
+        platform_cf = platform.casefold()
         bot_id = clean_text(bot_id, 120)
         placeholders = ",".join("?" for _ in ids)
         with self._read_conn_sync() as conn:
             rows = conn.execute(
                 f"""
-                SELECT user_id, bot_id, platform, weight
+                SELECT user_id, bot_id, platform, weight, source, correction
                 FROM person_weights
                 WHERE user_id IN ({placeholders})
                 """,
                 ids,
             ).fetchall()
         result: dict[str, float] = {}
+        best_rank: dict[str, tuple[int, int, int, float]] = {}
         for row in rows:
-            if platform and clean_text(row["platform"], 40) not in {"", platform}:
-                continue
+            row_plat = clean_text(row["platform"], 40)
+            row_family = _platform_family(row_plat)
+            if platform:
+                if row_plat.casefold() == platform_cf:
+                    plat_spec = 2
+                elif caller_family and row_family == caller_family:
+                    plat_spec = 1
+                elif row_plat == "" or row_family == "":
+                    plat_spec = 0
+                else:
+                    continue
+            else:
+                plat_spec = 2 if (row_plat == "" or row_family == "") else 1
             user_id = str(row["user_id"])
             row_bot = clean_text(row["bot_id"], 120)
             if row_bot not in {"", bot_id}:
                 continue
+            bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
+            is_manual = 1 if self._is_manual_person_weight_row(dict(row)) else 0
             weight = float(row["weight"] or 0.0)
-            # 同一个人的行可能分属不同 bot：优先当前 bot 的那一行。
-            if user_id in result and row_bot != bot_id:
+            same_family = 1 if (caller_family and row_family == caller_family) else 0
+            rank = (bot_spec, is_manual, same_family, weight)
+            prev = best_rank.get(user_id)
+            if prev is not None and prev >= rank:
                 continue
+            best_rank[user_id] = rank
             result[user_id] = weight
         return result
 
@@ -13063,14 +13261,16 @@ class MemoryStore(SummaryBatchStore):
                 cached_rows.extend(
                     conn.execute(
                         f"""
-                        SELECT bot_id, platform, user_id, weight
+                        SELECT bot_id, platform, user_id, weight, source, correction
                         FROM person_weights
                         WHERE user_id IN ({placeholders})
                         """,
                         chunk,
                     ).fetchall()
                 )
-            rows_by_uid: dict[str, list[tuple[str, str, float]]] = {}
+            from .visibility import _platform_family
+
+            rows_by_uid: dict[str, list[tuple[str, str, float, int]]] = {}
             for row in cached_rows:
                 uid = str(row["user_id"])
                 rows_by_uid.setdefault(uid, []).append(
@@ -13078,21 +13278,36 @@ class MemoryStore(SummaryBatchStore):
                         clean_text(row["bot_id"], 120),
                         clean_text(row["platform"], 40),
                         float(row["weight"] or 0.0),
+                        1 if self._is_manual_person_weight_row(dict(row)) else 0,
                     )
                 )
             result: dict[tuple[str, str, str], float] = {}
             missing_subjects: list[tuple[str, str, str]] = []
             for key in normalized_subjects:
                 bot_id, platform, uid = key
+                caller_family = _platform_family(platform)
+                platform_cf = platform.casefold()
                 best_weight: float | None = None
-                best_rank = -1
-                for row_bot, row_plat, weight in rows_by_uid.get(uid, ()):
-                    if platform and row_plat not in {"", platform}:
-                        continue
+                best_rank: tuple[int, int, int, float] | None = None
+                for row_bot, row_plat, weight, is_manual in rows_by_uid.get(uid, ()):
+                    row_family = _platform_family(row_plat)
+                    if platform:
+                        if row_plat.casefold() == platform_cf:
+                            plat_spec = 2
+                        elif caller_family and row_family == caller_family:
+                            plat_spec = 1
+                        elif row_plat == "" or row_family == "":
+                            plat_spec = 0
+                        else:
+                            continue
+                    else:
+                        plat_spec = 2 if (row_plat == "" or row_family == "") else 1
                     if row_bot not in {"", bot_id}:
                         continue
-                    rank = (2 if row_bot == bot_id else 0) + (1 if row_plat == platform else 0)
-                    if rank > best_rank:
+                    bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
+                    same_family = 1 if (caller_family and row_family == caller_family) else 0
+                    rank = (bot_spec, is_manual, same_family, weight)
+                    if best_rank is None or rank > best_rank:
                         best_rank = rank
                         best_weight = weight
                 if best_weight is not None:
@@ -13258,33 +13473,48 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str = "",
     ) -> tuple[dict[str, Any], bool]:
         user_id = clean_text(user_id, 120)
-        platform = clean_text(platform, 40)
+        raw_platform = clean_text(platform, 40)
+        platform = self._canonical_weight_platform(raw_platform)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
             return self._empty_person_weight(""), False
         with self._lock:
-            pre_existing = self._conn.execute(
-                "SELECT * FROM person_weights"
-                " WHERE bot_id=? AND platform=? AND user_id=?",
-                (bot_id, platform, user_id),
-            ).fetchone()
-        if pre_existing is not None:
-            pre_dict = dict(pre_existing)
-            if self._is_manual_person_weight_row(pre_dict):
-                return self._person_weight_to_dict(pre_dict), False
+            pre_family = self._person_weight_family_rows_locked(
+                self._conn,
+                user_id=user_id,
+                platform=raw_platform or platform,
+                bot_id=bot_id,
+            )
+        pre_manual = self._select_best_person_weight_row(
+            [row for row in pre_family if self._is_manual_person_weight_row(row)],
+            canonical_platform=platform,
+            raw_platform=raw_platform,
+        )
+        if pre_manual is not None:
+            return self._person_weight_to_dict(pre_manual), False
         stats = self._person_weight_stats_sync(user_id, platform, bot_id)
         computed = compute_person_weight(**stats)
         now = utc_now()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM person_weights"
-                " WHERE bot_id=? AND platform=? AND user_id=?",
-                (bot_id, platform, user_id),
-            ).fetchone()
+            family_now = self._person_weight_family_rows_locked(
+                self._conn,
+                user_id=user_id,
+                platform=raw_platform or platform,
+                bot_id=bot_id,
+            )
+            manual_now = self._select_best_person_weight_row(
+                [row for row in family_now if self._is_manual_person_weight_row(row)],
+                canonical_platform=platform,
+                raw_platform=raw_platform,
+            )
+            if manual_now is not None:
+                return self._person_weight_to_dict(manual_now), False
+            existing = next(
+                (row for row in family_now if clean_text(row.get("platform"), 40) == platform),
+                None,
+            )
             if existing is not None:
                 existing_dict = dict(existing)
-                if self._is_manual_person_weight_row(existing_dict):
-                    return self._person_weight_to_dict(existing_dict), False
                 if (
                     int(stats.get("memory_count") or 0) == 0
                     and clamp_weight(existing_dict.get("weight")) > 0
@@ -13293,6 +13523,18 @@ class MemoryStore(SummaryBatchStore):
                 created_at = clean_text(existing_dict.get("created_at"), 80)
             else:
                 created_at = ""
+            best_legacy_auto = self._select_best_person_weight_row(
+                family_now,
+                canonical_platform=platform,
+                raw_platform=raw_platform,
+            )
+            if (
+                existing is None
+                and best_legacy_auto is not None
+                and int(stats.get("memory_count") or 0) == 0
+                and clamp_weight(best_legacy_auto.get("weight")) > 0
+            ):
+                return self._person_weight_to_dict(best_legacy_auto), False
             correction = 0
             weight = self._person_weight_total(
                 computed["weight"], correction, stats["memory_count"]
@@ -13525,9 +13767,11 @@ class MemoryStore(SummaryBatchStore):
             "('archived', 'deleted', 'superseded', 'quarantined')"
         )
         params: list[Any] = [user_id]
-        if platform:
-            where += " AND mpl.platform=?"
-            params.append(platform)
+        match_platforms = self._person_weight_platform_match_values(platform)
+        if match_platforms:
+            plat_placeholders = ",".join("?" for _ in match_platforms)
+            where += f" AND mpl.platform IN ({plat_placeholders})"
+            params.extend(match_platforms)
         cleaned_bot = clean_text(bot_id, 120)
         if cleaned_bot:
             where += " AND mpl.bot_id IN (?, '')"
@@ -13640,13 +13884,16 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str,
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
-        platform = clean_text(platform, 40)
+        platform = self._canonical_weight_platform(platform)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
             return self._empty_person_weight("")
         with self._lock:
             known_keys = {
-                (clean_text(row["bot_id"], 120), clean_text(row["platform"], 40))
+                (
+                    clean_text(row["bot_id"], 120),
+                    self._canonical_weight_platform(row["platform"]),
+                )
                 for row in self._conn.execute(
                     "SELECT bot_id, platform FROM person_weights WHERE user_id=?",
                     (user_id,),
@@ -13772,7 +14019,7 @@ class MemoryStore(SummaryBatchStore):
             if not isinstance(item, (tuple, list)) or len(item) != 3:
                 continue
             bot_id = clean_text(item[0], 120)
-            platform = clean_text(item[1], 40)
+            platform = self._canonical_weight_platform(item[1])
             user_id = clean_text(item[2], 120)
             if not user_id or user_id.casefold() == "self":
                 continue
@@ -13838,10 +14085,16 @@ class MemoryStore(SummaryBatchStore):
             row_dict = dict(item)
             key = (
                 clean_text(row_dict.get("bot_id"), 120),
-                clean_text(row_dict.get("platform"), 40),
+                self._canonical_weight_platform(row_dict.get("platform")),
                 clean_text(row_dict.get("user_id"), 120),
             )
-            if key[2]:
+            if not key[2]:
+                continue
+            prev = existing_map.get(key)
+            if prev is None or (
+                self._is_manual_person_weight_row(row_dict)
+                and not self._is_manual_person_weight_row(prev)
+            ):
                 existing_map[key] = row_dict
 
         subject_rows = self._person_weight_subject_rows_sync(limit=None)
@@ -14074,7 +14327,38 @@ class MemoryStore(SummaryBatchStore):
             params = (max(1, int(limit)),)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [dict(row) for row in rows]
+        by_user_bot: dict[tuple[str, str], dict[str, str]] = {}
+        for row in rows:
+            uid = clean_text(row["user_id"], 120)
+            bid = clean_text(row["bot_id"], 120)
+            if not uid:
+                continue
+            canon_plat = self._canonical_weight_platform(row["platform"])
+            last_at = clean_text(row["last_at"], 80)
+            plats = by_user_bot.setdefault((uid, bid), {})
+            if canon_plat not in plats or last_at > plats[canon_plat]:
+                plats[canon_plat] = last_at
+        coalesced: list[dict[str, Any]] = []
+        for (uid, bid), plats in by_user_bot.items():
+            non_empty = [p for p in plats if p]
+            if "" in plats and len(non_empty) == 1:
+                only_plat = non_empty[0]
+                if plats[""] > plats[only_plat]:
+                    plats[only_plat] = plats[""]
+                plats.pop("", None)
+            for plat, last_at in plats.items():
+                coalesced.append(
+                    {
+                        "user_id": uid,
+                        "platform": plat,
+                        "bot_id": bid,
+                        "last_at": last_at,
+                    }
+                )
+        coalesced.sort(key=lambda item: item["last_at"], reverse=True)
+        if limit is not None:
+            coalesced = coalesced[: max(1, int(limit))]
+        return coalesced
 
     # ------------------------------------------------------------------
     # 人物面板（page API 用）：她记得的人
@@ -14134,6 +14418,489 @@ class MemoryStore(SummaryBatchStore):
         return await self._run_sync(
             self._list_person_cards_sync, bot_id, query, limit, offset, sort
         )
+
+    async def list_group_people(
+        self,
+        *,
+        bot_id: str = "",
+        group_id: str,
+        platform: str = "",
+        session_id: str = "",
+        exclude_user_ids: Sequence[str] = (),
+        limit: int = 20,
+        offset: int = 0,
+        sort: str = "familiarity",
+        query: str = "",
+        active_window_days: int = 30,
+    ) -> dict[str, Any]:
+        """Pure-SQLite strictly group-public regular/people query (<20ms on large DBs).
+
+        Strict zero-leakage guarantee:
+        - Aggregates ONLY memories in ``group_id`` with ``visibility='group_public'``,
+          ``scope != 'private'``, ``lifecycle != 'archived'``, and active validity.
+        - NEVER reads ``person_weights`` (which include private-chat weights) and
+          NEVER loads private tags, private remarks, private aliases, or identities
+          for users who have zero public evidence in ``group_id``.
+        """
+        return await self._run_sync(
+            self._list_group_people_sync,
+            bot_id,
+            group_id,
+            platform,
+            session_id,
+            tuple(exclude_user_ids or ()),
+            limit,
+            offset,
+            sort,
+            query,
+            active_window_days,
+        )
+
+    @staticmethod
+    def _group_familiarity_label(score: int) -> str:
+        if score >= 65:
+            return "熟识"
+        if score >= 40:
+            return "熟悉"
+        if score >= 20:
+            return "熟面孔"
+        return "认识"
+
+    @staticmethod
+    def _group_recent_status(
+        recent_active_days_30d: int,
+        days_since_last: float | None,
+        total_active_days: int,
+    ) -> str:
+        if recent_active_days_30d >= 5 or (
+            days_since_last is not None and days_since_last <= 14.0 and total_active_days >= 3
+        ):
+            return "常驻"
+        if recent_active_days_30d >= 1 or (days_since_last is not None and days_since_last <= 14.0):
+            return "近期活跃"
+        return "近期少见"
+
+    def _list_group_people_sync(
+        self,
+        bot_id: str,
+        group_id: str,
+        platform: str,
+        session_id: str,
+        exclude_user_ids: tuple[str, ...],
+        limit: int,
+        offset: int,
+        sort: str,
+        query: str,
+        active_window_days: int,
+    ) -> dict[str, Any]:
+        clean_gid = clean_text(group_id, 120)
+        if not clean_gid:
+            return {"group_id": "", "items": [], "total": 0, "has_more": False}
+        clean_bot = clean_text(bot_id, 120)
+        clean_plat = clean_text(platform, 40)
+        clean_sid = clean_text(session_id, 200)
+        clean_query = clean_text(query, 120).casefold()
+        page_limit = max(1, min(100, int(limit or 20)))
+        page_offset = max(0, int(offset or 0))
+        sort_mode = clean_text(sort, 40).casefold() or "familiarity"
+        window_days = max(1, min(90, int(active_window_days or 30)))
+
+        excluded = {"", "self", "bot", "bot_self", "*", "unknown"}
+        if clean_bot:
+            excluded.add(clean_bot)
+        for uid in exclude_user_ids:
+            val = clean_text(uid, 120)
+            if val:
+                excluded.add(val)
+
+        where_parts = [
+            "mpl.group_id = ?",
+            "mpl.user_id != ''",
+            self._MPL_HIGHEST_ROLE_EXISTS_SQL,
+            "m.lifecycle != 'archived'",
+            "COALESCE(m.validity_status, 'active') = 'active'",
+            "COALESCE(m.visibility, '') = 'group_public'",
+            "COALESCE(m.scope, '') != 'private'",
+        ]
+        params: list[Any] = [clean_gid]
+        if clean_bot:
+            where_parts.append("mpl.bot_id IN (?, '')")
+            params.append(clean_bot)
+            where_parts.append("COALESCE(m.owner_bot_id, '') IN (?, '', 'self')")
+            params.append(clean_bot)
+        match_platforms = self._person_weight_platform_match_values(clean_plat)
+        if match_platforms:
+            marks = ",".join("?" for _ in match_platforms)
+            where_parts.append(f"mpl.platform IN ({marks})")
+            params.extend(match_platforms)
+
+        sql = f"""
+            SELECT mpl.user_id,
+                   COUNT(*) AS raw_memory_count,
+                   SUM(CASE WHEN mpl.link_role='subject' THEN 1 ELSE 0 END) AS subject_count,
+                   SUM(CASE WHEN mpl.link_role='fact_subject' THEN 1 ELSE 0 END) AS fact_subject_count,
+                   SUM(CASE WHEN mpl.link_role='participant' THEN 1 ELSE 0 END) AS participant_count,
+                   SUM(CASE WHEN m.durability='pinned' THEN 1 ELSE 0 END) AS imprint_count,
+                   SUM(CASE WHEN m.durability='durable' THEN 1 ELSE 0 END) AS important_count,
+                   COUNT(DISTINCT substr(COALESCE(NULLIF(mpl.occurred_at, ''), NULLIF(m.occurred_at, ''), m.created_at), 1, 10)) AS active_days,
+                   MIN(COALESCE(NULLIF(mpl.occurred_at, ''), NULLIF(m.occurred_at, ''), m.created_at)) AS first_at,
+                   MAX(COALESCE(NULLIF(mpl.occurred_at, ''), NULLIF(m.occurred_at, ''), m.created_at)) AS last_at
+            FROM memory_person_links mpl
+            JOIN memories m ON m.id = mpl.memory_id
+            WHERE {' AND '.join(where_parts)}
+            GROUP BY mpl.user_id
+        """
+
+        cutoff_iso = datetime.fromtimestamp(
+            time.time() - window_days * 86400, timezone.utc
+        ).isoformat()
+        with self._read_conn_sync() as conn:
+            agg_rows = conn.execute(sql, params).fetchall()
+            # Optional 30-day group timeline activity (strictly scoped to this group).
+            tl_stats: dict[str, tuple[int, int, str]] = {}
+            try:
+                if clean_sid:
+                    tl_rows = conn.execute(
+                        """
+                        SELECT subject_id,
+                               COUNT(*) AS msg_cnt,
+                               COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''), created_at), 1, 10)) AS active_days,
+                               MAX(COALESCE(NULLIF(occurred_at, ''), created_at)) AS last_at
+                        FROM timeline
+                        WHERE scope='group'
+                          AND session_id=?
+                          AND object_id=?
+                          AND event_type='user_message'
+                          AND COALESCE(NULLIF(occurred_at, ''), created_at) >= ?
+                        GROUP BY subject_id
+                        """,
+                        (clean_sid, clean_gid, cutoff_iso),
+                    ).fetchall()
+                else:
+                    tl_rows = conn.execute(
+                        """
+                        SELECT subject_id,
+                               COUNT(*) AS msg_cnt,
+                               COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''), created_at), 1, 10)) AS active_days,
+                               MAX(COALESCE(NULLIF(occurred_at, ''), created_at)) AS last_at
+                        FROM timeline
+                        WHERE scope='group'
+                          AND object_id=?
+                          AND event_type='user_message'
+                          AND COALESCE(NULLIF(occurred_at, ''), created_at) >= ?
+                        GROUP BY subject_id
+                        """,
+                        (clean_gid, cutoff_iso),
+                    ).fetchall()
+                for t_row in tl_rows:
+                    t_uid = clean_text(t_row["subject_id"], 120)
+                    if t_uid and t_uid not in excluded:
+                        tl_stats[t_uid] = (
+                            int(t_row["msg_cnt"] or 0),
+                            int(t_row["active_days"] or 0),
+                            clean_text(t_row["last_at"], 80),
+                        )
+            except sqlite3.OperationalError:
+                tl_stats = {}
+
+            matched_uids = [
+                uid
+                for row in agg_rows
+                if (uid := clean_text(row["user_id"], 120)) and uid not in excluded
+            ]
+            if not matched_uids:
+                return {"group_id": clean_gid, "items": [], "total": 0, "has_more": False}
+
+            # Strictly group-public member_of_group names observed in this group.
+            edge_names: dict[str, str] = {}
+            try:
+                for e_row in conn.execute(
+                    """
+                    SELECT subject_id, subject_name
+                    FROM relationship_edges
+                    WHERE relation_type='member_of_group'
+                      AND group_id=?
+                      AND COALESCE(visibility, '')='group_public'
+                    ORDER BY updated_at DESC
+                    """,
+                    (clean_gid,),
+                ).fetchall():
+                    e_uid = clean_text(e_row["subject_id"], 120)
+                    e_name = sanitize_display_name(e_row["subject_name"], 80)
+                    if e_uid and e_name and e_uid not in edge_names:
+                        edge_names[e_uid] = e_name
+            except sqlite3.OperationalError:
+                edge_names = {}
+
+            # Load identity name tracks ONLY for members already proven to have
+            # group_public evidence in clean_gid.
+            identity_map = self._person_identity_rows_sync(conn, matched_uids)
+
+        items: list[dict[str, Any]] = []
+        canon_plat = self._canonical_weight_platform(clean_plat)
+        for row in agg_rows:
+            uid = clean_text(row["user_id"], 120)
+            if not uid or uid in excluded:
+                continue
+            raw_count = int(row["raw_memory_count"] or 0)
+            subject_count = int(row["subject_count"] or 0)
+            fact_subject_count = int(row["fact_subject_count"] or 0)
+            participant_count = int(row["participant_count"] or 0)
+            imprint_count = int(row["imprint_count"] or 0)
+            important_count = int(row["important_count"] or 0)
+            mem_active_days = int(row["active_days"] or 0)
+            first_at = clean_text(row["first_at"], 80)
+            last_mem_at = clean_text(row["last_at"], 80)
+
+            tl_msg_30d, tl_days_30d, last_tl_at = tl_stats.get(uid, (0, 0, ""))
+            last_seen_at = max(last_mem_at, last_tl_at) if (last_mem_at or last_tl_at) else ""
+            total_active_days = max(mem_active_days, tl_days_30d)
+            days_since_first = self._days_since(first_at)
+            days_since_last = self._days_since(last_seen_at)
+
+            effective_memories = (
+                subject_count * 1.0
+                + fact_subject_count * 0.55
+                + min(30.0, participant_count * 0.25)
+            )
+            base_eval = compute_person_weight(
+                memory_count=max(1, int(round(effective_memories))),
+                imprint_count=imprint_count,
+                important_count=important_count,
+                active_days=total_active_days,
+                days_since_first=days_since_first,
+                days_since_last=days_since_last,
+            )
+            # Group-only presence bonus from raw group memory breadth & 30d activity.
+            breadth_bonus = min(1.0, math.log1p(raw_count) / math.log1p(250.0)) * 8.0
+            recency_bonus = min(1.0, tl_days_30d / 14.0) * 8.0
+            familiarity = clamp_weight(float(base_eval.get("weight") or 0.0) + breadth_bonus + recency_bonus)
+            if raw_count > 0:
+                familiarity = max(1, familiarity)
+            band = band_of(familiarity)
+            fam_label = self._group_familiarity_label(familiarity)
+            recent_status = self._group_recent_status(tl_days_30d, days_since_last, total_active_days)
+
+            # Extract strictly group-safe name tracks (zero private relation_address/label/note).
+            id_rows = identity_map.get(uid, [])
+            group_card = ""
+            platform_nick = ""
+            group_aliases: list[str] = []
+            legacy_display = ""
+            legacy_aliases: list[str] = []
+            private_scrub_values: set[str] = set()
+            for id_row in id_rows:
+                row_plat = clean_text(id_row["platform"], 40)
+                row_family = self._canonical_weight_platform(row_plat)
+                if canon_plat and row_family and row_family != canon_plat:
+                    continue
+                prof = json_loads(id_row["profile"], {})
+                if not isinstance(prof, dict):
+                    prof = {}
+                # Collect any private relation fields strictly to scrub them from legacy aliases.
+                for priv_key in ("relation_address", "relation_label", "relation_note", "relation"):
+                    priv_val = sanitize_display_name(prof.get(priv_key), 80)
+                    if priv_val:
+                        private_scrub_values.add(priv_val.casefold())
+                gnames = prof.get("group_names")
+                if isinstance(gnames, dict) and clean_gid in gnames and not group_card:
+                    entry = gnames.get(clean_gid)
+                    cand_card = (
+                        sanitize_display_name(entry.get("name"), 80)
+                        if isinstance(entry, dict)
+                        else sanitize_display_name(entry, 80)
+                    )
+                    if cand_card:
+                        group_card = cand_card
+                if not platform_nick:
+                    cand_nick = sanitize_display_name(prof.get("platform_nickname"), 80)
+                    if cand_nick:
+                        platform_nick = cand_nick
+                galiases = prof.get("group_aliases")
+                if isinstance(galiases, dict) and isinstance(galiases.get(clean_gid), list):
+                    for raw_a in galiases[clean_gid]:
+                        cleaned_a = sanitize_display_name(raw_a, 80)
+                        if cleaned_a and cleaned_a not in group_aliases:
+                            group_aliases.append(cleaned_a)
+                if not legacy_display:
+                    cand_disp = sanitize_display_name(id_row["display_name"], 80)
+                    if cand_disp:
+                        legacy_display = cand_disp
+                raw_row_aliases = json_loads(id_row["aliases"], [])
+                if isinstance(raw_row_aliases, list):
+                    for raw_a in raw_row_aliases:
+                        cleaned_a = sanitize_display_name(raw_a, 80)
+                        if cleaned_a and cleaned_a not in legacy_aliases:
+                            legacy_aliases.append(cleaned_a)
+
+            edge_name = edge_names.get(uid, "")
+            # Prefer per-group card -> group relationship edge name -> platform nickname -> legacy display
+            display_name = group_card or edge_name or platform_nick or legacy_display or uid
+            safe_aliases: list[str] = []
+            source_alias_pool = group_aliases if group_aliases else legacy_aliases
+            for cand in [group_card, edge_name, platform_nick, *source_alias_pool]:
+                cleaned = sanitize_display_name(cand, 80)
+                if not cleaned or cleaned == display_name:
+                    continue
+                if cleaned.casefold() in private_scrub_values:
+                    continue
+                if cleaned not in safe_aliases:
+                    safe_aliases.append(cleaned)
+                if len(safe_aliases) >= 6:
+                    break
+
+            if clean_query:
+                haystacks = [
+                    uid.casefold(),
+                    display_name.casefold(),
+                    group_card.casefold(),
+                    platform_nick.casefold(),
+                    *(a.casefold() for a in safe_aliases),
+                ]
+                if not any(clean_query in h for h in haystacks if h):
+                    continue
+
+            items.append(
+                {
+                    "user_id": uid,
+                    "display_name": display_name,
+                    "group_card": group_card or edge_name,
+                    "platform_nickname": platform_nick,
+                    "aliases": safe_aliases,
+                    "group_familiarity": familiarity,
+                    "familiarity_band": band,
+                    "familiarity_label": fam_label,
+                    "recent_status": recent_status,
+                    "group_memory_count": raw_count,
+                    "recent_active_days_30d": tl_days_30d,
+                    "recent_msg_count_30d": tl_msg_30d,
+                    "first_seen_at": first_at,
+                    "last_seen_at": last_seen_at,
+                }
+            )
+
+        if sort_mode in {"recent", "recent_active"}:
+            items.sort(
+                key=lambda x: (
+                    x["last_seen_at"],
+                    x["recent_active_days_30d"],
+                    x["group_familiarity"],
+                    x["group_memory_count"],
+                    x["user_id"],
+                ),
+                reverse=True,
+            )
+        elif sort_mode == "memories":
+            items.sort(
+                key=lambda x: (
+                    x["group_memory_count"],
+                    x["group_familiarity"],
+                    x["last_seen_at"],
+                    x["user_id"],
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(
+                key=lambda x: (
+                    x["group_familiarity"],
+                    x["recent_active_days_30d"],
+                    x["group_memory_count"],
+                    x["last_seen_at"],
+                    x["user_id"],
+                ),
+                reverse=True,
+            )
+
+        total = len(items)
+        page = items[page_offset : page_offset + page_limit]
+        return {
+            "group_id": clean_gid,
+            "items": page,
+            "total": total,
+            "has_more": (page_offset + len(page)) < total,
+        }
+
+    async def get_group_person_memories(
+        self,
+        *,
+        bot_id: str = "",
+        group_id: str,
+        user_id: str,
+        platform: str = "",
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Fetch strictly group_public memories in ``group_id`` linked to ``user_id``."""
+        return await self._run_sync(
+            self._get_group_person_memories_sync,
+            bot_id,
+            group_id,
+            user_id,
+            platform,
+            limit,
+        )
+
+    def _get_group_person_memories_sync(
+        self,
+        bot_id: str,
+        group_id: str,
+        user_id: str,
+        platform: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        clean_gid = clean_text(group_id, 120)
+        clean_uid = clean_text(user_id, 120)
+        if not clean_gid or not clean_uid:
+            return []
+        clean_bot = clean_text(bot_id, 120)
+        clean_plat = clean_text(platform, 40)
+        cap = max(1, min(10, int(limit or 3)))
+        where_parts = [
+            "mpl.group_id = ?",
+            "mpl.user_id = ?",
+            self._MPL_HIGHEST_ROLE_EXISTS_SQL,
+            "m.lifecycle != 'archived'",
+            "COALESCE(m.validity_status, 'active') = 'active'",
+            "COALESCE(m.visibility, '') = 'group_public'",
+            "COALESCE(m.scope, '') != 'private'",
+        ]
+        params: list[Any] = [clean_gid, clean_uid]
+        if clean_bot:
+            where_parts.append("mpl.bot_id IN (?, '')")
+            params.append(clean_bot)
+            where_parts.append("COALESCE(m.owner_bot_id, '') IN (?, '', 'self')")
+            params.append(clean_bot)
+        match_platforms = self._person_weight_platform_match_values(clean_plat)
+        if match_platforms:
+            marks = ",".join("?" for _ in match_platforms)
+            where_parts.append(f"mpl.platform IN ({marks})")
+            params.extend(match_platforms)
+        params.append(cap)
+        sql = f"""
+            SELECT m.id, m.memory_type, m.content, m.durability,
+                   COALESCE(NULLIF(m.occurred_at, ''), m.created_at) AS occurred_at,
+                   mpl.link_role
+            FROM memory_person_links mpl
+            JOIN memories m ON m.id = mpl.memory_id
+            WHERE {' AND '.join(where_parts)}
+            ORDER BY
+                CASE WHEN mpl.link_role = 'subject' THEN 2 WHEN mpl.link_role = 'fact_subject' THEN 1 ELSE 0 END DESC,
+                CASE WHEN m.durability = 'pinned' THEN 2 WHEN m.durability = 'durable' THEN 1 ELSE 0 END DESC,
+                occurred_at DESC
+            LIMIT ?
+        """
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": clean_text(r["id"], 120),
+                "type": clean_text(r["memory_type"], 40),
+                "content": clean_text(r["content"], 180),
+                "date": clean_text(r["occurred_at"], 40)[:10],
+            }
+            for r in rows
+            if clean_text(r["content"], 180)
+        ]
 
     @staticmethod
     def _chunk_ids(values: list[str], size: int = 400) -> list[list[str]]:
@@ -19533,6 +20300,16 @@ class MemoryStore(SummaryBatchStore):
                 """,
                 params,
             ).fetchone()
+            last = conn.execute(
+                f"""
+                SELECT occurred_at
+                FROM timeline
+                WHERE {where}
+                ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
             rows = conn.execute(
                 f"""
                 SELECT *
@@ -19581,14 +20358,17 @@ class MemoryStore(SummaryBatchStore):
                 if isolated_rows:
                     row_dicts = isolated_rows
                     first_ts = clean_text(row_dicts[0].get("occurred_at"), 80)
+                    last_ts = clean_text(row_dicts[-1].get("occurred_at"), 80)
                     return {
                         "total": len(row_dicts),
                         "first_occurred_at": first_ts or (first["occurred_at"] if first else ""),
+                        "last_occurred_at": last_ts or (last["occurred_at"] if last else ""),
                         "rows": row_dicts,
                     }
         return {
             "total": int(total or 0),
             "first_occurred_at": first["occurred_at"] if first else "",
+            "last_occurred_at": last["occurred_at"] if last else "",
             "rows": row_dicts,
         }
 
@@ -21167,18 +21947,47 @@ class MemoryStore(SummaryBatchStore):
             merged.append(row)
         return merged
 
-    async def list_core_memories(self, limit: int = 200) -> list[MemoryRecord]:
-        """Read active core blocks without routing them through similarity search."""
+    async def list_core_memories(
+        self,
+        limit: int = 200,
+        *,
+        include_expired: bool = False,
+    ) -> list[MemoryRecord]:
+        """Read core blocks without routing them through similarity search."""
         return await self._run_recoverable_database_operation(
             self._list_core_memories_sync,
             limit,
+            include_expired,
         )
 
-    def _list_core_memories_sync(self, limit: int) -> list[MemoryRecord]:
+    def _list_core_memories_sync(
+        self,
+        limit: int,
+        include_expired: bool = False,
+    ) -> list[MemoryRecord]:
         now = utc_now()
-        with self._read_conn_sync() as conn:
-            rows = conn.execute(
-                """
+        limit_val = max(1, min(1000, int(limit or 200)))
+        if include_expired:
+            sql = """
+                SELECT *
+                FROM memories
+                WHERE memory_type='core_memory'
+                  AND lifecycle!='archived'
+                  AND review_status!='pending'
+                  AND validity_status='active'
+                ORDER BY
+                    CASE
+                        WHEN json_valid(metadata)
+                        THEN COALESCE(CAST(json_extract(metadata, '$.core_priority') AS INTEGER), 50)
+                        ELSE 50
+                    END DESC,
+                    updated_at DESC,
+                    id ASC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (limit_val,)
+        else:
+            sql = """
                 SELECT *
                 FROM memories
                 WHERE memory_type='core_memory'
@@ -21196,9 +22005,10 @@ class MemoryStore(SummaryBatchStore):
                     updated_at DESC,
                     id ASC
                 LIMIT ?
-                """,
-                (now, now, max(1, min(1000, int(limit or 200)))),
-            ).fetchall()
+            """
+            params = (now, now, limit_val)
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
     async def save_core_memory(
@@ -23381,14 +24191,20 @@ class MemoryStore(SummaryBatchStore):
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
-    async def read_authorized_linked_memories(self, authorization, *, limit=8):
+    async def read_authorized_linked_memories(
+        self,
+        authorization,
+        *,
+        limit=8,
+        exclude_core: bool = False,
+    ):
         """Exact native sessions + bot + persona; one predicate for rows/counts.
 
         The caller must validate the host lease before and after this await.
         No aliases, identity rewriting, group expansion or fallback search.
         """
         return await self._run_recoverable_database_operation(
-            self._read_authorized_linked_memories_sync, authorization, limit)
+            self._read_authorized_linked_memories_sync, authorization, limit, exclude_core)
 
     async def read_authorized_linked_memories_by_ids(
         self,
@@ -23411,61 +24227,178 @@ class MemoryStore(SummaryBatchStore):
         persona = authorization.get("persona_id")
         reader = authorization.get("reader_user_id")
         if (authorization.get("schema") != "companion.linked-memory-read.v1"
-                or not isinstance(persona, str) or not persona or not reader
+                or not isinstance(persona, str) or not persona.strip()
+                or not isinstance(reader, str) or not reader.strip()
                 or not isinstance(members, list) or not 1 <= len(members) <= 16):
             raise ValueError("invalid authorized memory scope")
         from .linked_memory_scope import member_predicate
         clauses, params = [], []
         for member in members:
-            session = member["session_id"]
+            if not isinstance(member, dict):
+                raise ValueError("incomplete native private route")
+            session = member.get("session_id")
+            native_account = member.get("native_account_id")
+            bot_id = member.get("bot_id")
+            account_id = member.get("account_id")
+            platform = member.get("platform")
+            if (
+                not isinstance(session, str) or not session.strip()
+                or not isinstance(native_account, str) or not native_account.strip()
+                or not isinstance(bot_id, str) or not bot_id.strip()
+                or not isinstance(account_id, str) or not account_id.strip()
+                or not isinstance(platform, str) or not platform.strip()
+            ):
+                raise ValueError("incomplete native private route")
             scope, target = parse_scope_from_session(session)
-            if (scope != "private" or not target or not member["native_account_id"]
-                    or not member["bot_id"] or not member["account_id"]
-                    or not session.startswith(member["platform"] + ":")):
+            if (scope != "private" or not target or not session.startswith(platform + ":")):
                 raise ValueError("incomplete native private route")
             clause, values = member_predicate(member, persona, reader)
             clauses.append(clause)
             params.extend(values)
-        validity, validity_params = validity_where_clause(valid_at=utc_now())
+        now = utc_now()
+        validity, validity_params = validity_where_clause(valid_at=now, table_alias="m")
         where = ("m.scope='private' AND m.visibility IN ('private_pair','shareable') "
-                 "AND m.review_status!='pending' AND m.lifecycle='stable_memory' "
+                 "AND m.review_status NOT IN ('pending','rejected') AND m.lifecycle='stable_memory' "
+                 "AND (m.memory_type!='core_memory' OR m.source_plugin!='memory_companion_core_auto') "
                  "AND (m.memory_type!='core_memory' OR NOT json_valid(m.metadata) "
                  "OR json_type(m.metadata,'$.core_enabled') IS NULL "
                  "OR json_type(m.metadata,'$.core_enabled')='true') "
+                 "AND (m.memory_type!='core_memory' OR NOT json_valid(m.metadata) "
+                 "OR COALESCE(json_extract(m.metadata,'$.expires_at'),'')='' "
+                 "OR (julianday(json_extract(m.metadata,'$.expires_at')) IS NOT NULL "
+                 "AND julianday(json_extract(m.metadata,'$.expires_at'))>julianday(?))) "
                  "AND (" + " OR ".join(clauses) + ") AND " + validity)
-        params.extend(validity_params)
+        params = [now, *params, *validity_params]
         return where, params, members
 
     @staticmethod
     def _authorized_linked_provenance(
         records: list[MemoryRecord],
         members: list[dict[str, Any]],
+        *,
+        persona_id: str = "",
     ) -> dict[str, dict[str, Any]]:
+        from .linked_memory_scope import sessionless_core_platform_values
+
         provenance: dict[str, dict[str, Any]] = {}
+        expected_persona = persona_id.strip() if isinstance(persona_id, str) else ""
+        if records and not expected_persona:
+            raise ValueError("unauthorized_linked_record_provenance")
         for record in records:
-            member = next(m for m in members if m["session_id"] == record.session_id)
-            identity = member.get("memory_identity", {})
+            if (
+                record.memory_type == "core_memory"
+                and clean_text(record.source_plugin, 80) == "memory_companion_core_auto"
+            ):
+                raise ValueError("unauthorized_linked_record_provenance")
+            member = None
+            if isinstance(record.session_id, str) and record.session_id.strip():
+                member = next(
+                    (
+                        m
+                        for m in members
+                        if isinstance(m, dict)
+                        and isinstance(m.get("session_id"), str)
+                        and m["session_id"].strip()
+                        and m["session_id"] == record.session_id
+                    ),
+                    None,
+                )
+            if (
+                member is None
+                and record.memory_type == "core_memory"
+                and record.session_id == ""
+                and record.scope == "private"
+                and not record.group_id
+                and record.subject.kind == "user"
+                and isinstance(record.subject.id, str)
+                and record.subject.id.strip()
+                and (record.object.kind != "user" or record.object.id in ("", record.subject.id))
+            ):
+                rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+                rec_persona = clean_text(rec_meta.get("persona_id"), 120)
+                rec_core_scope = clean_text(rec_meta.get("core_scope"), 24).lower()
+                rec_target_id = clean_text(rec_meta.get("target_id"), 160)
+                rec_meta_owner = clean_text(rec_meta.get("owner_bot_id"), 120)
+                rec_platform = clean_text(record.platform, 80).casefold()
+                if (
+                    rec_persona == expected_persona
+                    and rec_core_scope in ("", "private")
+                    and rec_target_id in ("", record.subject.id)
+                    and rec_meta_owner in ("", record.owner_bot_id)
+                ):
+                    for candidate in members:
+                        if not isinstance(candidate, dict):
+                            continue
+                        cand_identity = candidate.get("memory_identity")
+                        cand_identity = cand_identity if isinstance(cand_identity, dict) else {}
+                        cand_owner = cand_identity.get("owner_bot_id", candidate.get("account_id"))
+                        cand_peer = candidate.get("native_account_id")
+                        cand_session = candidate.get("session_id")
+                        if (
+                            not isinstance(cand_session, str)
+                            or not cand_session.strip()
+                            or not isinstance(cand_owner, str)
+                            or not cand_owner.strip()
+                            or cand_owner.strip() == "self"
+                            or not isinstance(cand_peer, str)
+                            or not cand_peer.strip()
+                            or cand_peer != record.subject.id
+                            or cand_owner != record.owner_bot_id
+                        ):
+                            continue
+                        allowed_platforms = sessionless_core_platform_values(candidate)
+                        if allowed_platforms and rec_platform not in allowed_platforms:
+                            continue
+                        member = candidate
+                        break
+            if not isinstance(member, dict):
+                raise ValueError("unauthorized_linked_record_provenance")
+            identity = member.get("memory_identity")
+            identity = identity if isinstance(identity, dict) else {}
+            member_session = member.get("session_id")
+            user_id = member.get("native_account_id")
+            owner_id = identity.get("owner_bot_id", member.get("account_id"))
+            if (
+                not isinstance(member_session, str)
+                or not member_session.strip()
+                or not isinstance(user_id, str)
+                or not user_id.strip()
+                or not isinstance(owner_id, str)
+                or not owner_id.strip()
+                or owner_id.strip() == "self"
+            ):
+                raise ValueError("unauthorized_linked_record_provenance")
             provenance[record.id] = {
-                "user_id": member["native_account_id"],
-                "owner_bot_id": identity.get("owner_bot_id", member["account_id"]),
+                "user_id": user_id,
+                "owner_bot_id": owner_id,
                 "original_owner_bot_id": record.owner_bot_id,
             }
         return provenance
 
-    def _read_authorized_linked_memories_sync(self, authorization, limit):
+    def _read_authorized_linked_memories_sync(
+        self,
+        authorization,
+        limit,
+        exclude_core: bool = False,
+    ):
         where, params, members = self._authorized_linked_where(authorization)
         safe_limit = max(0, min(20, int(limit)))
+        row_where = f"{where} AND m.memory_type!='core_memory'" if exclude_core else where
         with self._lock:
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
-            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where +
+            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + row_where +
                 " ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT ?", [*params, safe_limit]).fetchall()
             counts = self._conn.execute("SELECT m.memory_type,COUNT(*) AS n FROM memories m WHERE " +
                 where + " GROUP BY m.memory_type", params).fetchall()
             if (self._memory_revision_sync() != revision or self._source_revision_sync() != source_revision):
                 raise RuntimeError("memory_summary_snapshot_changed")
         records = [MemoryRecord.from_row(row) for row in rows]
-        provenance = self._authorized_linked_provenance(records, members)
+        provenance = self._authorized_linked_provenance(
+            records,
+            members,
+            persona_id=authorization.get("persona_id", ""),
+        )
         return {"records": records, "provenance": provenance,
                 "type_counts": {row["memory_type"]: int(row["n"]) for row in counts},
                 "memory_revision": int(revision), "source_revision": source_revision}
@@ -23478,7 +24411,7 @@ class MemoryStore(SummaryBatchStore):
     ) -> dict[str, Any]:
         where, params, members = self._authorized_linked_where(authorization)
         ordered_ids = list(dict.fromkeys(clean_text(item, 120) for item in memory_ids if clean_text(item, 120)))[:64]
-        safe_core_limit = max(0, min(8, int(include_core_limit or 0)))
+        safe_core_limit = max(0, min(50, int(include_core_limit or 0)))
         with self._lock:
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
@@ -23512,7 +24445,11 @@ class MemoryStore(SummaryBatchStore):
         matched_by_id = {row["id"]: MemoryRecord.from_row(row) for row in matched_rows}
         matched_records = [matched_by_id[mid] for mid in ordered_ids if mid in matched_by_id]
         core_records = [MemoryRecord.from_row(row) for row in core_rows]
-        provenance = self._authorized_linked_provenance([*core_records, *matched_records], members)
+        provenance = self._authorized_linked_provenance(
+            [*core_records, *matched_records],
+            members,
+            persona_id=authorization.get("persona_id", ""),
+        )
         return {
             "records": matched_records,
             "core_records": core_records,
@@ -28374,6 +29311,36 @@ class MemoryStore(SummaryBatchStore):
             """,
             (key, value, now_iso),
         )
+
+    async def get_schema_metadata(self, key: str) -> str:
+        """Read a schema_metadata value using the read connection without writer contention."""
+        return await self._run_sync(self._get_schema_metadata_ro_sync, clean_text(key, 120))
+
+    def _get_schema_metadata_ro_sync(self, key: str) -> str:
+        if not key:
+            return ""
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT value FROM schema_metadata WHERE key=?",
+                (key,),
+            ).fetchone()
+        return str(row["value"] or "") if row is not None else ""
+
+    async def set_schema_metadata(self, key: str, value: str) -> None:
+        """Persist a schema_metadata key-value pair atomically."""
+        clean_key = clean_text(key, 120)
+        if not clean_key:
+            return
+        await self._run_recoverable_database_operation(
+            self._set_schema_metadata_tx_sync,
+            clean_key,
+            str(value or ""),
+        )
+
+    def _set_schema_metadata_tx_sync(self, key: str, value: str) -> None:
+        with self._lock:
+            with self._transaction_sync():
+                self._schema_meta_set_sync(key, value, utc_now())
 
     def _decay_reinforcement_heat_sync(
         self,
