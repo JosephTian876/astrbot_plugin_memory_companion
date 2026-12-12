@@ -528,7 +528,7 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
         self.assertIn("generate_image 可用于生图", injected_human)
 
         # Static rules also carry the live tool-directory precedence guidance
-        self.assertIn("工具是否可用一律以本轮实际提供的工具目录为准", composer.build_static_context_rules())
+        self.assertIn("工具可用性只看本轮工具目录", composer.build_static_context_rules())
 
 
 
@@ -600,7 +600,7 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
         # Disjoint affected tool (generate_image not in offered_tools) must NOT be falsely suppressed
         self.assertIn("上次画图失败了", injected)
         # Inline <instruction> block (static_rules_hoisted=False) must include the live tool-directory rule
-        self.assertIn("工具是否可用一律以本轮实际提供的工具目录为准", injected)
+        self.assertIn("工具可用性只看本轮工具目录", injected)
 
         # offered_tools=None or empty set must NOT suppress anything
         injected_no_tools = composer.compose(
