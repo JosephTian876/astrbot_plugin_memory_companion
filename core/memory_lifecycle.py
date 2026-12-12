@@ -31,6 +31,37 @@ OPEN_LOOP_TAGS = frozenset({"open_loop", "promise", "todo", "unfinished", "emoti
 OPEN_LOOP_CLOSED_STATUSES = frozenset({"resolved", "closed", "completed", "cancelled"})
 REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS = 30.0
 REINFORCEMENT_HEAT_ZERO_EPSILON = 0.001
+TRANSIENT_TOOL_CLAIM_HALF_LIFE_DAYS = 3.0
+_SPECULATIVE_LIFECYCLE_STANCES = frozenset({
+    "hypothetical",
+    "speculative",
+    "speculation",
+    "uncertain",
+    "unverified",
+    "guess",
+    "conjecture",
+    "suspicion",
+})
+
+
+def is_transient_tool_claim(memory: MemoryRecord) -> bool:
+    """Return True when a memory records a transient tool/plugin failure or unavailability claim."""
+    metadata = _metadata(memory)
+    if metadata.get("transient_tool_failure") is True or metadata.get("tool_availability_claim") is True:
+        return True
+    tags = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
+    return "transient_tool_failure" in tags
+
+
+def is_speculative_memory(memory: MemoryRecord) -> bool:
+    """Return True when a memory is marked speculative/hypothetical rather than a verified fact."""
+    metadata = _metadata(memory)
+    for key in ("summary_epistemic_stance", "epistemic_stance"):
+        stance = clean_text(metadata.get(key), 40).lower().replace("-", "_").replace(" ", "_")
+        if stance in _SPECULATIVE_LIFECYCLE_STANCES:
+            return True
+    tags = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
+    return "speculative" in tags
 
 
 def compute_decayed_reinforcement(
@@ -264,6 +295,18 @@ def evaluate_memory_lifecycle(
 
     durability = _durability(memory)
     half_life = HALF_LIFE_DAYS[durability]
+    meta_dict = _metadata(memory)
+    tag_set = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
+    manually_protected = bool(meta_dict.get("memory_tier_manual")) or bool(
+        tag_set & {"pinned", "manual_keep", "never_forget"}
+    )
+    is_transient_tool = is_transient_tool_claim(memory)
+    is_speculative = is_speculative_memory(memory)
+    if not manually_protected:
+        if is_transient_tool:
+            half_life = min(half_life, TRANSIENT_TOOL_CLAIM_HALF_LIFE_DAYS)
+        elif is_speculative:
+            half_life = min(half_life, HALF_LIFE_DAYS["short"])
     occurred = _moment(memory.occurred_at or memory.updated_at or memory.created_at)
     age_days = max(0.0, (current - occurred).total_seconds() / 86400.0) if occurred else 0.0
     decay_factor = 1.0 if math.isinf(half_life) else math.exp(-math.log(2.0) * age_days / half_life)
@@ -283,6 +326,12 @@ def evaluate_memory_lifecycle(
         # 数值恰好相等不算：MemoryRecord 的默认 salience 可能正好等于 importance。
         salience_is_copy = False
     reinforcement = clamp_float(_field(memory, "reinforcement_score", 0.0), default=0.0)
+    if not manually_protected:
+        if is_transient_tool:
+            salience = min(salience, 0.35)
+            reinforcement = min(reinforcement, 0.20)
+        elif is_speculative:
+            salience = min(salience, 0.45)
     status_tag = "superseded_historical" if historical_superseded else "active"
     return LifecycleScore(
         True,

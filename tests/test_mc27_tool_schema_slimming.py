@@ -200,7 +200,8 @@ class ToolSchemaSlimmingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(sizes["memory_companion_events"], 2500)
         self.assertLess(sizes["memory_companion_sources"], 900)
         self.assertLess(sizes["memory_companion_people"], 900)
-        self.assertLess(sum(sizes.values()), 8400)
+        # Includes the new multi-platform group-roster tool schema.
+        self.assertLess(sum(sizes.values()), 9200, repr(sizes))
 
     async def test_consolidated_memory_companion_note_dispatches_all_actions_and_gates(self) -> None:
         main_mod = importlib.import_module("astrbot_plugin_memory_companion.main")

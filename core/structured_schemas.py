@@ -272,6 +272,8 @@ def _build_summarizer_schema_cached(
     properties["memory_tier"] = _str_field(enum=["normal", "important", "imprint"])
     properties["tier_reason"] = _str_field()
     properties["sensitivity"] = _str_field(enum=["internal", "private", "restricted"])
+    properties["transient_tool_failure"] = _bool_field()
+    properties["affected_tools"] = _str_array()
     properties["open_loops"] = _arr_field(open_loop_item)
     properties["resolved_open_loop_ids"] = _arr_field(resolved_open_loop_item)
     if include_weight_adjustment:

@@ -56,9 +56,32 @@ _HARD_ROLE_PLAY_PREFIX_RE = re.compile(
 _HARD_REPORTED_PREFIX_RE = re.compile(r"^(?:他说|她说|他们说|别人说)")
 
 
+NON_FACT_EPISTEMIC_STANCES: frozenset[str] = frozenset({
+    "joke_or_sarcasm",
+    "roleplay",
+    "hypothetical",
+    "third_party_report",
+    "fleeting_mood",
+})
+
+SPECULATIVE_EPISTEMIC_STANCES: frozenset[str] = frozenset({"hypothetical"})
+
+_EPISTEMIC_STANCE_ALIASES: dict[str, str] = {
+    "speculative": "hypothetical",
+    "speculation": "hypothetical",
+    "uncertain": "hypothetical",
+    "unverified": "hypothetical",
+    "guess": "hypothetical",
+    "conjecture": "hypothetical",
+    "suspicion": "hypothetical",
+}
+
+
 def normalize_epistemic_stance(raw: Any) -> str:
     text = clean_text(raw, 40).lower().replace("-", "_").replace(" ", "_")
-    return text if text in EPISTEMIC_STANCES else ""
+    if text in EPISTEMIC_STANCES:
+        return text
+    return _EPISTEMIC_STANCE_ALIASES.get(text, "")
 
 
 def normalize_about_who(raw: Any) -> str:
@@ -427,6 +450,8 @@ __all__ = [
     "ASSERTION_SENSITIVITIES",
     "CROSS_SCENE_DIMENSIONS",
     "EPISTEMIC_STANCES",
+    "NON_FACT_EPISTEMIC_STANCES",
+    "SPECULATIVE_EPISTEMIC_STANCES",
     "MAX_ASSERTIONS_PER_BATCH",
     "MULTI_VALUE_DIMENSIONS",
     "SINGLE_VALUE_DIMENSIONS",

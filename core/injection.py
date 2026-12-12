@@ -22,6 +22,15 @@ from .turn_signal import message_terms
 
 MEMORY_COMPANION_INJECTION_HEADER = "<MemoryCompanion-Context>"
 MEMORY_COMPANION_INJECTION_FOOTER = "</MemoryCompanion-Context>"
+_TOOL_SUBJECT_CJK_RE = re.compile(r"(?:插件|工具|控制台)")
+_TOOL_SUBJECT_EN_RE = re.compile(r"\b(?:plugin|tool|console)\b", re.IGNORECASE)
+_TOOL_UNAVAILABLE_CJK_RE = re.compile(r"(?:无法调用|不可用|拿不到|没法刷新)")
+_TOOL_UNAVAILABLE_EN_RE = re.compile(
+    r"\b(?:unavailable|cannot call|can't call|not available|failed to call)\b",
+    re.IGNORECASE,
+)
+
+
 MEMORY_CONTEXT_RULES_HEADER = "<MemoryCompanion-Context-Rules>"
 MEMORY_CONTEXT_RULES_FOOTER = "</MemoryCompanion-Context-Rules>"
 CORE_MEMORY_PREFIX_HEADER = "<MemoryCompanion-Core-Memory>"
@@ -317,6 +326,10 @@ class InjectionComposer:
                 MEMORY_CONTEXT_RULES_FOOTER,
             ]
         )
+        lines.insert(
+            -1,
+            "工具可用性只看本轮工具目录，旧失败记忆不得阻止调用已提供的工具。",
+        )
         return "\n".join(lines)
 
     def _core_memory_config_value(self, key: str, default: Any) -> Any:
@@ -398,6 +411,7 @@ class InjectionComposer:
         static_rules_hoisted: bool = False,
         include_current_user_message: bool = True,
         skip_empty_context: bool = False,
+        offered_tools: set[str] | list[str] | tuple[str, ...] | None = None,
     ) -> str:
         included_memory_ids = included_memory_ids if included_memory_ids is not None else []
         self.humanize_pending = []
@@ -407,6 +421,9 @@ class InjectionComposer:
             self._current_bot_energy = 0.0
         self._current_scope = clean_text(getattr(ctx, "scope", ""), 40)
         self._current_group_id = clean_text(getattr(ctx, "group_id", ""), 120)
+        self._active_offered_tools: set[str] = {
+            clean_text(name, 80) for name in (offered_tools or ()) if clean_text(name, 80)
+        }
         results, slot_sections = self._filter_injection_results(results, slot_sections)
         core_memories = list(core_memories or [])
         has_recent_fact = bool(clean_text(recent_fact_context, 16))
@@ -485,6 +502,10 @@ class InjectionComposer:
                     "",
                 ]
             )
+            lines.insert(
+                -2,
+                "工具可用性只看本轮工具目录，旧失败记忆不得阻止调用已提供的工具。",
+            )
         if include_current_user_message:
             lines.extend(
                 [
@@ -504,7 +525,7 @@ class InjectionComposer:
             ]
         )
         closing_lines = ["</inner_memory_hints>", "", "</memory_companion_context>"]
-        minimum_memory_reserve = 140 if results else 0
+        minimum_memory_reserve = 280 if results else 0
         has_dynamic_fact_section = False
 
         if core_memories:
@@ -1404,8 +1425,16 @@ class InjectionComposer:
                 return cached
             memory = getattr(item, "memory", None)
             expression = self._expression_value(item)
+            offered_conflict = (
+                self._detect_offered_tool_conflict(memory, self._active_offered_tools)
+                if getattr(self, "_active_offered_tools", None)
+                else None
+            )
             allowed, reason = self._profile_injection_decision(memory)
-            if not allowed:
+            if offered_conflict is not None:
+                suffix = f":{','.join(offered_conflict[:4])}" if offered_conflict else ""
+                result = (False, f"injection_omitted:offered_tools_conflict_suppressed{suffix}", expression)
+            elif not allowed:
                 result = (False, f"injection_omitted:{reason}", expression)
             elif expression == "uncertain":
                 if humanize_uncertain:
@@ -1512,6 +1541,66 @@ class InjectionComposer:
         )
         text = labeled_value.sub(lambda match: f"{match.group(1)}[已隐藏]", text)
         return adjacent_code.sub(lambda match: f"{match.group(1)}[已隐藏]", text)
+
+    @classmethod
+    def _detect_offered_tool_conflict(
+        cls,
+        memory: Any,
+        offered_tools: set[str],
+    ) -> list[str] | None:
+        """Return matched active tool names (or [] for generic conflict) if memory claims tool unavailability."""
+        if not offered_tools:
+            return None
+        meta = cls._metadata_dict(memory)
+        offered_lower_map = {
+            clean_text(name, 80).lower(): clean_text(name, 80)
+            for name in offered_tools
+            if clean_text(name, 80)
+        }
+        if not offered_lower_map:
+            return None
+        affected_raw = meta.get("affected_tools")
+        cleaned_affected = [
+            clean_text(t, 80) for t in affected_raw if clean_text(t, 80)
+        ] if isinstance(affected_raw, list) else []
+        if cleaned_affected:
+            matched_structured = [
+                offered_lower_map[t.lower()]
+                for t in cleaned_affected
+                if t.lower() in offered_lower_map
+            ]
+            if matched_structured:
+                return list(dict.fromkeys(matched_structured))[:4]
+            # Affected tools were explicitly identified and none are currently offered.
+            return None
+        if meta.get("transient_tool_failure") is True or meta.get("tool_availability_claim") is True:
+            return []
+        # Positive tool_memory usage guides are exempt from heuristic text matching.
+        memory_type = clean_text(getattr(memory, "memory_type", ""), 60).lower()
+        if memory_type == "tool_memory":
+            return None
+        content = clean_text(getattr(memory, "content", ""), 800)
+        canonical = clean_text(meta.get("canonical_summary"), 800)
+        combined = f"{content}\n{canonical}".strip() if canonical and canonical != content else content
+        if not combined:
+            return None
+        has_unavail = bool(
+            _TOOL_UNAVAILABLE_CJK_RE.search(combined) or _TOOL_UNAVAILABLE_EN_RE.search(combined)
+        )
+        if not has_unavail:
+            return None
+        combined_lower = combined.lower()
+        matched_names: list[str] = []
+        for low_name, orig_name in offered_lower_map.items():
+            if len(low_name) >= 4 and re.search(
+                rf"(?<![a-z0-9_]){re.escape(low_name)}(?![a-z0-9_])", combined_lower
+            ):
+                matched_names.append(orig_name)
+        if matched_names:
+            return sorted(dict.fromkeys(matched_names))[:4]
+        if _TOOL_SUBJECT_CJK_RE.search(combined) or _TOOL_SUBJECT_EN_RE.search(combined):
+            return []
+        return None
 
     @staticmethod
     def _metadata_dict(memory: Any) -> dict[str, Any]:
