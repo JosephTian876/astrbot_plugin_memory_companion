@@ -25499,6 +25499,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         sanitized = sanitize_request_history(
             req,
             clean_proactive_guidance=self.config.bool("private_companion_bridge.clean_proactive_history", False),
+            allow_context_mutation=False,
         )
         if int(sanitized.get("removed", 0) or 0) or int(sanitized.get("cleaned", 0) or 0):
             logger.info(

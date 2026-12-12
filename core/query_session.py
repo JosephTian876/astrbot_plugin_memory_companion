@@ -1061,8 +1061,8 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
             is_v2_marked = _marked_source_v2_handler(item)
             if is_v2_marked:
                 item = copy(item)
-                # Static schema driven purely by static plugin config (never flips mid-session)
-                item.parameters = compiled["frozen_sources_v2"] if v2_cfg else compiled["frozen_sources_v1"]
+                # Static schema driven purely by static plugin config + active wrapper binding
+                item.parameters = compiled["sources"][(v2_cfg, notes_active)]
                 if v2_cfg:
                     if _RANGE_BATCH_DESC not in item.description:
                         item.description += _RANGE_BATCH_DESC
@@ -1071,9 +1071,14 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
                 if v2_offered and event is not None:
                     event._memory_source_query_v2 = True
                     event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
-            else:
+            elif notes_active:
                 item = copy(item)
-                item.parameters = compiled["frozen_sources_v1"]
+                item.parameters = compiled["sources"][(False, True)]
+            elif isinstance(getattr(item, "parameters", None), dict) and "query_note" in (
+                item.parameters.get("properties") or {}
+            ):
+                item = copy(item)
+                item.parameters = compiled["sources"][(False, False)]
         elif wrapper_active and item is wrapper:
             item = copy(wrapper)
             # Frozen static superset schema & description (zero mid-session mutation)
