@@ -1548,6 +1548,19 @@
           "max": 600.0,
           "step": 5.0
         }
+      },
+      "short_message_embedding_cache_ttl_seconds": {
+        "description": "短消息向量缓存有效期（秒）",
+        "hint": "高频短句的进程内 L1 Embedding 向量缓存保留秒数，减少重复向量请求；填 0 关闭缓存，默认 600 秒。",
+        "type": "float",
+        "default": 600.0,
+        "min": 0.0,
+        "max": 86400.0,
+        "slider": {
+          "min": 0.0,
+          "max": 86400.0,
+          "step": 30.0
+        }
       }
     }
   },
