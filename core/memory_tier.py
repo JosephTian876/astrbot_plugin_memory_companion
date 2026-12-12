@@ -76,6 +76,49 @@ def compact(text: Any, limit: int = 4000) -> str:
     return value[: max(1, int(limit or 4000))]
 
 
+_SPECULATIVE_STANCES = frozenset({
+    "hypothetical",
+    "speculative",
+    "speculation",
+    "uncertain",
+    "unverified",
+    "guess",
+    "conjecture",
+    "suspicion",
+})
+_NON_FACT_STANCES = frozenset({
+    "joke_or_sarcasm",
+    "roleplay",
+    "hypothetical",
+    "third_party_report",
+    "fleeting_mood",
+}) | _SPECULATIVE_STANCES
+
+
+def is_speculative_or_transient_tool_memory(metadata: Any) -> bool:
+    """Return True when metadata marks speculative/unverified claims or transient tool failures."""
+    if not isinstance(metadata, Mapping):
+        return False
+    if metadata.get("transient_tool_failure") is True or metadata.get("tool_availability_claim") is True:
+        return True
+    for key in ("summary_epistemic_stance", "epistemic_stance"):
+        stance = str(metadata.get(key) or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if stance in _SPECULATIVE_STANCES:
+            return True
+    return False
+
+
+def is_non_fact_epistemic_stance(metadata: Any) -> bool:
+    """Return True when metadata carries a non-direct_fact epistemic stance."""
+    if not isinstance(metadata, Mapping):
+        return False
+    for key in ("summary_epistemic_stance", "epistemic_stance"):
+        stance = str(metadata.get(key) or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if stance in _NON_FACT_STANCES:
+            return True
+    return False
+
+
 def normalize_llm_tier(value: Any) -> str:
     cleaned = str(value or "").strip().lower()
     return cleaned if cleaned in TIER_CHOICES else ""
@@ -109,14 +152,20 @@ def classify_tier(
         manual_mark = True
     if recorded in TIER_CHOICES and manual_mark:
         return recorded
-    # 记过档位（哪怕是 pinned 这种物化结果）说明它当初是按内容判出来的，
-    # 允许按新规则重算；只有「从没记过档位」的记录才拿 durability 兜底。
-    if recorded not in TIER_CHOICES and declared in {"pinned", "durable"}:
-        return TIER_BY_DURABILITY[declared]
 
     tag_set = {str(tag).strip().casefold() for tag in (tags or []) if str(tag).strip()}
     if tag_set & PROTECTED_TAGS:
         return TIER_IMPRINT
+
+    # 未经证实的猜测/怀疑或一次性工具失败叙事不得固化为 important/durable 或 imprint/pinned，
+    # 即便历史行或入参带着 durability=pinned/durable 且尚未写入 memory_tier 也不得绕过。
+    if is_speculative_or_transient_tool_memory(meta):
+        return TIER_NORMAL
+
+    # 记过档位（哪怕是 pinned 这种物化结果）说明它当初是按内容判出来的，
+    # 允许按新规则重算；只有「从没记过档位」的记录才拿 durability 兜底。
+    if recorded not in TIER_CHOICES and declared in {"pinned", "durable"}:
+        return TIER_BY_DURABILITY[declared]
 
     # 降级为候选的单轮正则抽取不得被 strong_type 抬档。
     if meta.get("hybrid_regex_demoted"):
@@ -148,6 +197,8 @@ def classify_tier(
                 conf_ok = False
         if scope_key == "group" and llm_tier == TIER_IMPRINT:
             llm_tier = TIER_IMPORTANT
+        if llm_tier == TIER_IMPRINT and is_non_fact_epistemic_stance(meta):
+            llm_tier = TIER_NORMAL
         if llm_tier == TIER_IMPRINT and not conf_ok:
             llm_tier = TIER_IMPORTANT
         if memorable_floor and llm_tier == TIER_NORMAL:
@@ -282,6 +333,7 @@ def apply_tier_to_record(record: Any) -> str:
                 and (
                     bool(metadata.get("degraded_summary"))
                     or metadata.get("evidence_gate_passed") is False
+                    or is_speculative_or_transient_tool_memory(metadata)
                 )
             )
         )

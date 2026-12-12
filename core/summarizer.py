@@ -861,7 +861,7 @@ class MemorySummarizer:
             "21. self_experience 是 Bot 自己的经历记忆，会跨会话、跨群可见，所以必须脱敏："
             "用第一人称写 40-80 字，只写我在这段对话里做了什么、感受到什么、留下什么印象；"
             "不得出现对方的名字、住址、联系方式、私密事件细节，不得复述别人的原话，"
-            "不得写只有本群或本人才知道的具体内容；没有值得记的就输出空字符串。\n"
+            "不得写只有本群或本人才知道的具体内容；不要把一次性的工具/插件调用失败、超时或“插件可能坏了”的推测写成自身长期经历；没有值得记的就输出空字符串。\n"
             "22. 摘要尽量保留原文已证实且当前可用的具体名词，例如早餐吃了蛋糕或收到一条围巾，"
             "方便以后按话题查找。此项仍遵循上一条对 self_experience 的脱敏要求。\n"
             f"{p1_rules}\n"
@@ -968,15 +968,19 @@ class MemorySummarizer:
             "- subject 优先填 JSONL 中的 speaker_id；about_who 取 speaker_self（发言者本人）、bot_self、third_party（提及他人）或 group_shared，只有 speaker_self 会沉淀为该用户画像；\n"
             "- epistemic_stance 取 direct_fact（严肃直接自述与真实日常陪伴相处）、joke_or_sarcasm（玩笑/反讽/玩梗）、"
             "roleplay（双方明确临时起意演小剧场/模仿他人/念作品台词；平时真实的日常陪伴交谈一律填 direct_fact）、"
-            "hypothetical（假设/如果）、third_party_report（转述他人）或 fleeting_mood（临时心情），非严肃事实严禁填 direct_fact；\n"
+            "hypothetical（假设/如果/怀疑/猜测/未经证实的推测，例如怀疑某功能或插件不可用）、third_party_report（转述他人）或 fleeting_mood（临时心情），非严肃事实严禁填 direct_fact；\n"
             "- 顶层 summary_epistemic_stance 使用与 assertions[*].epistemic_stance 相同的六档枚举，用于标注整段 summary 的整体认知立场（默认 direct_fact）；"
-            "即便本批 assertions 为空数组 [] 也必须如实填写：平时的日常陪伴、生活交流与真实互动一律填 direct_fact，只有整段对话明确是双方在即兴玩临时小剧场或对作品台词时才填 roleplay；\n"
+            "即便本批 assertions 为空数组 [] 也必须如实填写：平时的日常陪伴、生活交流与真实互动一律填 direct_fact，只有整段对话明确是双方在即兴玩临时小剧场或对作品台词时才填 roleplay；"
+            "若本段核心结论是对故障/插件/工具原因的猜测或怀疑（未经证实），必须填 hypothetical；\n"
             "- sensitivity 取 low|sensitive|high，cross_scene_safe 仅对无隐私风险的饮食/文艺/爱好/沟通偏好填 true，涉及医疗/心理/财务/住址/人际隐私一律填 false；\n"
             "- key_facts 可选附带 subject_ids（涉及的具体 speaker_id 列表）。\n"
             "25. memory_tier 区分长期留存分量：normal（日常，占 80%+）、important（重要偏好/决定/生活进展，约 15%）、"
             "imprint（仅限私聊中极少数刻骨里程碑/重大承诺/深刻亲密或重大关系转折，<5%；群聊、宠物/影视/玩笑一律不得填 imprint）；"
+            "未经证实的猜测/怀疑（hypothetical）以及一次性工具/插件/接口失败或不可用经历一律只能填 normal（严禁填 important 或 imprint，也不要写成 stable assertion）；"
             "仅 imprint 时用 tier_reason 给不超过 20 字原因，其余留空字符串。\n"
-            "26. 顶层 sensitivity 取 internal（普通记忆）、private（涉及心理/医疗/财务/具体住址/家庭隐私等敏感话题）或 restricted（仅在用户明确要求保密/严禁再提，或涉及自伤等极端隐私危机时填写）。\n"
+            "26. 顶层 sensitivity 取 internal（普通记忆）、private（涉及心理/医疗/财务/具体住址/家庭隐私等敏感话题）或 restricted（仅在用户明确要求保密/严禁再提，或涉及自伤等极端隐私危机时填写）；"
+            "一次性工具/插件/接口调用失败、超时、无响应或“怀疑插件坏了/拿不到工具”属于临时运行态，不得沉淀为长期能力边界：若本窗口仅在排查或讨论一次性工具/插件故障且无其他真实生活与关系内容，直接返回 outcome=no_memory（no_memory_reason 填 transient_tool_failure）；"
+            "若本窗口同时包含其他有价值的日常对话，请在 summary、canonical_summary、key_facts、assertions、associations 与 self_experience 中剥离该工具不可用叙事，仅保留真实生活内容，并将 transient_tool_failure 设为 true、在 affected_tools 列出涉及的工具名（未提具体工具名则留空数组 []），否则 transient_tool_failure 填 false、affected_tools 填 []。\n"
         )
 
     @staticmethod
@@ -985,6 +989,8 @@ class MemorySummarizer:
             '  "memory_tier": "normal|important|imprint",\n'
             '  "tier_reason": "仅 imprint 时填<=20字原因，否则为空字符串",\n'
             '  "sensitivity": "internal|private|restricted",\n'
+            '  "transient_tool_failure": false,\n'
+            '  "affected_tools": [],\n'
         )
 
     @staticmethod
@@ -1570,6 +1576,12 @@ class MemorySummarizer:
                 "memory_tier": memory_tier,
                 "tier_reason": tier_reason,
                 "sensitivity": sensitivity,
+                "transient_tool_failure": bool(payload.get("transient_tool_failure") is True),
+                "affected_tools": [
+                    clean_text(t, 80)
+                    for t in (payload.get("affected_tools") if isinstance(payload.get("affected_tools"), list) else [])
+                    if clean_text(t, 80)
+                ][:12],
                 "open_loops": open_loops,
                 "resolved_open_loop_ids": resolved_open_loop_ids,
                 "_open_loops_structured": open_loops_structured,

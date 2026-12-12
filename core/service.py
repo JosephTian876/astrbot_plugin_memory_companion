@@ -12722,6 +12722,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 },
             )
             self.importance.calibrate(record, source="conversation_summary")
+            _sum_stance = normalize_epistemic_stance(record.metadata.get("summary_epistemic_stance"))
+            _is_transient_tool = bool(record.metadata.get("transient_tool_failure"))
+            _is_speculative = _sum_stance == "hypothetical"
+            if _is_transient_tool or _is_speculative:
+                cap_imp = 0.45 if _is_transient_tool else 0.52
+                cap_conf = 0.45 if _is_speculative else 0.55
+                record.importance = min(float(record.importance or 0.0), cap_imp)
+                record.confidence = min(float(record.confidence or 0.0), cap_conf)
+                record.durability = "short"
+                record.review_status = "pending"
+                if not clean_text(record.valid_to, 80):
+                    ttl_days = 14 if _is_transient_tool else 30
+                    record.valid_to = (
+                        datetime.now(timezone.utc) + timedelta(days=ttl_days)
+                    ).isoformat(timespec="seconds")
+                if _is_transient_tool and "transient_tool_failure" not in record.tags:
+                    record.tags.append("transient_tool_failure")
+                if _is_speculative and "speculative" not in record.tags:
+                    record.tags.append("speculative")
             try:
                 memory_id = await self.store.finish_summary_batch(
                     batch_id,
@@ -13033,6 +13052,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             llm_sens = clean_text(payload.get("sensitivity"), 24).lower()
             if llm_sens in {"internal", "private", "restricted"}:
                 extra["llm_sensitivity"] = llm_sens
+            if payload.get("transient_tool_failure") is True:
+                extra["transient_tool_failure"] = True
+            raw_affected_tools = payload.get("affected_tools")
+            if isinstance(raw_affected_tools, list):
+                cleaned_tools = [
+                    clean_text(t, 80)
+                    for t in raw_affected_tools
+                    if clean_text(t, 80)
+                ][:12]
+                if cleaned_tools:
+                    extra["affected_tools"] = cleaned_tools
             if payload.get("_open_loops_structured") is True:
                 extra["open_loops_structured"] = True
                 extra["open_loops"] = list(payload.get("open_loops") or [])
@@ -13895,6 +13925,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """把 Bot 视角的脱敏经历写成 bot_self 记忆，让她在别的会话里也能想起自己经历过什么。"""
         if not self.config.bool("memory_summary.self_experience_enabled", True):
             return 0
+        if isinstance(payload, dict) and (
+            payload.get("transient_tool_failure") is True
+            or normalize_epistemic_stance(payload.get("summary_epistemic_stance")) == "hypothetical"
+        ):
+            return 0
         text = clean_text(
             (payload or {}).get("self_experience"),
             self.config.int("memory_summary.self_experience_max_chars", 200),
@@ -14014,10 +14049,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 lifecycle="stable_memory",
                 content=fact,
                 evidence=evidence,
-                confidence=0.86,
-                importance=0.6,
-                review_status="auto",
-                tags=["bot_self_fact", "group_origin", kind],
+                confidence=0.55 if bool((payload or {}).get("transient_tool_failure")) else 0.86,
+                importance=0.42 if bool((payload or {}).get("transient_tool_failure")) else 0.6,
+                review_status="pending" if bool((payload or {}).get("transient_tool_failure")) else "auto",
+                tags=(
+                    ["bot_self_fact", "group_origin", kind, "transient_tool_failure"]
+                    if bool((payload or {}).get("transient_tool_failure"))
+                    else ["bot_self_fact", "group_origin", kind]
+                ),
                 metadata={
                     "verified_bot_self_fact": True,
                     "direct_bot_response": True,
@@ -14026,12 +14065,29 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "group_origin": ctx.group_id,
                     "fact_kind": kind,
                     "owner_bot_id": current_bot_id,
+                    **(
+                        {
+                            "transient_tool_failure": True,
+                            "affected_tools": list((payload or {}).get("affected_tools") or [])[:12],
+                        }
+                        if bool((payload or {}).get("transient_tool_failure"))
+                        else {}
+                    ),
                 },
+                durability="short" if bool((payload or {}).get("transient_tool_failure")) else "normal",
+                valid_to=(
+                    (datetime.now(timezone.utc) + timedelta(days=14)).isoformat(timespec="seconds")
+                    if bool((payload or {}).get("transient_tool_failure"))
+                    else ""
+                ),
                 occurred_at=clean_text(source_row.get("occurred_at") or source_row.get("created_at"), 80),
                 source_plugin="memory_companion",
             )
             try:
                 self.importance.calibrate(record, source="verified_group_bot_fact")
+                if bool((payload or {}).get("transient_tool_failure")):
+                    record.importance = min(float(record.importance or 0.0), 0.42)
+                    record.durability = "short"
                 memory_id = await self.store.insert_memory(record)
                 self._schedule_memory_embedding(memory_id, record)
                 created += 1
@@ -20178,6 +20234,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             core_memory_max_chars=core_memory_max_chars,
             max_item_chars=self.config.int("memory_injection.max_item_chars", DEFAULT_MAX_ITEM_CHARS),
             recall_tools_available=recall_tools_available,
+            offered_tools=self._active_request_tool_names(req) if req is not None else None,
         )
         injection_omissions, _diagnostic_included_memory_ids = self.injection.diagnostic_snapshot()
         blocked.extend(injection_omissions)
@@ -20844,6 +20901,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             static_rules_hoisted=_static_rules_hoisted,
             include_current_user_message=_include_current_msg,
             skip_empty_context=True,
+            offered_tools=self._active_request_tool_names(req),
         )
         injection_omissions, _diagnostic_included_memory_ids = self.injection.diagnostic_snapshot()
         blocked.extend(injection_omissions)

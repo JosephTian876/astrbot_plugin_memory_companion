@@ -4450,6 +4450,103 @@ class MemoryStore(SummaryBatchStore):
             END;
             """
         )
+        self._ensure_knowledge_cascade_delete_sync()
+
+    def _ensure_knowledge_cascade_delete_sync(self) -> None:
+        """Cascade-clean derived knowledge graph rows when memories are deleted directly or via API."""
+        if not (
+            self._table_exists_sync("memories")
+            and self._table_exists_sync("knowledge_nodes")
+            and self._table_exists_sync("knowledge_edges")
+        ):
+            return
+        json1_ok = False
+        try:
+            row = self._conn.execute(
+                """SELECT json_valid('{}'), json_extract('{"a":1}', '$.a'), json_remove('{"a":1}', '$.a')"""
+            ).fetchone()
+            json1_ok = bool(row and row[0] == 1)
+        except sqlite3.OperationalError:
+            json1_ok = False
+
+        if json1_ok:
+            try:
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_source_memory "
+                    "ON knowledge_nodes(json_extract(metadata, '$.source_memory_id')) "
+                    "WHERE json_valid(metadata) AND json_extract(metadata, '$.source_memory_id') IS NOT NULL"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_memory_id "
+                    "ON knowledge_nodes(json_extract(metadata, '$.memory_id')) "
+                    "WHERE json_valid(metadata) AND json_extract(metadata, '$.memory_id') IS NOT NULL"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+        rel_edges_sql = (
+            "DELETE FROM relationship_edges WHERE source_memory_id = OLD.id;"
+            if self._table_exists_sync("relationship_edges")
+            else ""
+        )
+        endpoint_orphan_sql = """
+                DELETE FROM knowledge_nodes
+                WHERE id IN (
+                    SELECT source_node_id FROM knowledge_edges WHERE source_memory_id = OLD.id
+                    UNION
+                    SELECT target_node_id FROM knowledge_edges WHERE source_memory_id = OLD.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM knowledge_edges e
+                    WHERE (e.source_node_id = knowledge_nodes.id OR e.target_node_id = knowledge_nodes.id)
+                      AND e.source_memory_id != OLD.id
+                );"""
+        if json1_ok:
+            trigger_sql = f"""
+            DROP TRIGGER IF EXISTS trg_memories_knowledge_cascade_delete;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_knowledge_cascade_delete
+            AFTER DELETE ON memories
+            BEGIN
+                {endpoint_orphan_sql}
+                DELETE FROM knowledge_edges WHERE source_memory_id = OLD.id;
+                {rel_edges_sql}
+                DELETE FROM knowledge_edges
+                WHERE source_node_id IN (
+                    SELECT id FROM knowledge_nodes
+                    WHERE json_valid(metadata) AND json_extract(metadata, '$.memory_id') = OLD.id
+                )
+                OR target_node_id IN (
+                    SELECT id FROM knowledge_nodes
+                    WHERE json_valid(metadata) AND json_extract(metadata, '$.memory_id') = OLD.id
+                );
+                DELETE FROM knowledge_nodes
+                WHERE json_valid(metadata) AND json_extract(metadata, '$.memory_id') = OLD.id;
+                DELETE FROM knowledge_nodes
+                WHERE json_valid(metadata)
+                  AND json_extract(metadata, '$.source_memory_id') = OLD.id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM knowledge_edges e
+                      WHERE e.source_node_id = knowledge_nodes.id
+                         OR e.target_node_id = knowledge_nodes.id
+                  );
+                UPDATE knowledge_nodes
+                SET metadata = json_remove(metadata, '$.source_memory_id')
+                WHERE json_valid(metadata)
+                  AND json_extract(metadata, '$.source_memory_id') = OLD.id;
+            END;
+            """
+        else:
+            trigger_sql = f"""
+            DROP TRIGGER IF EXISTS trg_memories_knowledge_cascade_delete;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_knowledge_cascade_delete
+            AFTER DELETE ON memories
+            BEGIN
+                {endpoint_orphan_sql}
+                DELETE FROM knowledge_edges WHERE source_memory_id = OLD.id;
+                {rel_edges_sql}
+            END;
+            """
+        self._conn.executescript(trigger_sql)
 
     def _ensure_source_query_indexes_sync(self) -> None:
         """Incremental, rebuildable raw-message index and cursor revision."""
@@ -15900,8 +15997,6 @@ class MemoryStore(SummaryBatchStore):
                 """,
                 (safe_limit,),
             ).fetchall()
-            if not rows:
-                return {"deleted_edges": 0, "deleted_nodes": 0}
             edge_ids = [clean_text(r["id"], 120) for r in rows if clean_text(r["id"], 120)]
             candidate_nodes: set[str] = set()
             for r in rows:
@@ -15923,6 +16018,83 @@ class MemoryStore(SummaryBatchStore):
                 if prune_orphan_nodes and candidate_nodes
                 else 0
             )
+            if prune_orphan_nodes:
+                try:
+                    owned_rows = self._conn.execute(
+                        """
+                        SELECT n.id
+                        FROM knowledge_nodes n
+                        LEFT JOIN memories m ON m.id = json_extract(n.metadata, '$.memory_id')
+                        WHERE json_valid(n.metadata)
+                          AND json_extract(n.metadata, '$.memory_id') IS NOT NULL
+                          AND json_extract(n.metadata, '$.memory_id') != ''
+                          AND (m.id IS NULL OR m.lifecycle = 'archived' OR COALESCE(m.validity_status, 'active') != 'active')
+                        ORDER BY n.updated_at ASC, n.id ASC
+                        LIMIT ?
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+                    src_rows = self._conn.execute(
+                        """
+                        SELECT n.id
+                        FROM knowledge_nodes n
+                        LEFT JOIN memories m ON m.id = json_extract(n.metadata, '$.source_memory_id')
+                        WHERE json_valid(n.metadata)
+                          AND json_extract(n.metadata, '$.source_memory_id') IS NOT NULL
+                          AND json_extract(n.metadata, '$.source_memory_id') != ''
+                          AND (m.id IS NULL OR m.lifecycle = 'archived' OR COALESCE(m.validity_status, 'active') != 'active')
+                        ORDER BY n.updated_at ASC, n.id ASC
+                        LIMIT ?
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+                    extra_owned = list(dict.fromkeys(
+                        clean_text(r["id"], 120) for r in owned_rows if clean_text(r["id"], 120)
+                    ))
+                    extra_owned_set = set(extra_owned)
+                    extra_candidates: set[str] = {
+                        clean_text(r["id"], 120)
+                        for r in src_rows
+                        if clean_text(r["id"], 120) and clean_text(r["id"], 120) not in extra_owned_set
+                    }
+                    if extra_owned:
+                        for chunk in _chunk_sequence(extra_owned, SQLITE_IN_CHUNK_SIZE):
+                            placeholders = ",".join("?" for _ in chunk)
+                            for erow in self._conn.execute(
+                                f"SELECT source_node_id, target_node_id FROM knowledge_edges "
+                                f"WHERE source_node_id IN ({placeholders}) OR target_node_id IN ({placeholders})",
+                                [*chunk, *chunk],
+                            ).fetchall():
+                                for nb in (erow["source_node_id"], erow["target_node_id"]):
+                                    nb_id = clean_text(nb, 120)
+                                    if nb_id and nb_id not in extra_owned_set:
+                                        extra_candidates.add(nb_id)
+                            deleted_edges += int(
+                                self._conn.execute(
+                                    f"DELETE FROM knowledge_edges WHERE source_node_id IN ({placeholders}) OR target_node_id IN ({placeholders})",
+                                    [*chunk, *chunk],
+                                ).rowcount or 0
+                            )
+                            deleted_nodes += int(
+                                self._conn.execute(
+                                    f"DELETE FROM knowledge_nodes WHERE id IN ({placeholders})",
+                                    chunk,
+                                ).rowcount or 0
+                            )
+                    if extra_candidates:
+                        deleted_nodes += self._delete_orphan_knowledge_nodes_sync(extra_candidates)
+                        for chunk in _chunk_sequence(sorted(extra_candidates), SQLITE_IN_CHUNK_SIZE):
+                            placeholders = ",".join("?" for _ in chunk)
+                            self._conn.execute(
+                                f"""
+                                UPDATE knowledge_nodes
+                                SET metadata = json_remove(metadata, '$.source_memory_id')
+                                WHERE id IN ({placeholders}) AND json_valid(metadata)
+                                """,
+                                chunk,
+                            )
+                except sqlite3.OperationalError:
+                    pass
         return {"deleted_edges": deleted_edges, "deleted_nodes": deleted_nodes}
 
     async def related_knowledge_terms(
@@ -18063,12 +18235,13 @@ class MemoryStore(SummaryBatchStore):
                     "SELECT id FROM memories WHERE import_batch_id=?",
                     (batch_id,),
                 ).fetchall()
-                memory_ids = [clean_text(row["id"], 120) for row in memory_rows]
+                memory_ids = [clean_text(row["id"], 120) for row in memory_rows if clean_text(row["id"], 120)]
+                if memory_ids:
+                    self._scrub_knowledge_nodes_for_memories_sync(memory_ids)
                 for memory_id in memory_ids:
                     self._conn.execute("DELETE FROM review_queue WHERE memory_id=?", (memory_id,))
                     self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id=?", (memory_id,))
                     self._conn.execute("DELETE FROM relationship_edges WHERE source_memory_id=?", (memory_id,))
-                    self._conn.execute("DELETE FROM knowledge_edges WHERE source_memory_id=?", (memory_id,))
                     self._delete_memory_fts_row(memory_id)
                     deleted["memories"] += int(
                         self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,)).rowcount or 0
@@ -25305,11 +25478,12 @@ class MemoryStore(SummaryBatchStore):
                 memory_id
                 for memory_id, _metadata in self._timeline_reference_memories_sync(targets)
             ]
+            if memory_ids:
+                self._scrub_knowledge_nodes_for_memories_sync(memory_ids)
             for memory_id in memory_ids:
                 self._conn.execute("DELETE FROM review_queue WHERE memory_id=?", (memory_id,))
                 self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id=?", (memory_id,))
                 self._conn.execute("DELETE FROM relationship_edges WHERE source_memory_id=?", (memory_id,))
-                self._conn.execute("DELETE FROM knowledge_edges WHERE source_memory_id=?", (memory_id,))
                 self._delete_memory_fts_row(memory_id)
                 self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
         return len(memory_ids)
@@ -25389,24 +25563,45 @@ class MemoryStore(SummaryBatchStore):
                     node_id = clean_text(node_id, 120)
                     if node_id:
                         candidates.add(node_id)
-            for row in self._conn.execute(
-                f"""
-                SELECT id, json_extract(metadata, '$.memory_id') AS memory_id,
-                       json_extract(metadata, '$.source_memory_id') AS source_memory_id
-                FROM knowledge_nodes
-                WHERE json_valid(metadata)
-                  AND (json_extract(metadata, '$.memory_id') IN ({placeholders})
-                       OR json_extract(metadata, '$.source_memory_id') IN ({placeholders}))
-                """,
-                [*chunk, *chunk],
-            ).fetchall():
-                node_id = clean_text(row["id"], 120)
-                if not node_id:
-                    continue
-                if clean_text(row["memory_id"], 120) in id_set:
-                    owned_nodes.add(node_id)
-                else:
-                    candidates.add(node_id)
+            try:
+                node_rows = self._conn.execute(
+                    f"""
+                    SELECT id, json_extract(metadata, '$.memory_id') AS memory_id,
+                           json_extract(metadata, '$.source_memory_id') AS source_memory_id
+                    FROM knowledge_nodes
+                    WHERE json_valid(metadata)
+                      AND json_extract(metadata, '$.memory_id') IN ({placeholders})
+                    UNION
+                    SELECT id, json_extract(metadata, '$.memory_id') AS memory_id,
+                           json_extract(metadata, '$.source_memory_id') AS source_memory_id
+                    FROM knowledge_nodes
+                    WHERE json_valid(metadata)
+                      AND json_extract(metadata, '$.source_memory_id') IN ({placeholders})
+                    """,
+                    [*chunk, *chunk],
+                ).fetchall()
+                for row in node_rows:
+                    node_id = clean_text(row["id"], 120)
+                    if not node_id:
+                        continue
+                    if clean_text(row["memory_id"], 120) in id_set:
+                        owned_nodes.add(node_id)
+                    else:
+                        candidates.add(node_id)
+            except sqlite3.OperationalError:
+                for row in self._conn.execute(
+                    "SELECT id, metadata FROM knowledge_nodes WHERE metadata LIKE '%memory_id%'"
+                ).fetchall():
+                    meta = json_loads(row["metadata"], {})
+                    if not isinstance(meta, dict):
+                        continue
+                    node_id = clean_text(row["id"], 120)
+                    if not node_id:
+                        continue
+                    if clean_text(meta.get("memory_id"), 120) in id_set:
+                        owned_nodes.add(node_id)
+                    elif clean_text(meta.get("source_memory_id"), 120) in id_set:
+                        candidates.add(node_id)
             counts["knowledge_edges"] += int(
                 self._conn.execute(
                     f"DELETE FROM knowledge_edges WHERE source_memory_id IN ({placeholders})",
@@ -25431,6 +25626,31 @@ class MemoryStore(SummaryBatchStore):
         remaining_candidates = candidates - owned_nodes
         if remaining_candidates:
             counts["knowledge_nodes"] += self._delete_orphan_knowledge_nodes_sync(remaining_candidates)
+        # Scrub dangling metadata.source_memory_id on surviving shared nodes (e.g. person/user nodes)
+        for chunk in _chunk_sequence(ids, 400):
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                self._conn.execute(
+                    f"""
+                    UPDATE knowledge_nodes
+                    SET metadata = json_remove(metadata, '$.source_memory_id')
+                    WHERE json_valid(metadata)
+                      AND json_extract(metadata, '$.source_memory_id') IN ({placeholders})
+                    """,
+                    chunk,
+                )
+            except sqlite3.OperationalError:
+                rows = self._conn.execute(
+                    "SELECT id, metadata FROM knowledge_nodes WHERE metadata LIKE '%source_memory_id%'"
+                ).fetchall()
+                for row in rows:
+                    meta = json_loads(row["metadata"], {})
+                    if isinstance(meta, dict) and clean_text(meta.get("source_memory_id"), 120) in id_set:
+                        meta.pop("source_memory_id", None)
+                        self._conn.execute(
+                            "UPDATE knowledge_nodes SET metadata=? WHERE id=?",
+                            (json_dumps(meta), row["id"]),
+                        )
         return counts
 
     def _scrub_person_knowledge_nodes_sync(self, user_id: str, platform: str = "") -> dict[str, int]:
