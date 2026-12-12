@@ -19,10 +19,13 @@ from array import array
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import io
+import json
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -42,6 +45,28 @@ MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB safety cap for local read
 
 VISUAL_MEMORY_HINTS_HEADER = "<visual_memory_hints>"
 VISUAL_MEMORY_HINTS_FOOTER = "</visual_memory_hints>"
+
+EVENT_OBSERVED_IMAGE_REFS_ATTR = "_memory_observed_image_asset_ids"
+EVENT_OBSERVED_NEW_IMAGE_REFS_ATTR = "_memory_observed_new_image_asset_ids"
+TIMELINE_IMAGE_ASSET_IDS_KEY = "image_asset_ids"
+TIMELINE_IMAGE_REFS_KEY = "image_refs"
+
+_IMAGE_CAPTION_TAG_RE = re.compile(
+    r"<image_caption>(.*?)</image_caption>",
+    re.IGNORECASE | re.DOTALL,
+)
+_GENERIC_IMAGE_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "[图片]",
+        "[动画表情]",
+        "图片",
+        "[image]",
+        "[photo]",
+        "[img]",
+        "image",
+        "[image captioning failed]",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -156,6 +181,15 @@ def _decode_local_image_source(source: Any) -> bytes | None:
     text = source.strip()
     if not text:
         return None
+    if text.startswith("base64://"):
+        b64_part = text[9:].strip()
+        if not b64_part or len(b64_part) > (MAX_INLINE_IMAGE_BYTES * 4 // 3 + 64):
+            return None
+        try:
+            raw = base64.b64decode(b64_part, validate=False)
+            return raw if 0 < len(raw) <= MAX_INLINE_IMAGE_BYTES else None
+        except Exception:
+            return None
     if text.startswith("data:image/") and ";base64," in text:
         b64_part = text.split(";base64,", 1)[1].strip()
         if not b64_part or len(b64_part) > (MAX_INLINE_IMAGE_BYTES * 4 // 3 + 64):
@@ -180,38 +214,144 @@ def _decode_local_image_source(source: Any) -> bytes | None:
     return None
 
 
-def extract_inbound_image_payloads(
+def _clean_image_caption_candidate(value: Any, *, max_chars: int = 320) -> str:
+    """Normalize a real image caption candidate while filtering placeholders and raw URLs."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = clean_text(value, max_chars)
+    if not cleaned:
+        return ""
+    lowered = cleaned.casefold()
+    if lowered in _GENERIC_IMAGE_PLACEHOLDERS:
+        return ""
+    if lowered.startswith(("http://", "https://", "file://", "base64://", "data:image/")):
+        return ""
+    return cleaned
+
+
+def _extract_caption_tags(text: Any, *, max_chars: int = 320) -> list[str]:
+    if not isinstance(text, str) or "<image_caption" not in text.casefold():
+        return []
+    found: list[str] = []
+    for match in _IMAGE_CAPTION_TAG_RE.finditer(text):
+        cleaned = _clean_image_caption_candidate(match.group(1), max_chars=max_chars)
+        if cleaned:
+            found.append(cleaned)
+    return found
+
+
+def _collect_caption_values(raw: Any, *, max_chars: int = 320) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        tagged = _extract_caption_tags(raw, max_chars=max_chars)
+        if tagged:
+            return tagged
+        cleaned = _clean_image_caption_candidate(raw, max_chars=max_chars)
+        return [cleaned] if cleaned else []
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw:
+            out.extend(_collect_caption_values(item, max_chars=max_chars))
+        return out
+    return []
+
+
+def _collect_turn_image_captions(
     event: Any = None,
     req: Any = None,
     *,
     max_images: int = 4,
-) -> list[bytes]:
-    """Collect local/inline image bytes from an AstrBot request or message event."""
+) -> list[str]:
+    """Collect explicit VLM / multimodal image captions from AstrBot request and event context."""
     cap = max(1, int(max_images or 4))
-    out: list[bytes] = []
-    seen_sha: set[str] = set()
+    captions: list[str] = []
 
-    def _add(raw: bytes | None) -> None:
-        if not raw or len(out) >= cap:
+    def _extend(items: Sequence[str]) -> None:
+        for item in items:
+            if item and item not in captions:
+                captions.append(item)
+                if len(captions) >= cap:
+                    return
+
+    if req is not None:
+        parts = getattr(req, "extra_user_content_parts", None)
+        if isinstance(parts, (list, tuple)):
+            for part in parts:
+                part_text = getattr(part, "text", None)
+                if not isinstance(part_text, str):
+                    part_text = part if isinstance(part, str) else ""
+                _extend(_extract_caption_tags(part_text))
+                if len(captions) >= cap:
+                    return captions
+        _extend(_extract_caption_tags(getattr(req, "prompt", None)))
+        if len(captions) >= cap:
+            return captions
+        for attr in ("image_captions", "image_caption"):
+            _extend(_collect_caption_values(getattr(req, attr, None)))
+            if len(captions) >= cap:
+                return captions
+
+    if event is not None:
+        raw_extra = getattr(event, "extra", None)
+        if isinstance(raw_extra, Mapping):
+            for key in (
+                "_memory_inbound_image_captions",
+                "image_captions",
+                "image_caption",
+                "vlm_caption",
+                "multimodal_image_caption",
+            ):
+                _extend(_collect_caption_values(raw_extra.get(key)))
+                if len(captions) >= cap:
+                    return captions
+
+    return captions
+
+
+def _extract_segment_caption(seg: Any) -> str:
+    """Extract an optional non-placeholder description from an Image message segment."""
+    for attr in ("caption", "description", "alt", "summary", "title"):
+        val = getattr(seg, attr, None)
+        cleaned = _clean_image_caption_candidate(val)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def extract_inbound_image_entries(
+    event: Any = None,
+    req: Any = None,
+    *,
+    max_images: int = 4,
+) -> list[tuple[bytes, str]]:
+    """Collect deduplicated ``(image_bytes, caption)`` pairs from AstrBot request/event."""
+    cap = max(1, int(max_images or 4))
+    raw_items: list[tuple[str, bytes]] = []
+    seen_sha: set[str] = set()
+    seg_caption_by_sha: dict[str, str] = {}
+
+    def _add(raw: bytes | None, seg_caption: str = "") -> None:
+        if not raw:
             return
         digest = compute_sha256_hex(raw)
-        if digest and digest not in seen_sha:
+        if not digest:
+            return
+        if seg_caption and digest not in seg_caption_by_sha:
+            seg_caption_by_sha[digest] = seg_caption
+        if digest not in seen_sha and len(raw_items) < cap:
             seen_sha.add(digest)
-            out.append(raw)
+            raw_items.append((digest, raw))
 
     if req is not None:
         for url_or_bytes in getattr(req, "image_urls", None) or ():
             _add(_decode_local_image_source(url_or_bytes))
-            if len(out) >= cap:
-                return out
 
     if event is not None:
         raw_extra = getattr(event, "extra", None)
         if isinstance(raw_extra, Mapping):
             for blob in raw_extra.get("_memory_inbound_images") or ():
                 _add(_decode_local_image_source(blob))
-                if len(out) >= cap:
-                    return out
         msg_obj = getattr(event, "message_obj", None)
         chain = getattr(msg_obj, "message", None) if msg_obj is not None else None
         if isinstance(chain, (list, tuple)):
@@ -219,14 +359,117 @@ def extract_inbound_image_payloads(
                 seg_type = type(seg).__name__.lower()
                 if "image" not in seg_type:
                     continue
+                seg_cap = _extract_segment_caption(seg)
                 for attr in ("bytes", "data", "file", "path", "url"):
                     val = getattr(seg, attr, None)
                     if val:
-                        _add(_decode_local_image_source(val))
+                        _add(_decode_local_image_source(val), seg_caption=seg_cap)
                         break
-                if len(out) >= cap:
-                    return out
+
+    if not raw_items:
+        return []
+
+    turn_captions = _collect_turn_image_captions(event=event, req=req, max_images=cap)
+    entries: list[tuple[bytes, str]] = []
+    for idx, (digest, raw) in enumerate(raw_items[:cap]):
+        caption = ""
+        if idx < len(turn_captions):
+            caption = turn_captions[idx]
+        elif len(turn_captions) == 1:
+            caption = turn_captions[0]
+        if not caption:
+            caption = seg_caption_by_sha.get(digest, "")
+        entries.append((raw, caption))
+    return entries
+
+
+def extract_inbound_image_captions(
+    event: Any = None,
+    req: Any = None,
+    *,
+    max_images: int = 4,
+) -> list[str]:
+    """Return available per-image captions (or turn-level VLM captions if bytes are absent)."""
+    entries = extract_inbound_image_entries(event=event, req=req, max_images=max_images)
+    if entries:
+        return [caption for _blob, caption in entries]
+    return _collect_turn_image_captions(event=event, req=req, max_images=max_images)
+
+
+def extract_inbound_image_payloads(
+    event: Any = None,
+    req: Any = None,
+    *,
+    max_images: int = 4,
+) -> list[bytes]:
+    """Collect local/inline image bytes from an AstrBot request or message event."""
+    return [blob for blob, _caption in extract_inbound_image_entries(event=event, req=req, max_images=max_images)]
+
+
+def build_summary_image_caption(
+    payload: Mapping[str, Any] | None,
+    *,
+    fallback_content: str = "",
+    max_chars: int = 240,
+) -> str:
+    """Derive a concise historical image caption from a landed memory summary payload."""
+    if isinstance(payload, Mapping):
+        for key in ("canonical_summary", "persona_summary", "summary"):
+            candidate = _clean_image_caption_candidate(payload.get(key), max_chars=max_chars)
+            if candidate:
+                return candidate
+    return _clean_image_caption_candidate(fallback_content, max_chars=max_chars)
+
+
+def extract_image_refs_from_metadata(metadata: Any, *, limit: int = 16) -> list[str]:
+    """Extract deduplicated observed image asset IDs from timeline/summary metadata."""
+    parsed = metadata
+    if isinstance(parsed, str):
+        text = parsed.strip()
+        if not text or text == "{}":
+            return []
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return []
+    if not isinstance(parsed, Mapping):
+        return []
+    out: list[str] = []
+    cap = max(1, int(limit or 16))
+    for key in (TIMELINE_IMAGE_ASSET_IDS_KEY, TIMELINE_IMAGE_REFS_KEY, "image_ref", "asset_id"):
+        raw = parsed.get(key)
+        if isinstance(raw, str):
+            val = clean_text(raw, 120)
+            if val and val not in out:
+                out.append(val)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                val = clean_text(item, 120)
+                if val and val not in out:
+                    out.append(val)
+                    if len(out) >= cap:
+                        return out
+        if len(out) >= cap:
+            return out
     return out
+
+
+def parse_iso_utc(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp into a timezone-aware UTC datetime."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 async def record_image_observation(
@@ -277,6 +520,7 @@ async def recall_visual_memories(
     max_hamming: int = DEFAULT_DHASH_MAX_HAMMING,
     min_caption_similarity: float = DEFAULT_CAPTION_MIN_SIMILARITY,
     allow_group_public_in_private: bool = False,
+    exclude_asset_ids: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> tuple[list[ImageMemoryMatch], float]:
     """Recall scoped visual memories by perceptual dHash (<=6 bits) or caption embedding."""
     t0 = time.perf_counter()
@@ -304,6 +548,8 @@ async def recall_visual_memories(
     if not assets:
         return [], round((time.perf_counter() - t0) * 1000.0, 3)
 
+    excluded = {clean_text(x, 120) for x in (exclude_asset_ids or ()) if clean_text(x, 120)}
+
     # Pre-hash inbound images
     probe_hashes: list[tuple[str, str | None]] = [
         (compute_sha256_hex(blob), compute_dhash64(blob))
@@ -315,7 +561,7 @@ async def recall_visual_memories(
 
     for row in assets:
         aid = str(row.get("id") or "")
-        if not aid:
+        if not aid or aid in excluded:
             continue
         row_sha = str(row.get("content_sha256") or "")
         row_dhash = str(row.get("dhash64") or "")

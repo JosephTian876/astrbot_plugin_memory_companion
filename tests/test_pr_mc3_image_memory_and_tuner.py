@@ -4,13 +4,16 @@ ScopeEnvelope Privacy Isolation, Offline Retrieval Auto-Tuner, and CEP /ext/memo
 
 from __future__ import annotations
 
+import base64
 import io
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
 import pytest
 
+from core.astrbot_compat import TextPart
 from core.external_api import (
     ExternalApiKey,
     ExternalApiStore,
@@ -21,12 +24,15 @@ from core.image_memory import (
     VISUAL_MEMORY_HINTS_HEADER,
     compute_dhash64,
     compute_sha256_hex,
+    extract_inbound_image_entries,
     hamming_distance_hex64,
     inject_visual_memory_hints,
     recall_visual_memories,
     record_image_observation,
+    unpack_embedding_f32,
 )
-from core.models import EntityRef, MemoryRecord, SessionContext
+from core.models import EntityRef, MemoryRecord, SessionContext, utc_now
+from core.service import MemoryCompanionService
 from core.store import MemoryStore
 from scripts.tune_retrieval import run_tuner
 
@@ -539,3 +545,660 @@ def test_is_image_asset_accessible_by_key_fail_closed():
     }
     assert is_image_asset_accessible_by_key(priv_key, priv_asset, req_scope="private", req_user="u1") is True
     assert is_image_asset_accessible_by_key(priv_key, {**priv_asset, "session_id": "qq:FriendMessage:u2"}) is False
+
+
+# ---------------------------------------------------------------------------
+# 4. FIX-8 Live E2E: Inbound Caption/Embedding -> Summary Writeback -> Re-sent dHash Recall
+# ---------------------------------------------------------------------------
+
+
+class _FakeImageSeg:
+    def __init__(
+        self,
+        *,
+        file: str = "",
+        data: bytes | None = None,
+        caption: str = "",
+        description: str = "",
+        summary: str = "",
+    ) -> None:
+        self.file = file
+        self.data = data
+        self.caption = caption
+        self.description = description
+        self.summary = summary
+
+
+class _StaticSummaryProvider:
+    def __init__(self, payload: dict[str, object]) -> None:
+        self.payload = payload
+        self.calls = 0
+
+    async def text_chat(self, **_kwargs):
+        self.calls += 1
+        return SimpleNamespace(completion_text=json.dumps(self.payload, ensure_ascii=False))
+
+
+def _live_service_config(*, embedding_enabled: bool = False) -> dict[str, object]:
+    return {
+        "startup": {"background_grace_seconds": 0},
+        "memory_summary": {
+            "enabled": True,
+            "min_events": 1,
+            "trigger_event_count": 1,
+            "max_events_per_summary": 20,
+            "max_retries": 2,
+            "retry_backoff_seconds": 0,
+            "max_calls_per_session_hour": 60,
+            "worthiness_gate_enabled": False,
+        },
+        "memory_capture": {
+            "enabled": True,
+            "capture_user_messages": True,
+            "capture_bot_responses": True,
+            "reliable_sources_enabled": False,
+            "extract_stable_facts": False,
+            "record_relationship_edges": False,
+        },
+        "memory_injection": {
+            "enabled": True,
+            "enable_injection_logs": False,
+        },
+        "core_memory": {"enabled": False},
+        "retrieval": {
+            "mode": "basic",
+            "embedding_enabled": embedding_enabled,
+        },
+        "source_semantic": {"enabled": False},
+    }
+
+
+def _collect_zone_c_text(req: object) -> str:
+    parts = getattr(req, "extra_user_content_parts", None) or []
+    return "\n".join(str(getattr(p, "text", p)) for p in parts)
+
+
+@pytest.mark.asyncio
+async def test_fix8_live_inbound_image_summary_writeback_and_resent_dhash_recall(tmp_path: Path):
+    plugin_root = Path(__file__).resolve().parents[1]
+    service = MemoryCompanionService(
+        context=None,
+        config=_live_service_config(embedding_enabled=False),
+        plugin_root=plugin_root,
+        data_dir=tmp_path,
+    )
+    try:
+        priv_ctx = SessionContext(
+            session_id="qq:FriendMessage:u_alice",
+            platform="qq",
+            scope="private",
+            user_id="u_alice",
+            user_name="阿青",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_img_01",
+            message_text="快看我今天逛街拍的照片",
+        )
+        group_ctx = SessionContext(
+            session_id="qq:GroupMessage:g_public",
+            platform="qq",
+            scope="group",
+            group_id="g_public",
+            user_id="u_bob",
+            user_name="阿哲",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_grp_01",
+            message_text="群里也发一下这张图",
+        )
+        other_priv_ctx = SessionContext(
+            session_id="qq:FriendMessage:u_other",
+            platform="qq",
+            scope="private",
+            user_id="u_other",
+            user_name="小周",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_other_01",
+            message_text="这张照片你见过吗",
+        )
+
+        img = _make_distinct_test_image(0)
+        png_bytes = _encode_image(img, "PNG")
+        jpg_bytes = _encode_image(img.resize((120, 120)), "JPEG", quality=72)
+        assert compute_sha256_hex(png_bytes) != compute_sha256_hex(jpg_bytes)
+
+        # Turn 1: inbound PNG via AstrBot base64:// Image component with placeholder summary="[图片]"
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        event1 = SimpleNamespace(
+            extra={},
+            message_obj=SimpleNamespace(
+                message_id="msg_img_01",
+                message=[_FakeImageSeg(file=f"base64://{b64_png}", summary="[图片]")],
+            ),
+        )
+        original_sys = "FROZEN_SYSTEM_PROMPT_LIVE_V1"
+        req1 = SimpleNamespace(
+            system_prompt=original_sys,
+            prompt="快看我今天逛街拍的照片",
+            extra_user_content_parts=[],
+            image_urls=[],
+            contexts=[],
+        )
+
+        await service.inject_memories(priv_ctx, req1, event=event1)
+        await service.flush_hook_persistence()
+
+        # Turn 1 must NOT self-match its own brand-new image and must keep system_prompt frozen.
+        assert req1.system_prompt == original_sys
+        assert VISUAL_MEMORY_HINTS_HEADER not in _collect_zone_c_text(req1)
+
+        observed_ids = service._event_observed_image_asset_ids(event1)
+        assert len(observed_ids) == 1
+        asset_id = observed_ids[0]
+
+        before_assets = await service.store.list_scoped_image_assets(
+            scope="private",
+            session_id=priv_ctx.session_id,
+            owner_bot_id=priv_ctx.bot_id,
+            persona_id=priv_ctx.persona_id,
+            user_id=priv_ctx.user_id,
+        )
+        assert len(before_assets) == 1
+        assert before_assets[0]["id"] == asset_id
+        assert before_assets[0]["caption"] == ""
+        assert before_assets[0]["linked_memory_ids"] == []
+        assert before_assets[0]["seen_count"] == 1
+
+        # Capture user turn (attaching image_asset_ids/image_refs onto timeline) + bot multimodal reply
+        await service._capture_async(priv_ctx, event1, req1, reply_chain=None)
+        bot_tl_id = await service.store.add_timeline_event(
+            event_type="bot_response",
+            session_id=priv_ctx.session_id,
+            scope="private",
+            subject_id=priv_ctx.bot_id,
+            object_id=priv_ctx.user_id,
+            content="哇，这是维也纳老琴行橱窗里那架古董三角钢琴吧！周末我们一起去听音乐会。",
+            metadata={"sender_name": "和纱", "owner_bot_id": priv_ctx.bot_id},
+            occurred_at=utc_now(),
+        )
+        tl_rows = await service.store.recent_timeline(
+            limit=10,
+            scope="private",
+            session_id=priv_ctx.session_id,
+            entity_id=priv_ctx.user_id,
+        )
+        user_tl_rows = [r for r in tl_rows if r.get("event_type") == "user_message"]
+        assert user_tl_rows
+        user_tl_id = str(user_tl_rows[0]["id"])
+        raw_meta = user_tl_rows[0].get("metadata")
+        parsed_meta = raw_meta if isinstance(raw_meta, dict) else json.loads(raw_meta or "{}")
+        assert asset_id in (parsed_meta.get("image_asset_ids") or [])
+        assert asset_id in (parsed_meta.get("image_refs") or [])
+
+        # Summary writeback binds memory_id & enriches empty caption from summary!
+        summary_provider = _StaticSummaryProvider(
+            {
+                "outcome": "memory",
+                "summary": "2026-12-12 晚上阿青发来维也纳老琴行古董三角钢琴的照片，我们约好周末去听音乐会。",
+                "canonical_summary": "2026-12-12 晚上阿青分享了维也纳老琴行古董三角钢琴的照片并约定周末听音乐会。",
+                "summary_refs": [user_tl_id, bot_tl_id],
+                "topics": ["维也纳老琴行", "音乐会"],
+                "key_facts": [
+                    {
+                        "fact": "阿青分享了维也纳老琴行古董三角钢琴的照片",
+                        "subject_ids": [priv_ctx.user_id],
+                        "refs": [user_tl_id, bot_tl_id],
+                        "evidence": [{"ref": bot_tl_id, "quote": "维也纳老琴行橱窗里那架古董三角钢琴"}],
+                    }
+                ],
+                "assertions": [],
+                "associations": [],
+                "routine_check_notes": [],
+                "self_experience": "",
+                "sentiment": "positive",
+                "memory_tier": "normal",
+                "sensitivity": "internal",
+                "importance": 0.72,
+            }
+        )
+
+        async def _summary_attempts(*_args, **_kwargs):
+            return [{"provider": summary_provider, "provider_id": "p_sum", "source": "primary"}]
+
+        service._summary_provider_attempts = _summary_attempts
+        summary_id = await service.maybe_summarize_session(priv_ctx, force=True)
+        assert summary_id
+
+        summary_mem = await service.store.get_memory(summary_id)
+        assert summary_mem is not None
+        assert asset_id in (summary_mem.metadata.get("image_refs") or [])
+
+        after_summary_assets = await service.store.list_scoped_image_assets(
+            scope="private",
+            session_id=priv_ctx.session_id,
+            owner_bot_id=priv_ctx.bot_id,
+            persona_id=priv_ctx.persona_id,
+            user_id=priv_ctx.user_id,
+        )
+        assert len(after_summary_assets) == 1
+        assert summary_id in after_summary_assets[0]["linked_memory_ids"]
+        assert "维也纳老琴行" in after_summary_assets[0]["caption"]
+        assert after_summary_assets[0]["seen_count"] == 1  # summary bind must NOT inflate seen_count
+
+        # Cross-scope bind attempt MUST fail closed (cannot hijack priv_ctx's asset_id!)
+        hijack_group = await service.store.bind_image_assets_to_memory(
+            memory_id="mem_evil_group",
+            scope="group",
+            owner_bot_id=group_ctx.bot_id,
+            persona_id=group_ctx.persona_id,
+            session_id=group_ctx.session_id,
+            group_id=group_ctx.group_id,
+            user_id=group_ctx.user_id,
+            asset_ids=[asset_id],
+            caption="不应该覆盖私聊图",
+            overwrite_caption=True,
+        )
+        assert hijack_group == []
+
+        # Turn 2: re-send lossy resized JPEG in SAME private session -> <1ms dHash + rich Zone C hint!
+        event2 = SimpleNamespace(
+            extra={"_memory_inbound_images": [jpg_bytes]},
+            message_obj=SimpleNamespace(message_id="msg_img_02", message=[]),
+        )
+        req2 = SimpleNamespace(
+            system_prompt=original_sys,
+            prompt="再看一次这张图",
+            extra_user_content_parts=[],
+            image_urls=[],
+            contexts=[],
+        )
+        priv_ctx2 = SessionContext(
+            session_id=priv_ctx.session_id,
+            platform=priv_ctx.platform,
+            scope="private",
+            user_id=priv_ctx.user_id,
+            user_name=priv_ctx.user_name,
+            bot_id=priv_ctx.bot_id,
+            persona_id=priv_ctx.persona_id,
+            message_id="msg_img_02",
+            message_text="再看一次这张图",
+        )
+
+        # Measure pure recall speed (<1ms typical, <15ms CI ceiling)
+        direct_matches, elapsed_ms = await recall_visual_memories(
+            service.store,
+            ctx=priv_ctx2,
+            image_bytes_list=[jpg_bytes],
+            limit=2,
+        )
+        assert len(direct_matches) == 1
+        assert direct_matches[0].match_kind == "dhash_near"
+        assert direct_matches[0].hamming_distance is not None and direct_matches[0].hamming_distance <= 6
+        assert elapsed_ms < 15.0
+
+        await service.inject_memories(priv_ctx2, req2, event=event2)
+        await service.flush_hook_persistence()
+
+        # Verify Zone C injection has rich historical caption + memory_id and 0 system_prompt drift!
+        assert req2.system_prompt == original_sys
+        zone_c_text = _collect_zone_c_text(req2)
+        assert VISUAL_MEMORY_HINTS_HEADER in zone_c_text
+        assert "维也纳老琴行" in zone_c_text
+        assert f"refs={summary_id}" in zone_c_text
+        assert "（无历史图片说明）" not in zone_c_text
+
+        # Strict ScopeEnvelope isolation on live inject_memories:
+        # Group and another private user sending the EXACT same image get 0 leaked hints!
+        for foreign_ctx in (group_ctx, other_priv_ctx):
+            foreign_req = SimpleNamespace(
+                system_prompt=original_sys,
+                prompt=foreign_ctx.message_text,
+                extra_user_content_parts=[],
+                image_urls=[],
+                contexts=[],
+            )
+            foreign_event = SimpleNamespace(
+                extra={"_memory_inbound_images": [png_bytes, jpg_bytes]},
+                message_obj=SimpleNamespace(message_id=foreign_ctx.message_id, message=[]),
+            )
+            await service.inject_memories(foreign_ctx, foreign_req, event=foreign_event)
+            await service.flush_hook_persistence()
+            assert foreign_req.system_prompt == original_sys
+            assert VISUAL_MEMORY_HINTS_HEADER not in _collect_zone_c_text(foreign_req)
+    finally:
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_fix8_inbound_vlm_caption_async_embedding_and_offline_fallback(tmp_path: Path):
+    plugin_root = Path(__file__).resolve().parents[1]
+    service = MemoryCompanionService(
+        context=None,
+        config=_live_service_config(embedding_enabled=True),
+        plugin_root=plugin_root,
+        data_dir=tmp_path,
+    )
+    try:
+        priv_ctx = SessionContext(
+            session_id="qq:FriendMessage:u_vlm",
+            platform="qq",
+            scope="private",
+            user_id="u_vlm",
+            user_name="小岚",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_vlm_01",
+            message_text="看我刚拍的晚霞",
+        )
+        img_bytes = _encode_image(_make_distinct_test_image(0), "PNG")
+        img_other_bytes = _encode_image(_make_distinct_test_image(1), "PNG")
+
+        embed_calls: list[str] = []
+
+        class _FakeEmbeddingProvider:
+            async def get_embedding(self, text: str) -> list[float]:
+                embed_calls.append(text)
+                return [0.9, 0.2, 0.1, 0.0]
+
+        fake_emb_provider = _FakeEmbeddingProvider()
+
+        async def _resolve_emb(_ctx):
+            return fake_emb_provider, "fake_emb_v1"
+
+        service._resolve_embedding_provider = _resolve_emb
+
+        # AstrBot agent_media.py injects <image_caption>...</image_caption> into extra_user_content_parts
+        vlm_part = (
+            TextPart(text="<image_caption>京都岚山渡月桥旁的秋日红叶与金色晚霞</image_caption>")
+            if TextPart is not None
+            else SimpleNamespace(text="<image_caption>京都岚山渡月桥旁的秋日红叶与金色晚霞</image_caption>")
+        )
+        event1 = SimpleNamespace(
+            extra={"_memory_inbound_images": [img_bytes]},
+            message_obj=SimpleNamespace(message_id="msg_vlm_01", message=[]),
+        )
+        req1 = SimpleNamespace(
+            system_prompt="FROZEN_VLM_SYS",
+            prompt="看我刚拍的晚霞",
+            extra_user_content_parts=[vlm_part],
+            image_urls=[],
+        )
+
+        entries = extract_inbound_image_entries(event=event1, req=req1)
+        assert len(entries) == 1
+        assert entries[0][1] == "京都岚山渡月桥旁的秋日红叶与金色晚霞"
+
+        await service.recall_and_inject_visual_hints(priv_ctx, req1, event=event1)
+        await service.flush_hook_persistence()
+
+        assert embed_calls == ["京都岚山渡月桥旁的秋日红叶与金色晚霞"]
+        assets = await service.store.list_scoped_image_assets(
+            scope="private",
+            session_id=priv_ctx.session_id,
+            owner_bot_id=priv_ctx.bot_id,
+            persona_id=priv_ctx.persona_id,
+            user_id=priv_ctx.user_id,
+        )
+        assert len(assets) == 1
+        asset_id = assets[0]["id"]
+        assert assets[0]["caption"] == "京都岚山渡月桥旁的秋日红叶与金色晚霞"
+        stored_vec = unpack_embedding_f32(assets[0]["embedding_blob"])
+        assert len(stored_vec) == 4
+
+        # Summary writeback binds memory_id while PRESERVING the existing rich VLM caption!
+        bound = await service._bind_summary_image_assets(
+            priv_ctx,
+            [{"id": "tl_1", "occurred_at": utc_now(), "metadata": {"image_asset_ids": [asset_id]}}],
+            {"canonical_summary": "泛泛的对话总结不应覆盖已有精准视觉描述"},
+            "mem_vlm_summary_01",
+        )
+        assert len(bound) == 1
+        assert "mem_vlm_summary_01" in bound[0]["linked_memory_ids"]
+        assert bound[0]["caption"] == "京都岚山渡月桥旁的秋日红叶与金色晚霞"
+
+        # Text-only follow-up recalls the visual memory via caption_vector cosine similarity!
+        req_text = SimpleNamespace(
+            system_prompt="FROZEN_VLM_SYS",
+            prompt="还记得京都岚山那张晚霞吗",
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        matches = await service.recall_and_inject_visual_hints(
+            priv_ctx,
+            req_text,
+            query_embedding=[0.88, 0.24, 0.11, 0.0],
+        )
+        assert len(matches) == 1
+        assert matches[0].match_kind == "caption_vector"
+        assert req_text.system_prompt == "FROZEN_VLM_SYS"
+        hint_text = _collect_zone_c_text(req_text)
+        assert "京都岚山渡月桥" in hint_text
+        assert "refs=mem_vlm_summary_01" in hint_text
+
+        # Offline / failing embedding provider must gracefully fall back without raising
+        # First verify summary-enriched caption (when inbound caption was empty) also backfills embedding_blob!
+        img_summary_embed_bytes = _encode_image(_make_distinct_test_image(0).resize((100, 100)), "PNG")
+        priv_ctx_sum = SessionContext(
+            session_id="qq:FriendMessage:u_vlm_sum",
+            platform="qq",
+            scope="private",
+            user_id="u_vlm_sum",
+            user_name="小岚",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_vlm_sum_01",
+            message_text="",
+        )
+        saved_no_cap = await service.observe_inbound_images(
+            priv_ctx_sum,
+            image_bytes_list=[img_summary_embed_bytes],
+        )
+        assert len(saved_no_cap) == 1
+        assert saved_no_cap[0]["caption"] == ""
+        assert saved_no_cap[0]["has_embedding"] is False
+        await service._bind_summary_image_assets(
+            priv_ctx_sum,
+            [{"id": "tl_sum_emb", "occurred_at": utc_now(), "metadata": {"image_asset_ids": [saved_no_cap[0]["id"]]}}],
+            {"canonical_summary": "2026-12-12 晚上在音乐厅门口拍的金色灯光海报。"},
+            "mem_sum_emb_01",
+        )
+        await service.flush_hook_persistence()
+        sum_emb_assets = await service.store.list_scoped_image_assets(
+            scope="private",
+            session_id=priv_ctx_sum.session_id,
+            owner_bot_id=priv_ctx_sum.bot_id,
+            persona_id=priv_ctx_sum.persona_id,
+            user_id=priv_ctx_sum.user_id,
+        )
+        assert len(sum_emb_assets) == 1
+        assert "音乐厅门口" in sum_emb_assets[0]["caption"]
+        assert "mem_sum_emb_01" in sum_emb_assets[0]["linked_memory_ids"]
+        assert len(unpack_embedding_f32(sum_emb_assets[0]["embedding_blob"])) == 4
+
+        # Offline / failing embedding provider must gracefully fall back without raising
+        class _OfflineEmbeddingProvider:
+            async def get_embedding(self, _text: str) -> list[float]:
+                raise RuntimeError("embedding gateway offline")
+
+        async def _resolve_offline(_ctx):
+            return _OfflineEmbeddingProvider(), "offline_emb"
+
+        service._resolve_embedding_provider = _resolve_offline
+        event_offline = SimpleNamespace(
+            extra={},
+            message_obj=SimpleNamespace(
+                message_id="msg_vlm_02",
+                message=[
+                    _FakeImageSeg(
+                        data=img_other_bytes,
+                        description="咖啡馆靠窗位置的拿铁拉花特写",
+                    )
+                ],
+            ),
+        )
+        saved_offline = await service.observe_inbound_images(priv_ctx, event=event_offline)
+        await service.flush_hook_persistence()
+        assert len(saved_offline) == 1
+        assert saved_offline[0]["caption"] == "咖啡馆靠窗位置的拿铁拉花特写"
+        assets_after = await service.store.list_scoped_image_assets(
+            scope="private",
+            session_id=priv_ctx.session_id,
+            owner_bot_id=priv_ctx.bot_id,
+            persona_id=priv_ctx.persona_id,
+            user_id=priv_ctx.user_id,
+        )
+        coffee_row = next(a for a in assets_after if a["id"] == saved_offline[0]["id"])
+        assert coffee_row["embedding_blob"] is None
+    finally:
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_fix8_image_only_time_window_binding_and_tool_loop_idempotency(tmp_path: Path):
+    plugin_root = Path(__file__).resolve().parents[1]
+    service = MemoryCompanionService(
+        context=None,
+        config=_live_service_config(embedding_enabled=False),
+        plugin_root=plugin_root,
+        data_dir=tmp_path,
+    )
+    try:
+        priv_ctx = SessionContext(
+            session_id="qq:FriendMessage:u_imgonly",
+            platform="qq",
+            scope="private",
+            user_id="u_imgonly",
+            user_name="小枫",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_only_01",
+            message_text="",
+        )
+        png_bytes = _encode_image(_make_distinct_test_image(0), "PNG")
+        event1 = SimpleNamespace(
+            extra={"_memory_inbound_images": [png_bytes]},
+            message_obj=SimpleNamespace(message_id="msg_only_01", message=[]),
+        )
+        req1 = SimpleNamespace(
+            system_prompt="FROZEN_TOOL_LOOP_SYS",
+            prompt="",
+            extra_user_content_parts=[],
+            image_urls=[],
+            contexts=[],
+        )
+
+        # First call observes image (seen_count=1); second call on SAME event (tool-loop retry)
+        # must NOT self-match or double-increment seen_count!
+        m1 = await service.recall_and_inject_visual_hints(priv_ctx, req1, event=event1)
+        m2 = await service.recall_and_inject_visual_hints(priv_ctx, req1, event=event1)
+        assert m1 == []
+        assert m2 == []
+
+        assets_before = await service.store.list_scoped_image_assets(
+            scope="private",
+            session_id=priv_ctx.session_id,
+            owner_bot_id=priv_ctx.bot_id,
+            persona_id=priv_ctx.persona_id,
+            user_id=priv_ctx.user_id,
+        )
+        assert len(assets_before) == 1
+        assert assets_before[0]["seen_count"] == 1
+
+        # Image-only turn has no user_message row with image_asset_ids, only a bot_response row in window.
+        now_iso = utc_now()
+        bound = await service._bind_summary_image_assets(
+            priv_ctx,
+            [{"id": "tl_bot_only", "occurred_at": now_iso, "metadata": {}}],
+            {"canonical_summary": "2026-12-12 晚上小枫发来雨夜便利店门口的橘猫照片。"},
+            "mem_imgonly_01",
+        )
+        assert len(bound) == 1
+        assert "mem_imgonly_01" in bound[0]["linked_memory_ids"]
+        assert "橘猫" in bound[0]["caption"]
+        assert bound[0]["seen_count"] == 1
+
+        # Re-sent image in a NEW turn now recalls the bound caption + memory_id!
+        event2 = SimpleNamespace(
+            extra={"_memory_inbound_images": [png_bytes]},
+            message_obj=SimpleNamespace(message_id="msg_only_02", message=[]),
+        )
+        req2 = SimpleNamespace(
+            system_prompt="FROZEN_TOOL_LOOP_SYS",
+            prompt="",
+            extra_user_content_parts=[],
+            image_urls=[],
+            contexts=[],
+        )
+        m3 = await service.recall_and_inject_visual_hints(priv_ctx, req2, event=event2)
+        assert len(m3) == 1
+        assert req2.system_prompt == "FROZEN_TOOL_LOOP_SYS"
+        hint = _collect_zone_c_text(req2)
+        assert "橘猫" in hint
+        assert "refs=mem_imgonly_01" in hint
+
+        # Group-scope image observation + summary binding recalls inside the SAME group
+        # for another member, and NEVER leaks into another group!
+        grp_a_bob = SessionContext(
+            session_id="qq:GroupMessage:g_alpha",
+            platform="qq",
+            scope="group",
+            group_id="g_alpha",
+            user_id="u_bob",
+            user_name="阿哲",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_ga_01",
+            message_text="",
+        )
+        grp_a_carol = SessionContext(
+            session_id="qq:GroupMessage:g_alpha",
+            platform="qq",
+            scope="group",
+            group_id="g_alpha",
+            user_id="u_carol",
+            user_name="小夏",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_ga_02",
+            message_text="",
+        )
+        grp_b_dave = SessionContext(
+            session_id="qq:GroupMessage:g_beta",
+            platform="qq",
+            scope="group",
+            group_id="g_beta",
+            user_id="u_dave",
+            user_name="老周",
+            bot_id="bot_1",
+            persona_id="kazusa",
+            message_id="msg_gb_01",
+            message_text="",
+        )
+        grp_img = _encode_image(_make_distinct_test_image(1), "PNG")
+        ev_ga = SimpleNamespace(extra={"_memory_inbound_images": [grp_img]}, message_obj=SimpleNamespace(message=[]))
+        req_ga = SimpleNamespace(system_prompt="FROZEN_GRP_SYS", prompt="", extra_user_content_parts=[], image_urls=[])
+        await service.recall_and_inject_visual_hints(grp_a_bob, req_ga, event=ev_ga)
+        ga_ids = service._event_observed_image_asset_ids(ev_ga)
+        assert len(ga_ids) == 1
+        await service._bind_summary_image_assets(
+            grp_a_bob,
+            [{"id": "tl_ga_1", "occurred_at": utc_now(), "metadata": {"image_asset_ids": ga_ids}}],
+            {"canonical_summary": "2026-12-12 群里阿哲发了排练室鼓组的照片。"},
+            "mem_ga_01",
+        )
+        req_carol = SimpleNamespace(system_prompt="FROZEN_GRP_SYS", prompt="", extra_user_content_parts=[], image_urls=[])
+        ev_carol = SimpleNamespace(extra={"_memory_inbound_images": [grp_img]}, message_obj=SimpleNamespace(message=[]))
+        carol_hits = await service.recall_and_inject_visual_hints(grp_a_carol, req_carol, event=ev_carol)
+        assert len(carol_hits) == 1
+        assert "排练室鼓组" in _collect_zone_c_text(req_carol)
+        assert "refs=mem_ga_01" in _collect_zone_c_text(req_carol)
+        assert req_carol.system_prompt == "FROZEN_GRP_SYS"
+
+        req_beta = SimpleNamespace(system_prompt="FROZEN_GRP_SYS", prompt="", extra_user_content_parts=[], image_urls=[])
+        ev_beta = SimpleNamespace(extra={"_memory_inbound_images": [grp_img]}, message_obj=SimpleNamespace(message=[]))
+        beta_hits = await service.recall_and_inject_visual_hints(grp_b_dave, req_beta, event=ev_beta)
+        assert beta_hits == []
+        assert VISUAL_MEMORY_HINTS_HEADER not in _collect_zone_c_text(req_beta)
+    finally:
+        service.close()
