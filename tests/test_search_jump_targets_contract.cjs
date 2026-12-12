@@ -981,3 +981,49 @@ test("Contract 10 (BUG-4): mobile appearance.dark_mode picks visible #topbarThem
   assert.equal(deepField.classList.contains("is-search-hit"), true);
 });
 
+test("Contract 11: ACL/.content scroll-lock, people.css desktop search floor, and card search-hit pulse guards", () => {
+  const appCss = fs.readFileSync(path.join(PANEL_DIR, "app.css"), "utf8");
+  const peopleCss = fs.readFileSync(path.join(PANEL_DIR, "people.css"), "utf8");
+
+  assert.doesNotMatch(appCss, /\.acl-modal-backdrop\.is-open/, "app.css 不得保留失效选择器 .acl-modal-backdrop.is-open");
+  assert.match(appCss, /html:has\(\.acl-modal-overlay\),\s*body:has\(\.acl-modal-overlay\)/i, "app.css 应锁定 .acl-modal-overlay 的 html/body 滚动");
+  assert.match(
+    appCss,
+    /body:has\(\.acl-modal-overlay\)\s+\.content[\s\S]*?overflow\s*:\s*hidden/i,
+    "app.css 应在 .acl-modal-overlay 打开时锁定桌面滚动容器 .content"
+  );
+
+  const desktopPeopleBody = peopleCss.match(/^\.cfg-search-body\s*\{([^}]*)\}/m);
+  assert.ok(desktopPeopleBody, "people.css 应声明顶层 .cfg-search-body 规则");
+  assert.match(desktopPeopleBody[1], /min-height\s*:\s*360px/i, "people.css 桌面端 .cfg-search-body 应保持 360px 防跳动下限");
+  assert.match(
+    peopleCss,
+    /@media\s*\(max-height:\s*620px\)\s*\{[\s\S]*?\.cfg-search-body\s*\{[^}]*min-height\s*:\s*0\b/i,
+    "people.css 矮屏下 .cfg-search-body 应回落至 min-height: 0"
+  );
+
+  const searchHitTargets = [
+    "#promptsHeroCard",
+    "#coreManageCard",
+    "#microConsoleCard",
+    "#chatImportPrimaryCard",
+    "#externalApiCard",
+    "#inspectBulkStrip",
+    ".perf-group",
+    ".ledger-card-wrap",
+  ];
+  for (const target of searchHitTargets) {
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.match(
+      appCss,
+      new RegExp(`${escaped}\\.is-search-hit[\\s\\S]*?animation\\s*:\\s*mc-search-ring-pulse`, "i"),
+      `app.css 应为 ${target} 提供 .is-search-hit 脉冲高亮动画`
+    );
+    assert.match(
+      appCss,
+      new RegExp(`@media\\s*\\(prefers-reduced-motion:\\s*reduce\\)\\s*\\{[\\s\\S]*?${escaped}\\.is-search-hit[\\s\\S]*?animation\\s*:\\s*none`, "i"),
+      `app.css 应为 ${target}.is-search-hit 提供 reduced-motion 静态降级`
+    );
+  }
+});
+
