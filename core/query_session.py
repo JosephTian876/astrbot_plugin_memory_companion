@@ -343,11 +343,34 @@ def _v3_binding_matches(service: Any, event: Any, ctx: Any) -> bool:
         return False
 
 
-def _invalid_arguments_feedback(operation: Any, params: Any, *, status_with_notes: bool = False) -> dict[str, str]:
+def source_range_batch_offered(service: Any, ctx: Any = None, event: Any = None) -> bool:
+    """Return True only when source_query_v2 (`range_batch`) is actively offered."""
+    config = getattr(service, "config", None)
+    if config is None or not config.bool("memory_tools.enable_source_query_v2", False):
+        return False
+    if ctx is not None:
+        checker = getattr(service, "_memory_reconstruction_enabled", None)
+        if callable(checker) and not checker(ctx):
+            return False
+    if event is not None and hasattr(event, "_memory_source_query_v2"):
+        return bool(getattr(event, "_memory_source_query_v2", False))
+    return True
+
+
+def _invalid_arguments_feedback(
+    operation: Any,
+    params: Any,
+    *,
+    status_with_notes: bool = False,
+    range_batch_enabled: bool = False,
+) -> dict[str, str]:
     """Produce concise self-correcting detail/hint for invalid_query_arguments."""
     if operation == "sources":
         from .source_query import diagnose_source_query_parameters
-        detail, hint = diagnose_source_query_parameters(params)
+        detail, hint = diagnose_source_query_parameters(
+            params,
+            range_batch_enabled=range_batch_enabled,
+        )
         return {"detail": detail[:240], "hint": hint[:240]}
     hint_map = {
         "recall": "recall 需要非空字符串 query 与可选 1-10 的整数 top_k。",
@@ -404,7 +427,11 @@ async def execute(service: Any, event: Any, operation: str = "status", parameter
         return {
             **result,
             "error": "invalid_query_arguments",
-            **_invalid_arguments_feedback(operation, params),
+            **_invalid_arguments_feedback(
+                operation,
+                params,
+                range_batch_enabled=source_range_batch_offered(service, event=event),
+            ),
         }
     raw_ctx = await service.identity.resolve_event_context(event)
     ctx = service._normalized_session_context(raw_ctx)
@@ -510,7 +537,11 @@ async def execute_v3(service: Any, event: Any, operation: str = "status", parame
         return {
             **result,
             "error": "invalid_query_arguments",
-            **_invalid_arguments_feedback(operation, params),
+            **_invalid_arguments_feedback(
+                operation,
+                params,
+                range_batch_enabled=source_range_batch_offered(service, event=event),
+            ),
         }
 
     raw_ctx = await service.identity.resolve_event_context(event)
