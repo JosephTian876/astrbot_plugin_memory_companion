@@ -92,9 +92,17 @@ class TargetRecallFilter:
         )
         for token in tokens:
             remainder = remainder.replace(token, " ")
+        from .time_intent import parse_time_intent
+
+        time_match = parse_time_intent(query)
+        matched_span = clean_text(getattr(time_match, "label", ""), 80).casefold()
+        if matched_span:
+            remainder = remainder.replace(matched_span, " ")
         remainder = _NUMERIC_DATE_RE.sub(" ", remainder)
         remainder = _PUNCT_SPACE_RE.sub("", remainder)
-        return len(remainder) <= 4
+        if len(remainder) <= 4:
+            return True
+        return len(remainder) <= 6 and remainder.endswith(("什么", "啥"))
 
     def cache_key_dict(self) -> dict[str, Any]:
         return {

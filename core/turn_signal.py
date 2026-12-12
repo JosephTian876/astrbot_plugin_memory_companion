@@ -329,13 +329,17 @@ def analyze_turn_signal(
 
 
 def _is_structural_context_dependent(compact: str, raw_text: str = "") -> bool:
-    """Detect elliptical short follow-up questions purely via length and question punctuation."""
+    """Detect elliptical short follow-up questions or demonstrative back-references."""
     if not compact:
         return False
     if _is_structural_standalone_request(raw_text):
         return False
     has_question = ("?" in raw_text) or ("？" in raw_text)
-    return bool(has_question and len(compact) <= 10)
+    if not has_question:
+        return False
+    if len(compact) <= 4:
+        return True
+    return len(compact) <= 12 and ("那个" in compact or "这个" in compact)
 
 
 def _compact_message(text: str) -> str:
