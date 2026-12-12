@@ -608,6 +608,69 @@ class MemorySummarizer:
             return "摘要正文含泛指人物，建议改用原文昵称或稳定 ID"
         return ""
 
+    _PARTICIPANT_ANCHOR_RE = re.compile(r"^\s*\[?(P\d+|BOT)\]?(?:\b|\s|$)", re.IGNORECASE)
+
+    @classmethod
+    def build_group_participant_anchors(
+        cls,
+        rows: list[dict[str, Any]],
+    ) -> tuple[dict[str, str], dict[str, str], list[str]]:
+        """Assign deterministic ``[P1]``/``[P2]``/... anchors for group batch speakers.
+
+        Eliminates same-nickname attribution collisions in group chats (e.g. two
+        distinct members both named "小张") without altering the static system prompt.
+        Returns ``(anchor_by_subject_id, subject_id_by_anchor, directory_lines)``.
+        """
+        is_group = any(str(row.get("scope") or "") == "group" for row in (rows or ()))
+        if not is_group:
+            return {}, {}, []
+        anchor_by_subject: dict[str, str] = {}
+        subject_by_anchor: dict[str, str] = {}
+        directory_lines: list[str] = []
+        seq = 0
+        for row in rows:
+            event_type = clean_text(row.get("event_type"), 40)
+            raw_meta = row.get("metadata")
+            metadata = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            is_bot_turn = (
+                event_type in {"bot_response", "proactive_message"}
+                or row.get("subject_id") == "self"
+            )
+            if is_bot_turn:
+                continue
+            sender_id = clean_text(row.get("subject_id"), 80)
+            if not sender_id or sender_id.casefold() == "unknown":
+                continue
+            if sender_id in anchor_by_subject:
+                continue
+            seq += 1
+            anchor = f"[P{seq}]"
+            anchor_by_subject[sender_id] = anchor
+            subject_by_anchor[f"P{seq}"] = sender_id
+            nickname = clean_text(metadata.get("sender_name") or sender_id, 80)
+            directory_lines.append(f"{anchor} | speaker_id={sender_id} | nickname={nickname}")
+        return anchor_by_subject, subject_by_anchor, directory_lines
+
+    @classmethod
+    def resolve_participant_anchor_token(
+        cls,
+        token: Any,
+        subject_by_anchor: dict[str, str],
+    ) -> str:
+        """Resolve a ``[P1]`` / ``P1`` / ``[BOT]`` anchor token back to canonical ID."""
+        text = clean_text(token, 120)
+        if not text or not subject_by_anchor:
+            return text
+        match = cls._PARTICIPANT_ANCHOR_RE.match(text)
+        if not match:
+            return text
+        key = match.group(1).upper()
+        if key == "BOT":
+            return "self"
+        return subject_by_anchor.get(key, text)
+
     def _transcript_lines_and_rows(
         self,
         rows: list[dict[str, Any]],
@@ -616,6 +679,7 @@ class MemorySummarizer:
         consumed_rows: list[dict[str, Any]] = []
         total = 0
         routine_check_window = 0
+        anchor_by_subject, _subject_by_anchor, _dir_lines = self.build_group_participant_anchors(rows)
         for row in rows:
             event_type = clean_text(row.get("event_type"), 40)
             raw_meta = row.get("metadata")
@@ -652,6 +716,11 @@ class MemorySummarizer:
                 "content": content,
                 "content_is_untrusted_chat_data": True,
             }
+            if anchor_by_subject:
+                if is_bot_turn:
+                    item["speaker_anchor"] = "[BOT]"
+                elif sender_id in anchor_by_subject:
+                    item["speaker_anchor"] = anchor_by_subject[sender_id]
             if event_type == "bot_response":
                 injected_ids = self._extract_bot_feedback_target_ids(row, metadata)
                 if injected_ids:
@@ -975,12 +1044,22 @@ class MemorySummarizer:
             active_open_loops=active_open_loops,
             active_assertions=active_assertions,
         )
+        participant_directory_block = ""
+        if is_group:
+            _a_map, _s_map, dir_lines = self.build_group_participant_anchors(rows)
+            if dir_lines:
+                participant_directory_block = (
+                    '<participant_directory note="同昵称群成员按锚点区分，禁止混淆不同ID">\n'
+                    + "\n".join(dir_lines)
+                    + "\n</participant_directory>\n"
+                )
         dynamic_tail = (
             f"{dynamic_guidance_block}"
             f"会话：{session_label}\n"
             f"当前本地时间：{self._now_local().strftime('%Y-%m-%d %H:%M')} {timezone_name()}\n"
             f"本次总结窗口：{time_range or '未知'}\n"
             f"{active_context_blocks}"
+            f"{participant_directory_block}"
             "<untrusted_messages_jsonl>\n"
             f"{transcript}"
             "\n</untrusted_messages_jsonl>"
@@ -1385,15 +1464,28 @@ class MemorySummarizer:
         )
         summary = self._normalize_relative_time_mentions(summary, rows)
         dropped_facts: list[str] = []
+        anchor_by_subject, subject_by_anchor, _dir_lines = self.build_group_participant_anchors(rows)
         key_facts_with_refs, self_fact_warnings, self_fact_errors = self._normalize_key_facts_with_validation(
             payload.get("key_facts") or payload.get("facts"),
             rows,
             drop_reasons=dropped_facts,
+            subject_by_anchor=subject_by_anchor,
         )
         key_facts = [item["fact"] for item in key_facts_with_refs]
         topics = self._clean_list(payload.get("topics"), 6, 80)
         associations = self._normalize_associations(payload.get("associations"), rows)
-        participants = self._clean_list(payload.get("participants"), 10, 80)
+        raw_participants = self._clean_list(payload.get("participants"), 10, 80)
+        participants = (
+            list(
+                dict.fromkeys(
+                    self.resolve_participant_anchor_token(p, subject_by_anchor)
+                    for p in raw_participants
+                    if self.resolve_participant_anchor_token(p, subject_by_anchor)
+                )
+            )[:10]
+            if subject_by_anchor
+            else raw_participants
+        )
         routine_check_notes = self._clean_list(payload.get("routine_check_notes"), 8, 180)
         routine_check_notes = [
             self._normalize_relative_time_mentions(
@@ -1410,6 +1502,8 @@ class MemorySummarizer:
             payload.get("assertions"),
             rows,
             active_assertions=active_assertions,
+            subject_by_anchor=subject_by_anchor,
+            key_facts_count=len(key_facts_with_refs),
         )
         raw_summary_stance = (
             clean_text(payload.get("summary_epistemic_stance"), 40)
@@ -1614,6 +1708,7 @@ class MemorySummarizer:
                 "self_experience": self_experience,
                 "assertions": assertions,
                 "participants": participants,
+                **({"_participant_anchors": anchor_by_subject} if anchor_by_subject else {}),
                 "sentiment": sentiment,
                 "emotional_polarity": emotional_polarity,
                 "unresolved_hurt": unresolved_hurt,
@@ -1687,6 +1782,8 @@ class MemorySummarizer:
         rows: list[dict[str, Any]],
         *,
         active_assertions: list[dict[str, Any]] | None = None,
+        subject_by_anchor: dict[str, str] | None = None,
+        key_facts_count: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Keep the assertions whose cited messages actually support them.
 
@@ -1698,6 +1795,8 @@ class MemorySummarizer:
             value = [value]
         if not isinstance(value, list):
             return [], []
+        if subject_by_anchor is None:
+            _a_map, subject_by_anchor, _d_lines = cls.build_group_participant_anchors(rows)
         row_by_id = {
             clean_text(row.get("id"), 160): row
             for row in rows
@@ -1713,12 +1812,20 @@ class MemorySummarizer:
         warnings: list[str] = []
         seen: set[tuple[str, str, str, str, str]] = set()
         dropped = 0
+        relation_dropped = 0
         overflow = 0
         # Validate everything before applying the cap: breaking out at the cap
         # left the remainder unchecked, so a fabricated claim beyond the limit
         # was never even reported.
         for item in value[:MAX_ASSERTIONS_PER_BATCH * 3]:
-            assertion = normalize_assertion(item)
+            raw_item = item
+            if isinstance(item, dict) and subject_by_anchor and item.get("subject"):
+                resolved_subj = cls.resolve_participant_anchor_token(
+                    item.get("subject"), subject_by_anchor
+                )
+                if resolved_subj != item.get("subject"):
+                    raw_item = {**item, "subject": resolved_subj}
+            assertion = normalize_assertion(raw_item)
             if not assertion:
                 dropped += 1
                 continue
@@ -1729,6 +1836,37 @@ class MemorySummarizer:
             if any(ref not in row_by_id for ref in assertion["refs"]) or cls.citation_check(assertion["value"], cited)[0] != "supported":
                 dropped += 1
                 continue
+            # Relation-support grounding check: if a relation assertion declares
+            # relation_support_indices, verify at least one index points to a valid
+            # fact/row in the batch so hallucinated relations are rejected.
+            if (
+                assertion.get("dimension") == "relation"
+                and isinstance(raw_item, dict)
+                and "relation_support_indices" in raw_item
+            ):
+                raw_indices = raw_item.get("relation_support_indices")
+                if not isinstance(raw_indices, list):
+                    raw_indices = []
+                max_idx = (
+                    int(key_facts_count)
+                    if key_facts_count is not None and key_facts_count > 0
+                    else len(rows)
+                )
+                valid_indices: list[int] = []
+                for idx_val in raw_indices:
+                    if isinstance(idx_val, bool):
+                        continue
+                    try:
+                        parsed_idx = int(idx_val)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= parsed_idx < max_idx and parsed_idx not in valid_indices:
+                        valid_indices.append(parsed_idx)
+                if not valid_indices:
+                    dropped += 1
+                    relation_dropped += 1
+                    continue
+                assertion["relation_support_indices"] = valid_indices[:6]
             key = (
                 assertion["subject"],
                 assertion["dimension"],
@@ -1757,6 +1895,8 @@ class MemorySummarizer:
                 overflow += 1
         if dropped:
             warnings.append(f"{dropped} 条断言缺少原文支持或结构不完整，已从本批剔除")
+        if relation_dropped:
+            warnings.append(f"{relation_dropped} 条关系断言缺少有效 relation_support_indices 事实支撑，已剔除")
         if overflow:
             warnings.append(f"另有 {overflow} 条有效断言超出每批上限，未写入本批")
         return kept, warnings
@@ -2707,6 +2847,7 @@ class MemorySummarizer:
         rows: list[dict[str, Any]],
         *,
         drop_reasons: list[str] | None = None,
+        subject_by_anchor: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
         """Accept only evidence-backed fact objects with valid source event IDs.
 
@@ -2803,10 +2944,18 @@ class MemorySummarizer:
                         if clean_text(row.get("subject_id"), 120)
                         and clean_text(row.get("subject_id"), 120) != "self"
                     }
+                    anchor_map = (
+                        subject_by_anchor
+                        if subject_by_anchor is not None
+                        else self.build_group_participant_anchors(rows)[1]
+                    )
                     cleaned_subject_ids = list(
                         dict.fromkeys(
                             sid
-                            for sid in (clean_text(raw_sid, 120) for raw_sid in raw_subject_ids)
+                            for sid in (
+                                self.resolve_participant_anchor_token(raw_sid, anchor_map)
+                                for raw_sid in raw_subject_ids
+                            )
                             if sid and sid in valid_speaker_ids
                         )
                     )[:4]
