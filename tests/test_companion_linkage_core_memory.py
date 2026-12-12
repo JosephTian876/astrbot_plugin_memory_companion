@@ -513,7 +513,13 @@ class CompanionLinkageCoreMemoryTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 ts_newest = now.isoformat(timespec="seconds")
                 ts_older = (now - timedelta(hours=3)).isoformat(timespec="seconds")
-                expected_date = now.astimezone(local_tz()).date().isoformat()
+                expected_dates = [
+                    (now if idx < 3 else now - timedelta(hours=3))
+                    .astimezone(local_tz())
+                    .date()
+                    .isoformat()
+                    for idx in range(5)
+                ]
 
                 # 5 sessionless active blocks (newest timestamps, higher than episodic rows!)
                 # to verify they neither exceed 1 slot nor crowd out recent episodic SQL LIMIT.
@@ -586,7 +592,7 @@ class CompanionLinkageCoreMemoryTests(unittest.IsolatedAsyncioTestCase):
                 body_lines = bundle["content"].splitlines()[1:-1]
                 self.assertEqual(5, len(body_lines))
                 expected_labels = ["[routine]", "[agreement]", "[recent_focus]", "[plans]", "[habits]"]
-                for line, expected_label in zip(body_lines, expected_labels):
+                for line, expected_label, expected_date in zip(body_lines, expected_labels, expected_dates):
                     self.assertTrue(line.startswith(expected_label), line)
                     self.assertIn(f'updated="{expected_date}"', line)
 
