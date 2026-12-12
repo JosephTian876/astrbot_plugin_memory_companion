@@ -12,8 +12,10 @@ from PIL import Image, ImageDraw
 import pytest
 
 from core.external_api import (
+    ExternalApiKey,
     ExternalApiStore,
     dispatch_external_api_request,
+    is_image_asset_accessible_by_key,
 )
 from core.image_memory import (
     VISUAL_MEMORY_HINTS_HEADER,
@@ -335,4 +337,205 @@ async def test_cep_ext_memory_summary_auth_acl_and_scope_isolation(tmp_path: Pat
     assert returned_ids == ["mem_cep_grp"]
     assert "mem_cep_priv" not in returned_ids
 
+    # 4. Single-valued ACL auto-narrowing: omitting persona_id (and scope) with a single-persona/single-scope key
+    #    must auto-bind persona_id="kazusa" and scope="group" instead of failing closed with total_memories=0.
+    auto_narrow_res = await dispatch_external_api_request(
+        fake_service,
+        api_store,
+        endpoint="/ext/memory/summary",
+        method="GET",
+        payload={"scope": "group", "group_id": "g_100", "owner_bot_id": "bot_1"},
+        headers={"authorization": f"Bearer {group_only_secret}"},
+        remote_addr="127.0.0.1",
+    )
+    assert auto_narrow_res.status_code == 200
+    assert auto_narrow_res.body["total_memories"] == 1
+    assert auto_narrow_res.body["filter"]["persona_id"] == "kazusa"
+    assert [m["id"] for m in auto_narrow_res.body["recent_memories"]] == ["mem_cep_grp"]
+
+    auto_scope_res = await dispatch_external_api_request(
+        fake_service,
+        api_store,
+        endpoint="/ext/memory/summary",
+        method="GET",
+        payload={"group_id": "g_100", "owner_bot_id": "bot_1"},
+        headers={"authorization": f"Bearer {group_only_secret}"},
+        remote_addr="127.0.0.1",
+    )
+    assert auto_scope_res.status_code == 200
+    assert auto_scope_res.body["total_memories"] == 1
+    assert auto_scope_res.body["filter"]["scope"] == "group"
+    assert auto_scope_res.body["filter"]["persona_id"] == "kazusa"
+
+    # 5. Image asset ACL isolation: counts.image_assets must enforce allowed_user_ids (both single- and multi-valued)
+    #    as well as allowed_personas / allowed_scopes.
+    img_u2 = _encode_image(_make_distinct_test_image(0), "PNG")
+    await store.upsert_image_asset(
+        content_sha256="sha_u2_g100",
+        dhash64=compute_dhash64(img_u2),
+        scope="group",
+        owner_bot_id="bot_1",
+        persona_id="kazusa",
+        session_id="qq:GroupMessage:g_100",
+        group_id="g_100",
+        user_id="u2",
+        visibility="group_public",
+        caption="u2 上传的群聊图片",
+    )
+    img_u1 = _encode_image(_make_distinct_test_image(1), "PNG")
+    await store.upsert_image_asset(
+        content_sha256="sha_u1_g100",
+        dhash64=compute_dhash64(img_u1),
+        scope="group",
+        owner_bot_id="bot_1",
+        persona_id="kazusa",
+        session_id="qq:GroupMessage:g_100",
+        group_id="g_100",
+        user_id="u1",
+        visibility="group_public",
+        caption="u1 上传的群聊图片",
+    )
+    await store.upsert_image_asset(
+        content_sha256="sha_u1_other_persona",
+        dhash64=compute_dhash64(img_u1),
+        scope="group",
+        owner_bot_id="bot_1",
+        persona_id="setsuna",
+        session_id="qq:GroupMessage:g_100",
+        group_id="g_100",
+        user_id="u1",
+        visibility="group_public",
+        caption="其他人设的群聊图片",
+    )
+
+    _u1_key, u1_only_secret = await api_store.create_key(
+        name="u1-strict-reader",
+        scopes=["read"],
+        allowed_scopes=["group"],
+        allowed_personas=["kazusa"],
+        allowed_user_ids=["u1"],
+    )
+    # Only u1's kazusa image is countable; u2's image and setsuna's image must NEVER be counted.
+    u1_res = await dispatch_external_api_request(
+        fake_service,
+        api_store,
+        endpoint="/ext/memory/summary",
+        method="GET",
+        payload={"scope": "group", "group_id": "g_100", "owner_bot_id": "bot_1", "persona_id": "kazusa"},
+        headers={"authorization": f"Bearer {u1_only_secret}"},
+        remote_addr="127.0.0.1",
+    )
+    assert u1_res.status_code == 200
+    assert u1_res.body["filter"]["user_id"] == "u1"
+    assert u1_res.body["counts"]["image_assets"] == 1
+
+    # Key restricted strictly to u9 (no images uploaded by u9) -> counts.image_assets MUST be 0 (not 2!).
+    _u9_key, u9_only_secret = await api_store.create_key(
+        name="u9-strict-reader",
+        scopes=["read"],
+        allowed_scopes=["group"],
+        allowed_personas=["kazusa"],
+        allowed_user_ids=["u9"],
+    )
+    u9_res = await dispatch_external_api_request(
+        fake_service,
+        api_store,
+        endpoint="/ext/memory/summary",
+        method="GET",
+        payload={"scope": "group", "group_id": "g_100", "owner_bot_id": "bot_1", "persona_id": "kazusa"},
+        headers={"authorization": f"Bearer {u9_only_secret}"},
+        remote_addr="127.0.0.1",
+    )
+    assert u9_res.status_code == 200
+    assert u9_res.body["counts"]["image_assets"] == 0
+
+    # Multi-valued allowed_user_ids=["u1", "u3"] (user_id omitted, not single-auto-narrowed):
+    # u2's image must still be filtered out, leaving only u1's image (1).
+    _multi_u_key, multi_u_secret = await api_store.create_key(
+        name="multi-user-reader",
+        scopes=["read"],
+        allowed_scopes=["group"],
+        allowed_personas=["kazusa"],
+        allowed_user_ids=["u1", "u3"],
+    )
+    multi_u_res = await dispatch_external_api_request(
+        fake_service,
+        api_store,
+        endpoint="/ext/memory/summary",
+        method="GET",
+        payload={"scope": "group", "group_id": "g_100", "owner_bot_id": "bot_1"},
+        headers={"authorization": f"Bearer {multi_u_secret}"},
+        remote_addr="127.0.0.1",
+    )
+    assert multi_u_res.status_code == 200
+    assert multi_u_res.body["filter"]["persona_id"] == "kazusa"
+    assert multi_u_res.body["filter"]["user_id"] == ""
+    assert multi_u_res.body["counts"]["image_assets"] == 1
+
     store.close()
+
+
+def test_is_image_asset_accessible_by_key_fail_closed():
+    key = ExternalApiKey(
+        id="k1",
+        name="scoped",
+        key_prefix="mc_test",
+        key_hash="sha256:test",
+        scopes=("read",),
+        allowed_scopes=("group",),
+        allowed_personas=("kazusa",),
+        allowed_user_ids=("u1",),
+    )
+    base_asset = {
+        "scope": "group",
+        "owner_bot_id": "bot_1",
+        "persona_id": "kazusa",
+        "session_id": "qq:GroupMessage:g_100",
+        "group_id": "g_100",
+        "user_id": "u1",
+        "visibility": "group_public",
+    }
+    assert (
+        is_image_asset_accessible_by_key(
+            key,
+            base_asset,
+            req_scope="group",
+            req_persona="kazusa",
+            req_user="u1",
+            req_group="g_100",
+            req_bot="bot_1",
+        )
+        is True
+    )
+    # Wrong user / wrong persona / wrong scope / private_pair in group / internal visibility / conflicting req_* all fail closed.
+    assert is_image_asset_accessible_by_key(key, {**base_asset, "user_id": "u2"}) is False
+    assert is_image_asset_accessible_by_key(key, {**base_asset, "user_id": ""}) is False
+    assert is_image_asset_accessible_by_key(key, {**base_asset, "persona_id": "setsuna"}) is False
+    assert is_image_asset_accessible_by_key(key, {**base_asset, "scope": "private"}) is False
+    assert is_image_asset_accessible_by_key(key, {**base_asset, "visibility": "private_pair"}, req_scope="group") is False
+    assert is_image_asset_accessible_by_key(key, {**base_asset, "visibility": "internal"}) is False
+    assert is_image_asset_accessible_by_key(key, base_asset, req_scope="private") is False
+    assert is_image_asset_accessible_by_key(key, base_asset, req_user="u2") is False
+
+    # Private scope image with empty user_id falls back to session_id target user.
+    priv_key = ExternalApiKey(
+        id="k2",
+        name="priv-u1",
+        key_prefix="mc_priv",
+        key_hash="sha256:priv",
+        scopes=("read",),
+        allowed_scopes=("private",),
+        allowed_personas=("kazusa",),
+        allowed_user_ids=("u1",),
+    )
+    priv_asset = {
+        "scope": "private",
+        "owner_bot_id": "bot_1",
+        "persona_id": "kazusa",
+        "session_id": "qq:FriendMessage:u1",
+        "group_id": "",
+        "user_id": "",
+        "visibility": "private_pair",
+    }
+    assert is_image_asset_accessible_by_key(priv_key, priv_asset, req_scope="private", req_user="u1") is True
+    assert is_image_asset_accessible_by_key(priv_key, {**priv_asset, "session_id": "qq:FriendMessage:u2"}) is False

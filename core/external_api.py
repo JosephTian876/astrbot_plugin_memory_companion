@@ -3611,37 +3611,97 @@ async def execute_external_context(
 # Endpoint 8b: GET /ext/memory/summary (Read-Only Scoped Companion Summary)
 # ---------------------------------------------------------------------------
 
+def _image_asset_owner_user_ids(asset: Mapping[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    direct = clean_text(asset.get("user_id"), 120)
+    if direct:
+        ids.add(direct)
+    parsed_scope, parsed_target = parse_scope_from_session(
+        clean_text(asset.get("session_id"), 200)
+    )
+    if parsed_scope == "private" and parsed_target:
+        ids.add(parsed_target)
+    return ids
+
+
+def is_image_asset_accessible_by_key(
+    key: ExternalApiKey,
+    asset: Mapping[str, Any] | None,
+    *,
+    req_scope: str = "",
+    req_persona: str = "",
+    req_user: str = "",
+    req_group: str = "",
+    req_session: str = "",
+    req_bot: str = "",
+) -> bool:
+    """Fail-closed single-asset ACL gate mirroring is_memory_accessible_by_key()."""
+    if not isinstance(asset, Mapping):
+        return False
+    visibility = clean_text(asset.get("visibility"), 40).lower()
+    if visibility in FORBIDDEN_EXTERNAL_VISIBILITIES:
+        return False
+    asset_scope = clean_text(asset.get("scope"), 40).lower()
+    asset_session = clean_text(asset.get("session_id"), 200)
+    if asset_scope in FORBIDDEN_EXTERNAL_SCOPES or asset_scope not in VALID_MEMORY_SCOPES:
+        return False
+    if asset_session.lower().startswith(FORBIDDEN_EXTERNAL_SESSION_PREFIXES):
+        return False
+
+    if key.allowed_scopes and asset_scope not in key.allowed_scopes:
+        return False
+    if req_scope and asset_scope != req_scope:
+        return False
+    if req_scope == "group" and visibility == "private_pair":
+        return False
+
+    asset_persona = clean_text(asset.get("persona_id"), 120)
+    if key.allowed_personas and asset_persona not in key.allowed_personas:
+        return False
+    if req_persona and asset_persona != req_persona:
+        return False
+
+    if key.allowed_user_ids or req_user:
+        owners = _image_asset_owner_user_ids(asset)
+        if key.allowed_user_ids and not (owners & set(key.allowed_user_ids)):
+            return False
+        if req_user and req_user not in owners:
+            return False
+
+    if req_group and clean_text(asset.get("group_id"), 120) != req_group:
+        return False
+    if req_session and asset_session != req_session:
+        return False
+    if req_bot and clean_text(asset.get("owner_bot_id"), 120) != req_bot:
+        return False
+    return True
+
+
 def resolve_ext_memory_summary_params(
     key: ExternalApiKey,
     payload: Mapping[str, Any],
 ) -> tuple[bool, int, str, str, dict[str, Any]]:
     if not key.has_scope("read"):
         return False, 403, "insufficient_scope", "该 API Key 不具备 read 权限", {}
-    scope = clean_text(payload.get("scope"), 32).lower()
-    if scope and scope not in VALID_MEMORY_SCOPES:
-        return False, 400, "invalid_scope", f"不支持的 scope: {scope}", {}
-    if scope and key.allowed_scopes and scope not in key.allowed_scopes:
-        return False, 403, "scope_forbidden", f"该 API Key 无权读取 scope={scope}", {}
-    persona_id = clean_text(payload.get("persona_id"), 120)
-    if persona_id and key.allowed_personas and persona_id not in key.allowed_personas:
-        return False, 403, "persona_forbidden", f"该 API Key 无权读取 persona_id={persona_id}", {}
-    user_id = clean_text(payload.get("user_id"), 120)
-    if user_id and key.allowed_user_ids and user_id not in key.allowed_user_ids:
-        return False, 403, "user_forbidden", f"该 API Key 无权读取 user_id={user_id}", {}
-    group_id = clean_text(payload.get("group_id"), 120)
-    session_id = clean_text(payload.get("session_id"), 160)
-    bot_id = clean_text(payload.get("bot_id") or payload.get("owner_bot_id"), 120)
+    acl_payload = dict(payload)
+    if not clean_text(acl_payload.get("bot_id"), 120):
+        owner_bot = clean_text(acl_payload.get("owner_bot_id"), 120)
+        if owner_bot:
+            acl_payload["bot_id"] = owner_bot
+    ok, status, err_code, err_msg, bound = _resolve_scope_acl_bindings(key, acl_payload)
+    if not ok:
+        return False, status, err_code, err_msg, {}
     try:
         limit = max(1, min(20, int(payload.get("limit") or 6)))
     except (TypeError, ValueError):
         limit = 6
     return True, 200, "ok", "", {
-        "scope": scope,
-        "persona_id": persona_id,
-        "user_id": user_id,
-        "group_id": group_id,
-        "session_id": session_id,
-        "owner_bot_id": bot_id,
+        "scope": bound["scope"],
+        "persona_id": bound["persona_id"],
+        "user_id": bound["user_id"],
+        "group_id": bound["group_id"],
+        "session_id": bound["session_id"],
+        "owner_bot_id": bound["bot_id"],
         "limit": limit,
     }
 
@@ -3655,11 +3715,17 @@ async def execute_external_memory_summary(
     from .scope_envelope import ScopeEnvelope
 
     req_scope = clean_text(params.get("scope"), 32).lower()
+    if not req_scope and len(key.allowed_scopes) == 1:
+        req_scope = key.allowed_scopes[0]
     req_persona = clean_text(params.get("persona_id"), 120)
+    if not req_persona and len(key.allowed_personas) == 1:
+        req_persona = key.allowed_personas[0]
     req_user = clean_text(params.get("user_id"), 120)
+    if not req_user and len(key.allowed_user_ids) == 1:
+        req_user = key.allowed_user_ids[0]
     req_group = clean_text(params.get("group_id"), 120)
     req_session = clean_text(params.get("session_id"), 160)
-    req_bot = clean_text(params.get("owner_bot_id"), 120)
+    req_bot = clean_text(params.get("owner_bot_id") or params.get("bot_id"), 120)
     limit = max(1, min(20, int(params.get("limit") or 6)))
 
     env = (
@@ -3778,9 +3844,22 @@ async def execute_external_memory_summary(
                 owner_bot_id=req_bot,
                 persona_id=req_persona,
                 user_id=req_user,
-                limit=256,
+                limit=1000,
             )
-            image_assets_count = len(assets or ())
+            image_assets_count = sum(
+                1
+                for asset in (assets or ())
+                if is_image_asset_accessible_by_key(
+                    key,
+                    asset,
+                    req_scope=req_scope,
+                    req_persona=req_persona,
+                    req_user=req_user,
+                    req_group=req_group,
+                    req_session=req_session,
+                    req_bot=req_bot,
+                )
+            )
         except Exception:
             image_assets_count = 0
 
