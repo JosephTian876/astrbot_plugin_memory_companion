@@ -7729,7 +7729,9 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
 
 .perf-param.is-search-hit,
 .db-health-wrap.is-search-hit,
-.tool-block.is-search-hit {
+.tool-block.is-search-hit,
+.theme-toggle.is-search-hit,
+.topbar-theme-btn.is-search-hit {
   background: var(--accent-soft);
   box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
   animation: cfg-search-pulse 2.2s var(--ease) both;
@@ -11611,7 +11613,9 @@ html[data-density="compact"] .kpi {
   .perf-param.is-search-hit,
   .db-health-wrap.is-search-hit,
   .lm-orphan-wrap.is-search-hit,
-  .tool-block.is-search-hit {
+  .tool-block.is-search-hit,
+  .theme-toggle.is-search-hit,
+  .topbar-theme-btn.is-search-hit {
     animation: none;
     box-shadow: 0 0 0 2px var(--accent);
   }

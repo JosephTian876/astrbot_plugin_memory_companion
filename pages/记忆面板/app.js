@@ -1426,6 +1426,9 @@ function syncPeopleLinks() {
 function applyTheme(theme, options = {}) {
   state.theme = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = state.theme;
+  if (document.documentElement.style) {
+    document.documentElement.style.colorScheme = state.theme;
+  }
   const label = $("#themeToggleLabel");
   if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
   const topbarThemeBtn = $("#topbarThemeBtn");
@@ -13756,8 +13759,8 @@ defineView("config", {
     }
 
     const activeNav = $(".config-nav button.is-active", node);
-    if (activeNav && typeof activeNav.scrollIntoView === "function") {
-      try { activeNav.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+    if (activeNav && !configSearchState.pendingTarget && typeof activeNav.scrollIntoView === "function") {
+      try { activeNav.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (error) { /* 忽略 */ }
     }
     applyPendingConfigFocus(node);
   },
@@ -15998,16 +16001,21 @@ async function activateConfigSearchHit(hit, options) {
 }
 
 function expandAncestorDetails(targetEl) {
-  if (!targetEl || typeof targetEl.closest !== "function") return;
+  if (!targetEl || typeof targetEl.closest !== "function") return false;
+  let expanded = false;
   let details = targetEl.closest("details.config-advanced") || targetEl.closest("details");
   while (details) {
     if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
-    if (!details.open) details.open = true;
+    if (!details.open) {
+      details.open = true;
+      expanded = true;
+    }
     details =
       details.parentElement && typeof details.parentElement.closest === "function"
         ? details.parentElement.closest("details")
         : null;
   }
+  return expanded;
 }
 
 function resolveStickyHeaderBottom() {
@@ -16101,6 +16109,53 @@ function nudgeElementBelowStickyHeader(targetEl, stickyBottom, reducedMotion) {
   return false;
 }
 
+function ensureSearchTargetInViewport(targetEl, stickyBottom, isImmediateScroll) {
+  if (!isImmediateScroll || !targetEl || typeof targetEl.getBoundingClientRect !== "function") return false;
+  const hasWin = typeof window !== "undefined" && window;
+  const vh = hasWin && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+  if (vh <= 0) return false;
+  const rect = targetEl.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) return false;
+
+  const scrollHost = findVerticalScrollContainer(targetEl);
+  let safeTop = stickyBottom;
+  let safeBottom = vh;
+  if (scrollHost && typeof scrollHost.getBoundingClientRect === "function") {
+    const hostRect = scrollHost.getBoundingClientRect();
+    if (hostRect && Number.isFinite(hostRect.top) && Number.isFinite(hostRect.bottom)) {
+      safeTop = Math.max(safeTop, Math.ceil(hostRect.top) + 8);
+      safeBottom = Math.min(safeBottom, Math.floor(hostRect.bottom) - 8);
+    }
+  }
+  const margin = 12;
+  const inBounds = rect.top >= safeTop && rect.top < safeBottom - margin && rect.bottom > safeTop + margin;
+  if (inBounds) return false;
+
+  const targetCenterY = safeTop + Math.max(0, (safeBottom - safeTop) * 0.42);
+  const elHeight = Number.isFinite(rect.height) ? rect.height : Math.max(0, rect.bottom - rect.top);
+  const desiredTop = elHeight > safeBottom - safeTop - margin * 2
+    ? safeTop + margin
+    : Math.max(safeTop + margin, targetCenterY - elHeight / 2);
+  const delta = rect.top - desiredTop;
+  if (!Number.isFinite(delta) || Math.abs(delta) < 1) return false;
+
+  if (scrollHost && typeof scrollHost.scrollTop === "number") {
+    scrollHost.scrollTop = Math.max(0, scrollHost.scrollTop + delta);
+    return true;
+  }
+  if (hasWin && typeof window.scrollBy === "function") {
+    try {
+      window.scrollBy(0, delta);
+      return true;
+    } catch (error) { /* 忽略 */ }
+  }
+  if (typeof document !== "undefined" && document && document.scrollingElement && typeof document.scrollingElement.scrollTop === "number") {
+    document.scrollingElement.scrollTop = Math.max(0, document.scrollingElement.scrollTop + delta);
+    return true;
+  }
+  return false;
+}
+
 function scheduleDoubleRaf(fn) {
   if (typeof requestAnimationFrame === "function") {
     requestAnimationFrame(() => requestAnimationFrame(fn));
@@ -16112,7 +16167,7 @@ function scheduleDoubleRaf(fn) {
 function scrollSearchTargetSettled(targetEl, options) {
   if (!targetEl) return;
   const opts = options && typeof options === "object" ? options : {};
-  expandAncestorDetails(targetEl);
+  const expandedDetails = expandAncestorDetails(targetEl);
 
   let reducedMotion = false;
   try {
@@ -16129,18 +16184,41 @@ function scrollSearchTargetSettled(targetEl, options) {
 
   scheduleDoubleRaf(() => {
     if (targetEl.isConnected === false) return;
+    void targetEl.offsetHeight;
+
+    const vh = typeof window !== "undefined" && window && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+    const preRect = typeof targetEl.getBoundingClientRect === "function" ? targetEl.getBoundingClientRect() : null;
+    const isFarJump = Boolean(
+      vh > 0 &&
+      preRect &&
+      Number.isFinite(preRect.top) &&
+      Number.isFinite(preRect.bottom) &&
+      (preRect.top > vh * 1.25 || preRect.bottom < -vh * 0.25)
+    );
+    const scrollBehavior = reducedMotion
+      ? "auto"
+      : (opts.behavior === "instant" || expandedDetails || isFarJump)
+      ? "instant"
+      : (opts.behavior || "smooth");
+
     if (typeof targetEl.scrollIntoView === "function") {
       try {
-        targetEl.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block });
+        targetEl.scrollIntoView({ behavior: scrollBehavior, block });
       } catch (error) {
-        try { targetEl.scrollIntoView(); } catch (_err) { /* 忽略 */ }
+        try {
+          targetEl.scrollIntoView({ behavior: "auto", block });
+        } catch (_err) {
+          try { targetEl.scrollIntoView(); } catch (_err2) { /* 忽略 */ }
+        }
       }
     }
 
     const stickyBottom = resolveStickyHeaderBottom();
-    nudgeElementBelowStickyHeader(targetEl, stickyBottom, reducedMotion);
+    const isImmediateScroll = reducedMotion || scrollBehavior === "instant" || scrollBehavior === "auto";
+    nudgeElementBelowStickyHeader(targetEl, stickyBottom, isImmediateScroll);
+    ensureSearchTargetInViewport(targetEl, stickyBottom, isImmediateScroll);
 
-    if (!reducedMotion) {
+    if (!isImmediateScroll) {
       const scrollHost = findVerticalScrollContainer(targetEl);
       const scrollEndTarget = scrollHost || (typeof window !== "undefined" ? window : null);
       if (scrollEndTarget && typeof scrollEndTarget.addEventListener === "function" && typeof window !== "undefined" && window && "onscrollend" in window) {
@@ -16184,6 +16262,79 @@ function scrollSearchTargetSettled(targetEl, options) {
   });
 }
 
+const RESPONSIVE_FOCUS_TARGET_CANDIDATES = {
+  themeToggle: ["#themeToggle", "#topbarThemeBtn"],
+  topbarThemeBtn: ["#topbarThemeBtn", "#themeToggle"],
+  configSearchBtn: ["#configSearchBtn", "#topbarConfigSearchBtn"],
+  topbarConfigSearchBtn: ["#topbarConfigSearchBtn", "#configSearchBtn"],
+};
+
+function isSearchFocusTargetVisible(el) {
+  if (!el || el.isConnected === false || el.hidden) return false;
+  const hasWin = typeof window !== "undefined" && window;
+  if (hasWin && typeof window.getComputedStyle === "function") {
+    let cur = el;
+    while (cur && cur.nodeType !== 9) {
+      try {
+        const cs = window.getComputedStyle(cur);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      } catch (error) { /* 忽略 */ }
+      cur = cur.parentElement || null;
+    }
+  }
+  if (typeof el.getClientRects === "function") {
+    try {
+      const rects = el.getClientRects();
+      if (!rects || rects.length === 0) return false;
+    } catch (error) { /* 忽略 */ }
+  }
+  if (typeof el.getBoundingClientRect === "function") {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width <= 0 && r.height <= 0) {
+        return false;
+      }
+    } catch (error) { /* 忽略 */ }
+  }
+  return true;
+}
+
+function queryFirstVisibleCandidate(selectors, roots, allowDocumentFallback) {
+  let firstAny = null;
+  for (let i = 0; i < selectors.length; i += 1) {
+    const sel = selectors[i];
+    const found = [];
+    for (let j = 0; j < roots.length; j += 1) {
+      const r = roots[j];
+      if (!r || typeof r.querySelector !== "function") continue;
+      const hit = r.querySelector(sel);
+      if (hit) found.push(hit);
+    }
+    if (allowDocumentFallback) {
+      if (typeof document !== "undefined" && document) {
+        if (sel.startsWith("#") && typeof document.getElementById === "function") {
+          const byId = document.getElementById(sel.slice(1));
+          if (byId) found.push(byId);
+        }
+        if (typeof document.querySelector === "function") {
+          const bySel = document.querySelector(sel);
+          if (bySel) found.push(bySel);
+        }
+      }
+      if (typeof $ === "function") {
+        const byDollar = $(sel);
+        if (byDollar) found.push(byDollar);
+      }
+    }
+    for (let k = 0; k < found.length; k += 1) {
+      const el = found[k];
+      if (!firstAny) firstAny = el;
+      if (isSearchFocusTargetVisible(el)) return el;
+    }
+  }
+  return firstAny;
+}
+
 function parseFocusSelectorList(raw) {
   if (Array.isArray(raw)) return raw.map((s) => compact(s)).filter(Boolean);
   return compact(raw)
@@ -16198,8 +16349,15 @@ function resolveSearchFocusTarget(targetId, scope, options) {
   const roots = [];
   if (scope) roots.push(scope);
   if (opts.secondaryScope && opts.secondaryScope !== scope) roots.push(opts.secondaryScope);
+  const allowDoc = opts.allowDocumentFallback !== false;
 
   if (raw) {
+    const responsiveCandidates = RESPONSIVE_FOCUS_TARGET_CANDIDATES[raw];
+    if (responsiveCandidates && responsiveCandidates.length) {
+      const resolvedResponsive = queryFirstVisibleCandidate(responsiveCandidates, roots, allowDoc);
+      if (resolvedResponsive) return resolvedResponsive;
+    }
+
     const safeAttr = raw.replace(/["\\]/g, "\\$&");
     const safeId = raw.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
     if (opts.studioAttr) {
@@ -16216,39 +16374,14 @@ function resolveSearchFocusTarget(targetId, scope, options) {
         }
       }
     }
-    for (let i = 0; i < roots.length; i += 1) {
-      const r = roots[i];
-      if (!r || typeof r.querySelector !== "function") continue;
-      const byId = r.querySelector("#" + safeId);
-      if (byId) return byId;
-    }
-    if (opts.allowDocumentFallback !== false) {
-      if (typeof document !== "undefined" && document) {
-        if (typeof document.getElementById === "function") {
-          const docById = document.getElementById(raw);
-          if (docById) return docById;
-        }
-        if (typeof document.querySelector === "function") {
-          const docQuery = document.querySelector("#" + safeId);
-          if (docQuery) return docQuery;
-        }
-      }
-      if (typeof $ === "function") {
-        const globalHit = $("#" + safeId);
-        if (globalHit) return globalHit;
-      }
-    }
+    const idHit = queryFirstVisibleCandidate(["#" + safeId], roots, allowDoc);
+    if (idHit) return idHit;
   }
 
   const fallbacks = parseFocusSelectorList(opts.fallbackSelectors);
-  for (let i = 0; i < fallbacks.length; i += 1) {
-    const sel = fallbacks[i];
-    for (let j = 0; j < roots.length; j += 1) {
-      const r = roots[j];
-      if (!r || typeof r.querySelector !== "function") continue;
-      const hit = r.querySelector(sel);
-      if (hit) return hit;
-    }
+  if (fallbacks.length) {
+    const fbHit = queryFirstVisibleCandidate(fallbacks, roots, false);
+    if (fbHit) return fbHit;
   }
   return opts.fallbackEl || null;
 }
@@ -16303,6 +16436,7 @@ function applyPendingConfigFocus(rootNode) {
   if (!fieldEl) return;
 
   scrollSearchTargetSettled(fieldEl, {
+    behavior: "instant",
     block: "center",
     scope,
     clearSelector: ".config-field.is-search-hit",

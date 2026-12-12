@@ -847,3 +847,137 @@ test("Contract 8: end-to-end go() -> applyPendingViewFocus wires views without c
   assert.equal(perfGrid.classList.contains("is-search-hit"), true);
 });
 
+test("Contract 9 (BUG-3): applyTheme syncs documentElement.style.colorScheme with dataset.theme in both light and dark modes", () => {
+  const fnIdx = APP_JS.indexOf("function applyTheme(");
+  const nextIdx = APP_JS.indexOf("function handleBridgeContext(", fnIdx);
+  assert.ok(fnIdx > 0 && nextIdx > fnIdx, "应定位 app.js 中的 applyTheme 函数");
+  const slice = APP_JS.slice(fnIdx, nextIdx);
+
+  const rootEl = { dataset: { theme: "dark" }, style: { colorScheme: "dark" } };
+  const topbarBtn = makeMockEl("topbarThemeBtn", { tagName: "BUTTON" });
+  const toggleLabel = { textContent: "深色" };
+  const metaEl = makeMockEl("metaThemeColor", { tagName: "META" });
+  const state = { theme: "dark", manualThemeToggled: false, explicitTheme: "" };
+  const events = [];
+
+  const sb = {
+    state,
+    THEME_KEY: "memory_companion_theme",
+    document: {
+      documentElement: rootEl,
+      querySelector: (sel) => (sel === 'meta[name="theme-color"]' ? metaEl : null),
+    },
+    window: {
+      dispatchEvent: (ev) => events.push(ev),
+    },
+    CustomEvent: function CustomEvent(name, init) {
+      this.type = name;
+      this.detail = init && init.detail;
+    },
+    $: (sel) => {
+      if (sel === "#themeToggleLabel") return toggleLabel;
+      if (sel === "#topbarThemeBtn") return topbarBtn;
+      if (sel === 'meta[name="theme-color"]') return metaEl;
+      return null;
+    },
+    syncPeopleLinks: () => {},
+    safeStorageSet: () => {},
+    apiPost: () => Promise.resolve({ ok: true }),
+  };
+
+  vm.runInNewContext(slice + "\nthis.__applyTheme = applyTheme;", sb);
+
+  sb.__applyTheme("light", { persist: false });
+  assert.equal(rootEl.dataset.theme, "light");
+  assert.equal(rootEl.style.colorScheme, "light", "切回浅色模式时必须同步更新 inline style.colorScheme，避免覆盖 [data-theme=light]");
+  assert.equal(toggleLabel.textContent, "浅色");
+  assert.equal(topbarBtn.getAttribute("aria-pressed"), "false");
+
+  sb.__applyTheme("dark", { persist: false });
+  assert.equal(rootEl.dataset.theme, "dark");
+  assert.equal(rootEl.style.colorScheme, "dark");
+  assert.equal(toggleLabel.textContent, "深色");
+  assert.equal(topbarBtn.getAttribute("aria-pressed"), "true");
+});
+
+test("Contract 10 (BUG-4): mobile appearance.dark_mode picks visible #topbarThemeBtn and mobile config jump uses instant scroll + viewport clamp", () => {
+  // Part A: Responsive theme button visibility resolution (mobile vs desktop)
+  const hiddenRail = { nodeType: 1, parentElement: null, _display: "none" };
+  const visibleTopbar = { nodeType: 1, parentElement: null, _display: "flex" };
+
+  const desktopToggle = makeMockEl("themeToggle", { tagName: "BUTTON", parentElement: hiddenRail });
+  desktopToggle.getClientRects = () => (hiddenRail._display === "none" ? [] : [{ width: 120, height: 34 }]);
+  desktopToggle.getBoundingClientRect = () =>
+    hiddenRail._display === "none"
+      ? { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }
+      : { top: 640, bottom: 674, left: 16, right: 136, width: 120, height: 34 };
+
+  const mobileTopbarBtn = makeMockEl("topbarThemeBtn", { tagName: "BUTTON", parentElement: visibleTopbar });
+  mobileTopbarBtn.getClientRects = () => (visibleTopbar._display === "none" ? [] : [{ width: 34, height: 34 }]);
+  mobileTopbarBtn.getBoundingClientRect = () =>
+    visibleTopbar._display === "none"
+      ? { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }
+      : { top: 12, bottom: 46, left: 320, right: 354, width: 34, height: 34 };
+
+  const studioCard = makeMockEl("appearanceStudioCard", { tagName: "SECTION", attrs: { "data-studio-section": "studio" } });
+  const viewNode = makeMockEl("configViewNode", { selectors: { "#appearanceStudioCard": studioCard } });
+
+  const rt = loadConfigModuleSlice({
+    docById: { themeToggle: desktopToggle, topbarThemeBtn: mobileTopbarBtn },
+    window: {
+      innerHeight: 812,
+      getComputedStyle: (el) => ({ display: (el && el._display) || "block", visibility: "visible" }),
+    },
+    $: (sel, root) => {
+      if (root && typeof root.querySelector === "function") return root.querySelector(sel);
+      if (sel === "#themeToggle") return desktopToggle;
+      if (sel === "#topbarThemeBtn") return mobileTopbarBtn;
+      return null;
+    },
+  });
+
+  // Mobile layout: rail hidden, topbarThemeBtn visible -> must pick & highlight #topbarThemeBtn
+  rt.state.pendingViewFocus = { viewId: "config", target: "themeToggle" };
+  rt.exports.mountAppearanceStudioSection(viewNode, rt.state.configSchema);
+  assert.equal(mobileTopbarBtn.classList.contains("is-search-hit"), true, "移动端应高亮可见的 #topbarThemeBtn");
+  assert.equal(desktopToggle.classList.contains("is-search-hit"), false, "移动端不应高亮隐藏的桌面 #themeToggle");
+
+  // Desktop layout: rail visible, topbarThemeBtn hidden -> must pick & highlight #themeToggle
+  mobileTopbarBtn.classList.remove("is-search-hit");
+  hiddenRail._display = "flex";
+  visibleTopbar._display = "none";
+  rt.state.pendingViewFocus = { viewId: "config", target: "themeToggle" };
+  rt.exports.mountAppearanceStudioSection(viewNode, rt.state.configSchema);
+  assert.equal(desktopToggle.classList.contains("is-search-hit"), true, "桌面端应高亮可见的 #themeToggle");
+  assert.equal(mobileTopbarBtn.classList.contains("is-search-hit"), false, "桌面端不应高亮隐藏的移动端 #topbarThemeBtn");
+
+  // Part B: Deep mobile config field inside collapsed <details> uses instant scroll and clamps into viewport
+  const scrollByCalls = [];
+  let simulatedTop = 952; // still below 812px viewport after scrollIntoView if browser fell short
+  const detailsEl = { open: false, parentElement: null, __cancelSmoothAnim: () => {} };
+  const deepField = makeMockEl("", { tagName: "DIV", classes: ["config-field"] });
+  deepField.offsetHeight = 156;
+  deepField.closest = (sel) => (sel.includes("details") ? detailsEl : null);
+  deepField.getBoundingClientRect = () => ({ top: simulatedTop, bottom: simulatedTop + 156, height: 156, width: 337 });
+
+  const rtMob = loadConfigModuleSlice({
+    state: { view: "config", configModule: "memory_summary" },
+    window: {
+      innerHeight: 812,
+      scrollBy: (x, y) => {
+        scrollByCalls.push({ x, y });
+        simulatedTop -= y;
+      },
+      getComputedStyle: () => ({ getPropertyValue: (p) => (p === "--mc-sticky-clearance" ? "124px" : ""), overflowY: "visible" }),
+    },
+  });
+
+  rtMob.exports.scrollSearchTargetSettled(deepField, { behavior: "instant", block: "center" });
+  assert.equal(detailsEl.open, true, "深层高级配置跳转必须先展开折叠 <details>");
+  assert.equal(deepField._scrollCalls.length, 1);
+  assert.deepEqual(Object.assign({}, deepField._scrollCalls[0]), { behavior: "instant", block: "center" });
+  assert.ok(scrollByCalls.length >= 1, "若元素仍落于移动视口下方，应二次微调拉入视口内");
+  assert.ok(simulatedTop >= 124 && simulatedTop < 812, `调整后目标应位于可视区域内，实际 top=${simulatedTop}`);
+  assert.equal(deepField.classList.contains("is-search-hit"), true);
+});
+
