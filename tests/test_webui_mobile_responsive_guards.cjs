@@ -35,12 +35,15 @@ for (const [file, selector] of gridTargets) {
   assert.match(block, /align-content\s*:\s*start/i, `${file} ${selector} must set align-content: start`);
 }
 
-// 2. Search body MUST use min-height: 0 (never hardcoded 200px/220px/360px) and items MUST set flex: 0 0 auto
+// 2. Search body keeps 360px desktop anti-jump floor and drops to min-height: 0 on narrow/short viewports; items set flex: 0 0 auto
 for (const file of ["app.css", "people.css"]) {
   const css = read(file);
   const bodyBlock = extractBlock(css, ".cfg-search-body");
-  assert.match(bodyBlock, /min-height\s*:\s*0\b/i, `${file} .cfg-search-body must set min-height: 0`);
-  assert.doesNotMatch(bodyBlock, /min-height\s*:\s*(?:200|220|300|360)px/i, `${file} .cfg-search-body must not hardcode min-height px`);
+  assert.match(bodyBlock, /min-height\s*:\s*0\b/i, `${file} .cfg-search-body must set min-height: 0 for responsive viewports`);
+  const desktopBody = css.match(/^\.cfg-search-body\s*\{([^}]*)\}/m);
+  assert.ok(desktopBody, `${file} must declare a top-level .cfg-search-body rule`);
+  assert.match(desktopBody[1], /min-height\s*:\s*360px/i, `${file} desktop .cfg-search-body must keep the 360px anti-jump floor`);
+  assert.match(css, /@media\s*\(max-height:\s*620px\)\s*\{[\s\S]*?\.cfg-search-body\s*\{[^}]*min-height\s*:\s*0\b/i, `${file} short viewports must drop .cfg-search-body min-height to 0`);
 
   const itemBlock = extractBlock(css, ".cfg-search-item");
   assert.match(itemBlock, /flex\s*:\s*0\s+0\s+auto/i, `${file} .cfg-search-item must set flex: 0 0 auto`);
