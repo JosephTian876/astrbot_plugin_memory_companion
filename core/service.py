@@ -22130,6 +22130,89 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             memo.setdefault("core_memories", {})[cache_key] = (counter, list(records))
         return records
 
+    async def observe_inbound_images(
+        self,
+        ctx: SessionContext,
+        *,
+        event: Any = None,
+        req: Any = None,
+        image_bytes_list: list[bytes] | None = None,
+        caption: str = "",
+        memory_id: str = "",
+        embedding: list[float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Persist perceptual dHash signatures for inbound images within ScopeEnvelope."""
+        from .image_memory import extract_inbound_image_payloads, record_image_observation
+
+        payloads = (
+            list(image_bytes_list)
+            if image_bytes_list is not None
+            else extract_inbound_image_payloads(event=event, req=req)
+        )
+        if not payloads:
+            return []
+        saved: list[dict[str, Any]] = []
+        for blob in payloads[:4]:
+            try:
+                rec = await record_image_observation(
+                    self.store,
+                    image_bytes=blob,
+                    ctx=ctx,
+                    caption=caption,
+                    memory_id=memory_id,
+                    embedding=embedding,
+                )
+                if rec:
+                    saved.append(rec)
+            except Exception as exc:
+                logger.debug("[MemoryCompanion] 记录图片感知指纹失败: %s", exc)
+        return saved
+
+    async def recall_and_inject_visual_hints(
+        self,
+        ctx: SessionContext,
+        req: Any,
+        *,
+        event: Any = None,
+        query_embedding: list[float] | None = None,
+    ) -> list[Any]:
+        """Recall scoped visual memories (<1ms dHash) and inject into Zone C only."""
+        from .image_memory import (
+            extract_inbound_image_payloads,
+            inject_visual_memory_hints,
+            recall_visual_memories,
+        )
+
+        payloads = extract_inbound_image_payloads(event=event, req=req)
+        if not payloads and not query_embedding:
+            return []
+        try:
+            allow_group_pub = bool(
+                getattr(getattr(self, "policy", None), "allow_group_public_in_private", False)
+            )
+            matches, elapsed_ms = await recall_visual_memories(
+                self.store,
+                ctx=ctx,
+                image_bytes_list=payloads,
+                query_embedding=query_embedding,
+                limit=2,
+                allow_group_public_in_private=allow_group_pub,
+            )
+            if matches:
+                inject_visual_memory_hints(req, matches, max_items=2)
+                logger.debug(
+                    "[MemoryCompanion] 注入视觉记忆提示: session=%s matches=%d elapsed_ms=%.2f",
+                    ctx.session_id,
+                    len(matches),
+                    elapsed_ms,
+                )
+            if payloads:
+                await self.observe_inbound_images(ctx, image_bytes_list=payloads)
+            return matches
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] 视觉记忆召回跳过: %s", exc)
+            return []
+
     async def inject_memories(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         timeline_token = None
         memo_token = None
@@ -22164,6 +22247,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             MEMORY_COMPANION_INJECTION_HEADER,
             MEMORY_COMPANION_INJECTION_FOOTER,
         )
+        from .image_memory import VISUAL_MEMORY_HINTS_FOOTER, VISUAL_MEMORY_HINTS_HEADER
+        remove_temp_text(req, VISUAL_MEMORY_HINTS_HEADER, VISUAL_MEMORY_HINTS_FOOTER)
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)
         if not self.config.bool("memory_injection.enabled", True):
@@ -22204,6 +22289,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return
         self._sanitize_request_history_for_companion(ctx, req)
+        await self.recall_and_inject_visual_hints(ctx, req, event=event)
         shared_bundle = self._extract_optional_laya_turn_bundle(event, req)
         turn_signal = analyze_turn_signal(
             ctx.message_text,
