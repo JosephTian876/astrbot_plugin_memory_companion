@@ -27,9 +27,10 @@ from ..models import (
     utc_now,
 )
 from ..visibility import _platform_family
+from .core_distill_panel import ServiceCoreDistillPanelMixin
 
 
-class ServiceDispatchersMixin:
+class ServiceDispatchersMixin(ServiceCoreDistillPanelMixin):
     """Background dispatch loops (portrait, ACL reconcile, WAL checkpoint, lifecycle maintenance, core distill, summary drain, consolidator), token usage, and async persistence/weight queues."""
 
     async def read_unified_profile_portrait(self, request: dict[str, Any], *, limit: int = 8) -> dict[str, Any]:
@@ -279,46 +280,6 @@ class ServiceDispatchersMixin:
     def _core_distill_line(record: Any) -> str:
         return clean_text(record.content, 120)
 
-    @staticmethod
-    def _core_distill_owner(record: MemoryRecord) -> tuple[str, str, str, str, str, str] | None:
-        """Identify the original visibility boundary before promoting a fact."""
-        scope = clean_text(record.scope, 24).lower()
-        visibility = clean_text(record.visibility, 40).lower()
-        allowed = {
-            "global": {"bot_self"},
-            "private": {"private_pair", "bot_self"},
-            "group": {"group_public", "bot_self"},
-        }
-        if visibility not in allowed.get(scope, set()):
-            return None
-        metadata = record.metadata if isinstance(record.metadata, dict) else {}
-        bot_id = clean_text(record.owner_bot_id, 120)
-        metadata_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
-        platform = _platform_family(record.platform)
-        if (
-            not bot_id or bot_id == "self" or not platform or bot_id.casefold() == platform
-            or (metadata_bot_id and metadata_bot_id != bot_id)
-        ):
-            return None
-        if len(platform) > 80:
-            return None
-        if scope == "private":
-            # A memory's subject may be a third person mentioned in this chat.
-            # Only the session itself identifies the private window's owner.
-            target_id = canonical_user_id(session_target_id(record.session_id, "private"))
-            if not target_id:
-                return None
-        elif scope == "group":
-            target_id = clean_text(record.group_id, 160)
-            session_target = session_target_id(record.session_id, "group")
-            if not target_id or (session_target and session_target != target_id):
-                return None
-        else:
-            target_id = ""
-        persona_id = clean_text(metadata.get("persona_id"), 120)
-        session_id = clean_text(record.session_id, 220)
-        return scope, target_id, bot_id, platform, persona_id, session_id
-
     @classmethod
     def _core_distill_source_owner(cls, record: MemoryRecord) -> tuple[str, str, str, str, str, str] | None:
         from ..retrieval import RetrievalEngine
@@ -436,7 +397,7 @@ class ServiceDispatchersMixin:
             return {"ok": True, "code": "core_memory_disabled"}
         if not self.config.bool("core_memory.auto_distill_enabled", True):
             return {"ok": True, "code": "auto_distill_disabled"}
-        max_blocks = max(1, self.config.int("core_memory.auto_distill_max_blocks", 3))
+        max_blocks = max(1, self.config.int("core_memory.auto_distill_max_blocks", 6))
         existing = await self.list_core_memory_blocks()
         min_salience = self.config.float("core_memory.auto_distill_min_salience", 0.45)
         try:

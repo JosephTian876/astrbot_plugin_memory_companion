@@ -1377,7 +1377,7 @@ UI_VIEW_ENDPOINTS = {
     ),
     "microscope": ("/search", "/search/blocked-items", "/memory/remediate"),
     "archive": (
-        "/core-memory",
+        "/core-memory", "/core-memory/distill/preview", "/core-memory/distill",
         "/core-memory/upsert",
         "/core-memory/delete",
         "/context/config",
@@ -1612,7 +1612,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/buckets",
         "/memories",
         "/memory",
-        "/core-memory",
+        "/core-memory", "/core-memory/distill/preview",
         "/acl",
         "/acl/matrix",
         "/acl/explain",
@@ -1708,7 +1708,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/memory/rebind-owner",
         "/memory/visibility",
         "/memory/lifecycle",
-        "/core-memory/upsert",
+        "/core-memory/upsert", "/core-memory/distill",
         "/acl/upsert",
         "/acl/policy",
         "/acl/policy/delete",
@@ -1904,6 +1904,8 @@ class PluginPageApi:
             ("/memory/visibility", self.memory_visibility, ["POST"], "MemoryCompanion Page memory visibility"),
             ("/memory/lifecycle", self.memory_lifecycle, ["POST"], "MemoryCompanion Page memory lifecycle"),
             ("/core-memory", self.core_memory_list, ["GET"], "MemoryCompanion core memory blocks"),
+            ("/core-memory/distill/preview", self.core_memory_distill_preview, ["GET"], "MemoryCompanion core memory distill preview"),
+            ("/core-memory/distill", self.core_memory_distill, ["POST"], "MemoryCompanion core memory distill execute"),
             ("/core-memory/upsert", self.core_memory_upsert, ["POST"], "MemoryCompanion core memory upsert"),
             ("/core-memory/delete", self.core_memory_delete, ["POST"], "MemoryCompanion core memory delete"),
             ("/acl", self.acl, ["GET"], "MemoryCompanion Page memory ACL rules"),
@@ -5381,56 +5383,30 @@ class PluginPageApi:
         )
 
     @staticmethod
-    def _core_memory_payload(record: Any) -> dict[str, Any]:
-        metadata = record.metadata if isinstance(record.metadata, dict) else {}
-        owner_bot_id = clean_text(metadata.get("owner_bot_id") or record.owner_bot_id, 120)
-        try:
-            priority = max(0, min(100, int(metadata.get("core_priority", 50))))
-        except (TypeError, ValueError):
-            priority = 50
-        try:
-            revision = max(0, int(metadata.get("core_revision") or 0))
-        except (TypeError, ValueError):
-            revision = 0
-        return {
-            "id": clean_text(record.id, 120),
-            "label": clean_text(metadata.get("core_label"), 80),
-            "content": record.content,
-            "kind": clean_text(metadata.get("core_kind"), 32) or "fact",
-            "scope": clean_text(metadata.get("core_scope"), 24) or "global",
-            "target_id": clean_text(metadata.get("target_id"), 160),
-            "target_name": clean_text(getattr(record.subject, "name", ""), 80),
-            "bot_id": "" if owner_bot_id == "self" else owner_bot_id,
-            "persona_id": clean_text(metadata.get("persona_id"), 120),
-            "platform": clean_text(record.platform, 80),
-            "session_id": clean_text(record.session_id, 220),
-            "priority": priority,
-            "enabled": metadata.get("core_enabled", True) is True,
-            "revision": revision,
-            "valid_from": clean_text(record.valid_from, 80),
-            "valid_to": clean_text(record.valid_to, 80),
-            "updated_at": clean_text(record.updated_at, 80),
-        }
+    def _core_memory_time_flags(record: Any) -> tuple[bool, bool]:
+        from .core.page_api_extensions import core_memory_time_flags
+        return core_memory_time_flags(record)
+
+    @classmethod
+    def _core_memory_payload(cls, record: Any) -> dict[str, Any]:
+        from .core.page_api_extensions import build_core_memory_payload
+        return build_core_memory_payload(record)
 
     async def core_memory_list(self):
-        records = await self.plugin.service.list_core_memory_blocks()
-        scope = clean_text(request.args.get("scope", ""), 24).lower()
-        target_id = clean_text(request.args.get("target_id", ""), 160)
-        blocks = [self._core_memory_payload(record) for record in records]
-        if scope:
-            blocks = [block for block in blocks if block["scope"] == scope]
-        if target_id:
-            blocks = [block for block in blocks if block["target_id"] == target_id]
-        return self._ok({"blocks": blocks})
+        from .core.page_api_extensions import handle_core_memory_list
+        return await handle_core_memory_list(self, request)
+
+    async def core_memory_distill_preview(self):
+        from .core.page_api_extensions import handle_core_memory_distill_preview
+        return await handle_core_memory_distill_preview(self, request)
+
+    async def core_memory_distill(self):
+        from .core.page_api_extensions import handle_core_memory_distill
+        return await handle_core_memory_distill(self)
 
     async def core_memory_upsert(self):
-        payload = await self._json()
-        result = await self.plugin.service.save_core_memory_block(payload)
-        if result.get("ok"):
-            return self._ok(result)
-        code = clean_text(result.get("code"), 80) or "core_memory_save_failed"
-        status = 409 if code in {"revision_conflict", "memory_type_conflict", "label_conflict"} else 400
-        return self._err(code, status)
+        from .core.page_api_extensions import handle_core_memory_upsert
+        return await handle_core_memory_upsert(self)
 
     async def core_memory_delete(self):
         payload = await self._json()

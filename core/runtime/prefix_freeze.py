@@ -265,12 +265,8 @@ class ServicePrefixFreezeMixin:
             return {"ok": False, "code": "missing_content"}
 
         block_enabled = bool(payload.get("enabled", True))
-        cfg = getattr(self, "config", None)
-        cfg_get = getattr(cfg, "get", None)
-        cfg_int = getattr(cfg, "int", None)
-        filter_patterns = cfg_get("core_memory.content_filter_patterns", "") if callable(cfg_get) else ""
+        filter_patterns, max_block_chars = self._core_memory_write_guardrails()
         filtered = False
-        max_block_chars = 0
         original_chars = len(content)
         truncated = False
         # Preserve exact source-joined content for auto_distilled blocks so
@@ -283,16 +279,6 @@ class ServicePrefixFreezeMixin:
                 if not content:
                     return {"ok": False, "code": "content_filtered_empty"}
 
-            if callable(cfg_int):
-                try:
-                    max_block_chars = max(0, int(cfg_int("core_memory.max_block_chars", 0)))
-                except (TypeError, ValueError):
-                    max_block_chars = 0
-            elif callable(cfg_get):
-                try:
-                    max_block_chars = max(0, int(cfg_get("core_memory.max_block_chars", 0) or 0))
-                except (TypeError, ValueError):
-                    max_block_chars = 0
             original_chars = len(content)
             if max_block_chars > 0:
                 content, truncated = enforce_block_char_limit(content, max_block_chars)
@@ -375,6 +361,8 @@ class ServicePrefixFreezeMixin:
             group_id = ""
 
         managed_by = clean_text(payload.get("managed_by"), 48) or "memory_panel"
+        if not auto_distilled and managed_by == "auto_distillation":
+            managed_by = "memory_panel"
         metadata = {
             "core_memory": True,
             "core_label": label,
