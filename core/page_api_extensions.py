@@ -10,57 +10,6 @@ from .astrbot_compat import logger
 from .models import clean_text
 from .store import MemoryStoreUnavailableError
 
-EXTRA_CONFIG_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
-    "memory_summary.private_coalesce_quiet_seconds": (
-        "私聊合批",
-        "连发气泡合批",
-        "私聊静默合批",
-        "private_coalesce",
-        "private_coalesce_quiet_seconds",
-    ),
-    "memory_summary.topic_segmentation_enabled": (
-        "主题分段",
-        "话题分段",
-        "穿插话题拆分",
-        "topic_segments",
-        "topic_segmentation_enabled",
-    ),
-    "memory_summary.failure_circuit_threshold": (
-        "总结接口熔断阈值",
-        "总结熔断",
-        "全局熔断",
-        "402熔断",
-        "惊群保护",
-        "failure_circuit_threshold",
-    ),
-    "memory_summary.max_transient_retries": (
-        "单批瞬时故障重试上限",
-        "瞬时重试上限",
-        "防无限重试",
-        "max_transient_retries",
-    ),
-    "memory_summary.quarantine_max_auto_requeues": (
-        "隔离批次最大自动重排轮次",
-        "自动重排上限",
-        "毒丸批次",
-        "quarantine_max_auto_requeues",
-    ),
-    "memory_summary.daily_max_calls": (
-        "全局每日总结调用上限",
-        "每日调用上限",
-        "每日次数上限",
-        "防烧额度",
-        "daily_max_calls",
-    ),
-    "memory_summary.daily_max_tokens": (
-        "全局每日总结 Token 上限",
-        "每日Token上限",
-        "每日预算刹车",
-        "防烧Token",
-        "daily_max_tokens",
-    ),
-}
-
 
 def core_memory_time_flags(record: Any) -> tuple[bool, bool]:
     """Return ``(expired, not_yet_active)`` from valid_from / valid_to / expires_at."""

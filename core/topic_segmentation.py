@@ -1120,5 +1120,3 @@ def collect_fts_metadata_parts(metadata: dict[str, Any], row_content: str) -> li
             parts.extend(clean_text(item, 160) for item in value if clean_text(item, 160))
     parts.extend(extract_association_search_parts(metadata.get("associations"), max_items=8))
     return parts
-
-

@@ -71,9 +71,9 @@
       "hits": 34,
       "entries": 505
     },
-    "core/runtime/summaries.py": {
+    "core/runtime/summary_guards.py": {
       "hits": 2,
-      "entries": 28
+      "entries": 25
     },
     "core/sensitive_data.py": {
       "hits": 3,

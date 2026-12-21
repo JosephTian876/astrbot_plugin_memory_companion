@@ -124,17 +124,13 @@ class VisibilityPolicy:
         self.enable_acl_rules = enable_acl_rules
         self.admin_read_all = admin_read_all
 
-    @staticmethod
-    def public_speakers(memory: MemoryRecord) -> set[str]:
+    @classmethod
+    def public_speakers(cls, memory: MemoryRecord) -> set[str]:
         # A summary can name a participant as its subject while also describing
         # other people's words. It cannot follow that person into a new group.
-        if memory.memory_type == "conversation_summary":
+        if _clean_id(getattr(memory, "memory_type", "")).casefold() == "conversation_summary":
             return set()
-        return {
-            _clean_id(actor.id)
-            for actor in (memory.subject, memory.object)
-            if actor.kind == "user" and _clean_id(actor.id)
-        }
+        return cls.public_group_participants(memory)
 
     def is_visible(
         self,
@@ -257,12 +253,12 @@ class VisibilityPolicy:
             if ctx.scope == "group" and memory.group_id and memory.group_id == ctx.group_id:
                 return True, "same_group"
             if ctx.scope == "group":
-                if self.is_cross_window_sensitive(memory, strict_group_private=True):
+                if self.is_cross_window_sensitive(memory):
                     return False, "cross_window_sensitive"
-                if self.speaker_participated_in_group_memory(memory, ctx):
+                if self.solo_group_speaker_matches(memory, ctx):
                     return True, "same_person_other_group"
             if ctx.scope == "private" and self.allow_group_public_in_private:
-                if self.is_cross_window_sensitive(memory, strict_group_private=True):
+                if self.is_cross_window_sensitive(memory):
                     return False, "cross_window_sensitive"
                 return True, "group_public_allowed_in_private"
             return False, "other_group_public"
@@ -328,6 +324,33 @@ class VisibilityPolicy:
             for item in raw_ids:
                 _add(item)
         return participants
+
+    @classmethod
+    def solo_group_speaker_matches(
+        cls,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+    ) -> bool:
+        """Return True iff ``memory`` is a non-summary group memory solely about ``ctx.user_id``."""
+        bot_ids = set(_specific_bot_ids(memory))
+        ctx_bot = _clean_id(getattr(ctx, "bot_id", ""))
+        if ctx_bot and ctx_bot.casefold() not in cls._BOT_SELF_PLACEHOLDER_IDS:
+            bot_ids.add(ctx_bot)
+        speaker = cls._clean_human_participant_id(
+            getattr(ctx, "user_id", ""),
+            bot_ids=bot_ids,
+            group_id=_clean_id(getattr(memory, "group_id", "")),
+        )
+        if not speaker:
+            return False
+        speakers = cls.public_speakers(memory)
+        if not speakers:
+            return False
+        if identity_merge_enabled():
+            canon_speaker = canonical_user_id(speaker)
+            canon_speakers = {canonical_user_id(pid) or pid for pid in speakers}
+            return bool(canon_speaker) and canon_speakers == {canon_speaker}
+        return speakers == {speaker}
 
     @classmethod
     def speaker_participated_in_group_memory(

@@ -265,7 +265,15 @@ class ServicePrefixFreezeMixin:
             return {"ok": False, "code": "missing_content"}
 
         block_enabled = bool(payload.get("enabled", True))
-        filter_patterns, max_block_chars = self._core_memory_write_guardrails()
+        guard_fn = getattr(self, "_core_memory_write_guardrails", None)
+        if callable(guard_fn):
+            filter_patterns, max_block_chars = guard_fn()
+        else:
+            cfg = getattr(self, "config", None)
+            cfg_get = getattr(cfg, "get", None)
+            cfg_int = getattr(cfg, "int", None)
+            filter_patterns = cfg_get("core_memory.content_filter_patterns", "") if callable(cfg_get) else ""
+            max_block_chars = max(0, int(cfg_int("core_memory.max_block_chars", 600))) if callable(cfg_int) else 600
         filtered = False
         original_chars = len(content)
         truncated = False

@@ -590,7 +590,6 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
             scope="group",
             group_id="g_common",
             visibility="group_public",
-            sensitivity="internal",
             subject=EntityRef(kind="user", id="u_common"),
         ).ensure_defaults()
         shared_2 = replace(
@@ -598,7 +597,6 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
             scope="group",
             group_id="g_common",
             visibility="group_public",
-            sensitivity="internal",
             subject=EntityRef(kind="user", id="u_common"),
         ).ensure_defaults()
         secret_c = replace(
@@ -715,7 +713,6 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
             scope="group",
             group_id="g_common",
             visibility="group_public",
-            sensitivity="internal",
             subject=EntityRef(kind="user", id="u_common"),
         ).ensure_defaults()
         self.seed([(shared, [1.0, 0.0])])
@@ -772,7 +769,6 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
                     scope="group",
                     group_id="g_common",
                     visibility="group_public",
-                    sensitivity="internal",
                     subject=EntityRef(kind="user", id="u_common"),
                 ).ensure_defaults(),
                 [1.0 if i == 0 else 0.0, 0.0 if i == 0 else 1.0],
@@ -1116,7 +1112,6 @@ class BlockProfileDecouplingAndCachedRowTests(_StoreCase):
             scope=scope,
             group_id=group_id,
             visibility=visibility,
-            sensitivity="internal" if visibility in {"group_public", "shareable"} else "private",
         ).ensure_defaults()
 
     async def test_greeting_warmup_and_recall_share_snapshot_across_block_profile_switches(self) -> None:

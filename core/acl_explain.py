@@ -230,16 +230,14 @@ def _clean_human_actor_ids(
     return cleaned
 
 
-def _speaker_in_actors(speaker_id: str, human_actors: set[str]) -> bool:
+def _speaker_is_solo_actor(speaker_id: str, human_actors: set[str]) -> bool:
     if not speaker_id or not human_actors:
         return False
-    if speaker_id in human_actors:
-        return True
     if identity_merge_enabled():
         canon_speaker = canonical_user_id(speaker_id)
-        if canon_speaker and any(canonical_user_id(uid) == canon_speaker for uid in human_actors):
-            return True
-    return False
+        canon_actors = {canonical_user_id(uid) or uid for uid in human_actors}
+        return bool(canon_speaker) and canon_actors == {canon_speaker}
+    return human_actors == {speaker_id}
 
 
 def audience_block(
@@ -251,6 +249,7 @@ def audience_block(
     allowed: bool,
     sensitive: bool = False,
     bot_ids: Iterable[str] = (),
+    is_multi_speaker_summary: bool = False,
 ) -> str:
     """Enforce audience-level privacy when a memory crosses windows."""
     if not owner or not reader or owner == reader:
@@ -267,12 +266,14 @@ def audience_block(
     if owner[0] == "private" and allowed and owner[1] != speaker_id:
         return "group_private_memory_actor_not_current_sender"
     if owner[0] == "group" and not allowed:
+        if is_multi_speaker_summary:
+            return "other_group_audience"
         human_actors = _clean_human_actor_ids(
             actors,
             bot_ids=excluded_bots,
             group_id=owner[1],
         )
-        if not _speaker_in_actors(speaker_id, human_actors):
+        if not _speaker_is_solo_actor(speaker_id, human_actors):
             return "other_group_audience"
     return ""
 
@@ -294,10 +295,7 @@ def evaluate_retrieval_audience_block(
         return ""
     if not owner or not reader or owner == reader:
         return ""
-    if VisibilityPolicy.is_cross_window_sensitive(
-        memory,
-        strict_group_private=(memory.visibility == "group_public"),
-    ):
+    if VisibilityPolicy.is_cross_window_sensitive(memory):
         return "cross_window_sensitive"
     if reader[0] != "group":
         return ""
@@ -311,15 +309,9 @@ def evaluate_retrieval_audience_block(
     ctx_bot = clean_text(getattr(ctx, "bot_id", ""), 120)
     if ctx_bot:
         bot_ids.add(ctx_bot)
-    participants = VisibilityPolicy.public_group_participants(memory)
+    is_summary = clean_text(getattr(memory, "memory_type", ""), 64).lower() == "conversation_summary"
+    participants = VisibilityPolicy.public_speakers(memory)
     speaker = clean_text(getattr(ctx, "user_id", ""), 160)
-    if (
-        owner[0] == "group"
-        and not explicit_allowed
-        and speaker
-        and VisibilityPolicy.speaker_participated_in_group_memory(memory, ctx)
-    ):
-        participants = set(participants) | {speaker}
     return audience_block(
         owner,
         reader,
@@ -328,6 +320,7 @@ def evaluate_retrieval_audience_block(
         allowed=explicit_allowed,
         sensitive=False,
         bot_ids=bot_ids,
+        is_multi_speaker_summary=is_summary,
     )
 
 
@@ -344,6 +337,7 @@ def evaluate_window_access(
     sensitive: bool = False,
     restricted: bool = False,
     bot_ids: Iterable[str] = (),
+    is_multi_speaker_summary: bool = False,
 ) -> WindowAccessVerdict:
     route = _evaluate_window_route(owner_scope, owner_id, reader_scope, reader_id, ctx)
     o_scope = route.owner_scope
@@ -398,7 +392,8 @@ def evaluate_window_access(
         o_scope == "group"
         and r_scope == "group"
         and not route.effective_allowed
-        and _speaker_in_actors(clean_speaker, human_actors)
+        and not is_multi_speaker_summary
+        and _speaker_is_solo_actor(clean_speaker, human_actors)
     ):
         note = "当前发言人直接参与了原群的非敏感公开互动，可随人跨群召回（显式拒绝除外）。"
         step = AccessDecisionStep(

@@ -136,9 +136,9 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
                 bot_ids=("3884021973",),
             ),
         )
-        # Multi-participant public group memory involving speaker is allowed for speaker.
+        # Multi-participant public group memory without explicit ACL stays blocked (protects third parties).
         self.assertEqual(
-            "",
+            "other_group_audience",
             audience_block(
                 owner_g1,
                 reader_g2,
@@ -147,6 +147,20 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
                 allowed=False,
                 sensitive=False,
                 bot_ids=("3884021973",),
+            ),
+        )
+        # Multi-speaker summary without explicit ACL stays blocked even when speaker is sole listed actor.
+        self.assertEqual(
+            "other_group_audience",
+            audience_block(
+                owner_g1,
+                reader_g2,
+                "u1",
+                {"u1"},
+                allowed=False,
+                sensitive=False,
+                bot_ids=("3884021973",),
+                is_multi_speaker_summary=True,
             ),
         )
         # Non-participant speaker without explicit allow stays blocked.
@@ -266,14 +280,15 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
         ctx_u1 = _group_ctx(group_id="g2", user_id="u1", message_text="钢琴排练室")
         hits_u1, _blocked = await engine.search_with_diagnostics("钢琴排练室", ctx_u1, top_k=10)
         recalled_ids = {item.memory.id for item in hits_u1}
-        self.assertEqual(
-            {"mem-speaker-bot", "mem-bot-speaker", "mem-group-summary", "mem-multi-user"},
-            recalled_ids,
-        )
+        # Only solo-speaker public group memories (speaker + bot_self) follow the speaker without an ACL grant;
+        # multi-speaker summaries & 2-human memories stay walled off to protect third-party group members.
+        self.assertEqual({"mem-speaker-bot", "mem-bot-speaker"}, recalled_ids)
+        self.assertNotIn("mem-group-summary", recalled_ids)
+        self.assertNotIn("mem-multi-user", recalled_ids)
         self.assertNotIn("mem-other-only", recalled_ids)
 
         # Even when both groups are set to strict whitelist mode (no explicit allow),
-        # speaker's own non-sensitive public group interactions still follow them.
+        # speaker's own non-sensitive solo public group memories still follow them.
         await store.upsert_acl_policy(
             window_scope="group", window_id="g1", read_mode="whitelist", share_mode="whitelist"
         )
@@ -282,19 +297,32 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
         )
         hits_whitelist, _ = await engine.search_with_diagnostics("钢琴排练室", ctx_u1, top_k=10)
         self.assertEqual(
-            {"mem-speaker-bot", "mem-bot-speaker", "mem-group-summary", "mem-multi-user"},
+            {"mem-speaker-bot", "mem-bot-speaker"},
             {item.memory.id for item in hits_whitelist},
         )
+
+        # Adding an explicit g1 -> g2 ACL allow unlocks multi-speaker summaries and 2-human group memories.
+        rule = await store.upsert_acl_rule(
+            owner_scope="group", owner_id="g1", reader_scope="group", reader_id="g2", effect="allow"
+        )
+        hits_granted, _ = await engine.search_with_diagnostics("钢琴排练室", ctx_u1, top_k=10)
+        self.assertEqual(
+            {"mem-speaker-bot", "mem-bot-speaker", "mem-group-summary", "mem-multi-user", "mem-other-only"},
+            {item.memory.id for item in hits_granted},
+        )
+        await store.delete_acl_rule(rule["id"])
 
         # Non-participant stranger in g2 cannot see any of g1's memories without explicit ACL allow.
         ctx_stranger = _group_ctx(group_id="g2", user_id="u_stranger", message_text="钢琴排练室")
         hits_stranger, _ = await engine.search_with_diagnostics("钢琴排练室", ctx_stranger, top_k=10)
         self.assertEqual([], hits_stranger)
 
-        # Vector corpus slim stub must preserve participant_user_ids and llm_sensitivity.
+        # Vector corpus slim stub preserves participant_user_ids and solo speaker visibility.
         slim_summary = _slim_corpus_memory(mem_group_summary)
         self.assertEqual(["u1", "u2"], slim_summary.metadata.get("participant_user_ids"))
-        vis_ok, vis_reason = engine.policy.is_visible(slim_summary, ctx_u1)
+        self.assertFalse(engine.policy.is_visible(slim_summary, ctx_u1)[0])
+        slim_solo = _slim_corpus_memory(mem_speaker_bot)
+        vis_ok, vis_reason = engine.policy.is_visible(slim_solo, ctx_u1)
         self.assertTrue(vis_ok)
         self.assertEqual("same_person_other_group", vis_reason)
 
@@ -344,15 +372,15 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
         internal_mem = _group_memory("mem-internal", visibility="internal")
         self.assertEqual(("", "internal"), engine._search_visibility_reason(internal_mem, ctx_u1, acl_empty))
 
-        # 3. sensitivity in {'private', 'restricted'} and llm_sensitivity in {'private', 'restricted'}
-        #    are blocked even when speaker participated AND even with explicit ACL allow.
+        # 3. sensitivity=='restricted' and explicit metadata llm_sensitivity / sensitivity
+        #    in {'private', 'restricted'} are blocked even when speaker is solo AND even with explicit ACL allow.
         acl_g1_g2_allow = {
             **engine._empty_acl_state(),
             "allow": {("group", "g1", "group", "g2")},
         }
         for mid, sens, meta in (
-            ("sens-private", "private", {}),
             ("sens-restricted", "restricted", {}),
+            ("sens-meta-private", "internal", {"sensitivity": "private"}),
             ("sens-llm-private", "internal", {"llm_sensitivity": "private"}),
             ("sens-llm-restricted", "internal", {"llm_sensitivity": "restricted"}),
         ):
@@ -450,11 +478,11 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
         ) in combos:
             mem = _group_memory(
                 "mem-parity",
-                memory_type="conversation_summary" if participated else "stable_fact",
-                subject=EntityRef.bot_self("3884021973") if participated else EntityRef(kind="user", id="u_other"),
-                object_ref=EntityRef(kind="group", id="g1"),
-                sensitivity="private" if sensitive else "internal",
-                metadata={"participant_user_ids": ["u1", "u2"]} if participated else {},
+                memory_type="stable_fact",
+                subject=EntityRef(kind="user", id="u1") if participated else EntityRef(kind="user", id="u_other"),
+                object_ref=EntityRef.bot_self("3884021973"),
+                sensitivity="restricted" if sensitive else "internal",
+                metadata={},
             )
             ctx = _group_ctx(group_id="g2", user_id="u1")
             policy = VisibilityPolicy(enable_acl_rules=enable_acl)
@@ -507,9 +535,10 @@ class CrossGroupAudienceAndAclTests(unittest.IsolatedAsyncioTestCase):
                 "g2",
                 eval_ctx,
                 speaker_id=ctx.user_id,
-                actors=VisibilityPolicy.public_group_participants(mem),
-                sensitive=VisibilityPolicy.is_cross_window_sensitive(mem, strict_group_private=True),
+                actors=VisibilityPolicy.public_speakers(mem),
+                sensitive=VisibilityPolicy.is_cross_window_sensitive(mem),
                 bot_ids=("3884021973",),
+                is_multi_speaker_summary=(mem.memory_type == "conversation_summary"),
             )
             if verdict.effective_allowed != engine_allowed:
                 mismatches.append(
@@ -641,16 +670,22 @@ class ContentDedupePerformanceAndCorrectnessTests(unittest.IsolatedAsyncioTestCa
         # Warm up difflib import before timing.
         engine._dedupe_by_content(pool_500[:4], 0.85)
 
-        t0 = time.perf_counter()
+        # Use thread CPU time (immune to xdist/CI CPU preemption) plus a generous wall-clock guard.
+        t0_cpu = time.thread_time()
+        t0_wall = time.perf_counter()
         out_500 = engine._dedupe_by_content(pool_500, 0.85)
-        ms_500 = (time.perf_counter() - t0) * 1000.0
+        ms_500 = (time.thread_time() - t0_cpu) * 1000.0
+        wall_500 = (time.perf_counter() - t0_wall) * 1000.0
 
-        t1 = time.perf_counter()
+        t1_cpu = time.thread_time()
+        t1_wall = time.perf_counter()
         out_1000 = engine._dedupe_by_content(pool_1000, 0.85)
-        ms_1000 = (time.perf_counter() - t1) * 1000.0
+        ms_1000 = (time.thread_time() - t1_cpu) * 1000.0
+        wall_1000 = (time.perf_counter() - t1_wall) * 1000.0
 
-        self.assertLess(ms_500, 50.0, f"500 CJK memories dedupe took {ms_500:.2f}ms (>= 50ms)")
-        self.assertLess(ms_1000, 50.0, f"1000 CJK memories dedupe took {ms_1000:.2f}ms (>= 50ms)")
+        self.assertLess(ms_500, 50.0, f"500 CJK memories dedupe took {ms_500:.2f}ms CPU / {wall_500:.2f}ms wall")
+        self.assertLess(ms_1000, 50.0, f"1000 CJK memories dedupe took {ms_1000:.2f}ms CPU / {wall_1000:.2f}ms wall")
+        self.assertLess(wall_1000, 500.0, f"1000 CJK memories dedupe wall clock regressed: {wall_1000:.2f}ms")
 
         # Verify all 4 injected exact/near-duplicate pairs collapsed and winners kept original slots.
         self.assertEqual(496, len(out_500))

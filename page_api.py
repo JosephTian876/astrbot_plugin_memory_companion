@@ -706,8 +706,6 @@ UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
         "群聊合批", "批量总结", "合批等待", "合批最长等待", "group_coalesce", "group_coalesce_max_wait_seconds",
     ),
 }
-from .core.page_api_extensions import EXTRA_CONFIG_SEARCH_ALIASES as _EXTRA_CONFIG_SEARCH_ALIASES
-UI_SEARCH_FIELD_EXTRA_ALIASES.update(_EXTRA_CONFIG_SEARCH_ALIASES)
 
 # 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）
 ATLAS_DEFAULTS_CATALOG_SPECS: tuple[dict[str, Any], ...] = (
@@ -1694,6 +1692,7 @@ UI_SENSITIVE_READ_ENDPOINTS = frozenset(
         "/maintenance/summary_orphans/preview",
         "/import/livingmemory/preview",
         "/atlas/preview",
+        "/core-memory/distill/preview",
     }
 )
 
