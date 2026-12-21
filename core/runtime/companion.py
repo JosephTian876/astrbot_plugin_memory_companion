@@ -1081,23 +1081,27 @@ class ServiceCompanionMixin:
         *,
         now: datetime | None = None,
     ) -> TimeIntent | None:
-        if (
-            not time_intent.active
-            or time_intent.granularity != "subday"
-            or time_intent.temporal_scope not in {"today_morning", "today_noon", "today_afternoon", "today_evening"}
-        ):
-            return None
-        start_utc = self._parse_utc_datetime(time_intent.start_at)
-        if start_utc is None:
+        is_subday_today = (
+            time_intent.granularity == "subday"
+            and time_intent.temporal_scope in {"today_morning", "today_noon", "today_afternoon", "today_evening"}
+        )
+        is_recent_moments = time_intent.temporal_scope == "recent_moments"
+        if not time_intent.active or not (is_subday_today or is_recent_moments):
             return None
         tz = local_tz()
-        local_start = start_utc.astimezone(tz)
-        day_start = local_start.replace(hour=0, minute=0, second=0, microsecond=0)
-        day_end = day_start + timedelta(days=1)
         current = now or _time_intent_now()
         if current.tzinfo is None:
             current = current.replace(tzinfo=tz)
         current_local = current.astimezone(tz)
+        if is_recent_moments:
+            local_start = current_local
+        else:
+            start_utc = self._parse_utc_datetime(time_intent.start_at)
+            if start_utc is None:
+                return None
+            local_start = start_utc.astimezone(tz)
+        day_start = local_start.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
         if current_local.date() == day_start.date() and current_local > day_start:
             day_end = min(day_end, current_local)
         if day_end <= day_start:
@@ -1111,6 +1115,29 @@ class ServiceCompanionMixin:
             label=f"{time_intent.label or '该时段'}（精确时段无记录，参考当日其他时段）",
         )
 
+    @staticmethod
+    def _slot_map_has_memory_hits(slot_map: dict[str, list[Any]]) -> bool:
+        return any(
+            bool(items)
+            for slot, items in (slot_map or {}).items()
+            if slot != "time_window_timeline"
+        )
+
+    @staticmethod
+    def _timeline_slot_matches_query(
+        timeline_items: list[Any],
+        query_text: str,
+    ) -> bool:
+        q_terms = set(message_terms(clean_text(query_text, 600), limit=30))
+        if not q_terms:
+            return True
+        for item in timeline_items or ():
+            mem = getattr(item, "memory", None)
+            content = clean_text(getattr(mem, "content", ""), 1200)
+            if q_terms.intersection(message_terms(content, limit=60)):
+                return True
+        return False
+
     async def _search_time_window_with_backoff(
         self,
         ctx: SessionContext,
@@ -1120,11 +1147,22 @@ class ServiceCompanionMixin:
         *,
         admin_read_all: bool = False,
         now: datetime | None = None,
+        suppress_timeline_slot: bool = False,
+        fallback_query: str = "",
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]], TimeIntent]:
         """Run dual-source (memories + timeline) search with strict in-day buffer backoff.
 
-        Never widens across calendar days into unrelated older memories.
+        Never widens across calendar days for explicit calendar dates or dayparts.
+        Prevents suppressed ``time_window_timeline`` slots from short-circuiting
+        backoff, and allows soft unscoped fallback when Laya ``recent_moments``
+        finds zero real memory hits for a substantive query.
         """
+        is_laya_recent = (
+            clean_text(getattr(time_intent, "decision_source", ""), 40) == "laya_bundle"
+            and clean_text(getattr(time_intent, "temporal_scope", ""), 40) == "recent_moments"
+        )
+        raw_fallback_query = clean_text(fallback_query or query or ctx.message_text, 1400)
+
         results, blocked, slot_map = await self.search_context_slots(
             query,
             ctx,
@@ -1133,8 +1171,12 @@ class ServiceCompanionMixin:
             time_intent=time_intent,
         )
         await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
-        if self._slot_map_has_hits(slot_map):
+        initial_timeline = list(slot_map.get("time_window_timeline") or [])
+        if self._slot_map_has_memory_hits(slot_map):
             return self._flatten_slot_map(slot_map), blocked, slot_map, time_intent
+        if initial_timeline and not suppress_timeline_slot:
+            if not is_laya_recent or self._timeline_slot_matches_query(initial_timeline, raw_fallback_query):
+                return self._flatten_slot_map(slot_map), blocked, slot_map, time_intent
 
         # Backoff stage 1: smooth in-window buffer (e.g. 04:00-13:00 for morning)
         if time_intent.buffer_start_at and time_intent.buffer_end_at:
@@ -1158,7 +1200,9 @@ class ServiceCompanionMixin:
                 time_intent=buffer_intent,
             )
             await self._add_time_window_timeline_slot(ctx, slot_map, buffer_intent)
-            if self._slot_map_has_hits(slot_map):
+            if self._slot_map_has_memory_hits(slot_map):
+                return self._flatten_slot_map(slot_map), blocked, slot_map, buffer_intent
+            if not suppress_timeline_slot and not is_laya_recent and slot_map.get("time_window_timeline"):
                 return self._flatten_slot_map(slot_map), blocked, slot_map, buffer_intent
 
         # Backoff stage 2: same calendar day ONLY (strictly never cross-day)
@@ -1172,8 +1216,36 @@ class ServiceCompanionMixin:
                 time_intent=same_day_intent,
             )
             await self._add_time_window_timeline_slot(ctx, slot_map, same_day_intent)
-            if self._slot_map_has_hits(slot_map):
+            if self._slot_map_has_memory_hits(slot_map):
                 return self._flatten_slot_map(slot_map), blocked, slot_map, same_day_intent
+            if not suppress_timeline_slot and not is_laya_recent and slot_map.get("time_window_timeline"):
+                return self._flatten_slot_map(slot_map), blocked, slot_map, same_day_intent
+
+        # Soft unscoped fallback ONLY when Laya heuristically tagged recent_moments
+        # yet zero real memories existed inside today's window for a topical query.
+        if is_laya_recent and raw_fallback_query:
+            unscoped_results, unscoped_blocked, unscoped_slots = await self.search_context_slots(
+                raw_fallback_query,
+                ctx,
+                top_k,
+                admin_read_all=admin_read_all,
+                time_intent=None,
+            )
+            if self._slot_map_has_memory_hits(unscoped_slots):
+                return (
+                    self._flatten_slot_map(unscoped_slots),
+                    unscoped_blocked,
+                    unscoped_slots,
+                    TimeIntent(
+                        active=False,
+                        temporal_scope="none",
+                        decision_source="laya_recent_moments_unscoped_fallback",
+                    ),
+                )
+
+        if initial_timeline and not self._slot_map_has_memory_hits(slot_map) and not slot_map.get("time_window_timeline"):
+            slot_map["time_window_timeline"] = initial_timeline
+            return self._flatten_slot_map(slot_map), blocked, slot_map, time_intent
 
         return results, blocked, slot_map, time_intent
 

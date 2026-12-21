@@ -438,9 +438,9 @@ class MemoryCompanionService(
     _SUMMARY_INTERACTION_EVENT_TYPES = frozenset({
         "hurt", "apology", "comfort", "praise", "intimacy", "play", "boundary",
     })
-    _RECALL_TOOL_MAX_JSON_CHARS = 12000
-    _RECALL_TOOL_ITEM_CONTENT_MAX_CHARS = 600
-    _RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS = 240
+    _RECALL_TOOL_MAX_JSON_CHARS = 4800
+    _RECALL_TOOL_ITEM_CONTENT_MAX_CHARS = 480
+    _RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS = 160
     _SOURCE_FALLBACK_BUDGET = 2
     _RECONSTRUCTION_HARD_STEP_CEILING = 8
     _SENSITIVITY_RANK = {"internal": 0, "private": 1, "restricted": 2}

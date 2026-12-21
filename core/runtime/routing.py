@@ -41,6 +41,17 @@ from .common import (
 class ServiceRoutingMixin:
     """Retrieval cache & search entrypoints, cross-window/recent-fact guards, recall gate evaluation, route decisions, contextual query anchor expansion, and slot filtering."""
 
+    @staticmethod
+    def _correction_carries_substantive_topic(text: str, turn_signal: Any = None) -> bool:
+        """Distinguish rich preference/topic clarifications from bare low-info negations."""
+        if bool(getattr(turn_signal, "low_information", False)):
+            return False
+        own = clean_text(strip_forward_digest_segments(text), 500)
+        compact = re.sub(r"[\s，。！？!?,.、~～…\"'“”‘’()（）]+", "", own)
+        if len(compact) < 12:
+            return False
+        return len(message_terms(own, limit=16)) >= 3
+
     def _retrieval_candidate_limits(self) -> dict[str, int | None]:
         # Preserve absent values so the engine owns defaults and bounds.
         from ..retrieval import RetrievalEngine
@@ -1422,7 +1433,17 @@ class ServiceRoutingMixin:
                 suppress_reason="standalone_generation_request",
                 guard_lines=["- 当前消息是独立的轻量创作请求；直接完成当前请求，不主动翻出旧聊天、用户画像或跨窗口记忆。"],
             )
-        if correction and ctx.laya_memory_query_focus != "memory_correction" and not explicit_memory:
+        laya_requests_recall = (
+            getattr(turn_signal, "signal_source", "") == "laya_bundle"
+            and getattr(turn_signal, "memory_recall_need", "") in {"light", "deep"}
+        )
+        if (
+            correction
+            and ctx.laya_memory_query_focus != "memory_correction"
+            and not explicit_memory
+            and not laya_requests_recall
+            and not self._correction_carries_substantive_topic(text, turn_signal)
+        ):
             return MemoryRouteDecision(
                 layer="current_correction",
                 query_mode="current_message",

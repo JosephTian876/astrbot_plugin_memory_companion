@@ -537,6 +537,7 @@ class ServiceInjectionMixin:
                 retrieval_query,
                 effective_top_k,
                 time_intent,
+                fallback_query=ctx.message_text,
             )
             timeline_already_added = True
             retrieval_path_info = dict(self._last_retrieval_path_info or {})
@@ -1849,6 +1850,8 @@ class ServiceInjectionMixin:
                             retrieval_query,
                             retrieval_top_k,
                             time_intent,
+                            suppress_timeline_slot=bool(self._short_reply_chain_anchor(ctx, event)),
+                            fallback_query=intent.query or ctx.message_text,
                         ),
                         stage_timer,
                         "retrieve",

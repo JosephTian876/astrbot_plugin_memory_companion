@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import re
 import sqlite3
 import time
 from collections import defaultdict
@@ -95,6 +96,7 @@ class ServiceToolsMixin:
                 retrieval_query,
                 top_k,
                 time_intent,
+                fallback_query=intent.query or ctx.message_text,
             )
             selected = self._flatten_slot_map(slot_map)
         else:
@@ -906,6 +908,7 @@ class ServiceToolsMixin:
         serialized_memories, memories_truncated, omitted_count = self._serialize_recall_tool_memories(
             results,
             max_total_chars=self._RECALL_TOOL_MAX_JSON_CHARS,
+            include_memory_ref=self._memory_reconstruction_enabled(ctx),
         )
         payload: dict[str, Any] = {
             "ok": True,
@@ -1479,15 +1482,16 @@ class ServiceToolsMixin:
         cls,
         item: SearchResult,
         *,
-        content_limit: int = 600,
-        evidence_limit: int = 240,
+        content_limit: int = 480,
+        evidence_limit: int = 160,
         include_facts: bool = True,
+        include_memory_ref: bool = True,
     ) -> tuple[dict[str, Any], bool]:
-        """Serialize one recalled memory compactly for LLM tool output.
+        """Serialize one recalled memory into a lean wire dict for LLM tool output.
 
-        Avoids dumping nested evidence-quote blobs and internal weight matrices
-        that inflate routine recall responses past 32k spill thresholds, while
-        keeping source_refs so the LLM can fetch raw messages via sources.
+        Drops internal scoring debug strings, redundant timestamps, and low-value
+        internal enums while preserving factual content, single local timestamp,
+        source scope, conditional private-ACL flag, and compact source_refs.
         """
         full = serialize_memory(item.memory, item.score, item.reason)
         trimmed = False
@@ -1499,44 +1503,63 @@ class ServiceToolsMixin:
             content = raw_content
         compact: dict[str, Any] = {
             "id": full.get("id", ""),
-            "memory_ref": full.get("memory_ref", ""),
             "memory_type": full.get("memory_type", ""),
-            "scope": full.get("scope", ""),
-            "visibility": full.get("visibility", ""),
-            "sayability": full.get("sayability", ""),
-            "reality_level": full.get("reality_level", ""),
-            "lifecycle": full.get("lifecycle", ""),
-            "durability": full.get("durability", ""),
             "content": content,
         }
         if trimmed:
             compact["content_truncated"] = True
-        for opt_key in ("session_id", "group_id", "occurred_at", "occurred_at_local", "created_at_local"):
-            val = full.get(opt_key)
-            if val:
-                compact[opt_key] = val
+        raw_scope = clean_text(full.get("scope"), 40).lower()
+        raw_gid = clean_text(full.get("group_id"), 120)
+        if raw_scope == "group" or raw_gid:
+            compact["source_scope"] = f"group:{raw_gid}" if raw_gid else "group"
+        elif raw_scope:
+            compact["source_scope"] = raw_scope
+        if "acl_allowed:private:" in clean_text(full.get("reason"), 1200):
+            compact["acl_private"] = True
+        occ_local = clean_text(full.get("occurred_at_local"), 40) or clean_text(full.get("occurred_at"), 40)
+        if occ_local:
+            compact["occurred_at_local"] = occ_local
+        if include_memory_ref:
+            raw_ref = full.get("memory_ref")
+            if isinstance(raw_ref, dict):
+                short_ver = clean_text(raw_ref.get("version"), 8)
+                if short_ver:
+                    compact["ver"] = short_ver
         subject = full.get("subject")
-        if isinstance(subject, dict) and (subject.get("id") or subject.get("name")):
+        if (
+            isinstance(subject, dict)
+            and clean_text(subject.get("kind"), 20).lower() != "bot"
+            and (subject.get("id") or subject.get("name"))
+        ):
             compact["subject"] = {
                 k: subject.get(k, "")
-                for k in ("kind", "id", "name")
+                for k in ("id", "name")
                 if subject.get(k)
             }
+        content_norm = re.sub(r"\s+", "", content)
         if evidence_limit > 0:
-            evidence_preview = clean_text(full.get("evidence_preview"), evidence_limit)
-            if evidence_preview:
-                if len(str(full.get("evidence_preview") or "")) > evidence_limit:
+            raw_ev = str(full.get("evidence_preview") or "")
+            evidence_preview = clean_text(raw_ev, evidence_limit)
+            ev_norm = re.sub(r"\s+", "", evidence_preview)
+            if evidence_preview and ev_norm and ev_norm not in content_norm and content_norm not in ev_norm:
+                if len(raw_ev) > evidence_limit:
                     trimmed = True
                 compact["evidence_preview"] = evidence_preview
-            canonical_summary = clean_text(full.get("canonical_summary"), min(240, evidence_limit))
-            if canonical_summary and canonical_summary != content:
+            canonical_summary = clean_text(full.get("canonical_summary"), min(200, evidence_limit))
+            cs_norm = re.sub(r"\s+", "", canonical_summary)
+            if canonical_summary and cs_norm and cs_norm not in content_norm and content_norm not in cs_norm:
                 compact["canonical_summary"] = canonical_summary
         if include_facts:
-            key_facts = [
-                clean_text(fact, 140)
-                for fact in (full.get("key_facts") or [])
-                if clean_text(fact, 140)
-            ][:4]
+            key_facts: list[str] = []
+            for fact in full.get("key_facts") or []:
+                cleaned_fact = clean_text(fact, 120)
+                if not cleaned_fact:
+                    continue
+                if re.sub(r"\s+", "", cleaned_fact) in content_norm:
+                    continue
+                key_facts.append(cleaned_fact)
+                if len(key_facts) >= 3:
+                    break
             if key_facts:
                 compact["key_facts"] = key_facts
         # Extract compact timeline refs so LLM can call memory_companion_sources
@@ -1565,14 +1588,10 @@ class ServiceToolsMixin:
                         break
         if source_refs:
             compact["source_refs"] = source_refs
-        for list_key, cap in (("topics", 4), ("participants", 5), ("tags", 6)):
-            vals = [clean_text(v, 60) for v in (full.get(list_key) or []) if clean_text(v, 60)][:cap]
+        for list_key, cap in (("topics", 3), ("participants", 5)):
+            vals = [clean_text(v, 50) for v in (full.get(list_key) or []) if clean_text(v, 50)][:cap]
             if vals:
                 compact[list_key] = vals
-        if full.get("score") is not None:
-            compact["score"] = round(float(full["score"]), 4)
-        if full.get("reason"):
-            compact["reason"] = clean_text(full["reason"], 180)
         return compact, trimmed
 
     @classmethod
@@ -1580,16 +1599,17 @@ class ServiceToolsMixin:
         cls,
         results: list[SearchResult],
         *,
-        max_total_chars: int = 12000,
+        max_total_chars: int = 4800,
+        include_memory_ref: bool = True,
     ) -> tuple[list[dict[str, Any]], bool, int]:
         if not results:
             return [], False, 0
         budget = max(1200, int(max_total_chars or cls._RECALL_TOOL_MAX_JSON_CHARS))
-        # Progressive pass: normal -> tighter per-item -> minimal per-item
+        # Progressive pass: lean -> tighter per-item -> minimal per-item
         profiles = (
             (cls._RECALL_TOOL_ITEM_CONTENT_MAX_CHARS, cls._RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS, True),
-            (360, 120, False),
-            (200, 0, False),
+            (300, 0, False),
+            (180, 0, False),
         )
         serialized: list[dict[str, Any]] = []
         any_trimmed = False
@@ -1602,6 +1622,7 @@ class ServiceToolsMixin:
                     content_limit=content_lim,
                     evidence_limit=ev_lim,
                     include_facts=inc_facts,
+                    include_memory_ref=include_memory_ref,
                 )
                 serialized.append(entry)
                 if trimmed:
