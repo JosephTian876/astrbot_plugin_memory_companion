@@ -12,6 +12,7 @@ from typing import Any
 
 from ..assertions import normalize_epistemic_stance
 from ..astrbot_compat import logger
+from ..circuit_breakers import SummaryProviderCircuitBreaker
 from ..identity import is_synthetic_bot_id, sanitize_display_name, session_target_id
 from ..local_time import timezone_name
 from ..models import (
@@ -29,10 +30,11 @@ from ..source_surface import aggregate_source_surface
 from ..summarizer import SummaryFormatError, normalize_weight_adjustment
 from ..summary_batches import SummarySessionRevisionMismatchError
 from ..summary_worthiness_gate import SummaryWorthinessGate, assess_summary_batch_worthiness
+from .summary_guards import ServiceSummaryGuardsMixin
 from .summary_segments import ServiceSummarySegmentsMixin
 
 
-class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
+class ServiceSummariesMixin(ServiceSummarySegmentsMixin, ServiceSummaryGuardsMixin):
     """Session summarization scheduling, recovery loop, transient failure/backoff/coalescing, and maybe_summarize_session core orchestration."""
 
     def _schedule_session_summary(self, ctx: SessionContext, *, reason: str) -> None:
@@ -145,6 +147,15 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                                     self._describe_exception(exc),
                                 )
                                 transient_unfrozen = True
+                    if self._summary_daily_budget_status()["exceeded"]:
+                        self._summary_recovery_status.update(
+                            state="daily_budget_reached",
+                            last_skip_reason="daily_budget",
+                            last_scheduled=0,
+                            last_skipped=0,
+                        )
+                        await asyncio.sleep(poll_interval)
+                        continue
                     if self.config.int("memory_summary.max_calls_per_session_hour", 24) == 0:
                         await self.store.release_summary_budget_deferrals()
                     active_sessions = {
@@ -854,107 +865,6 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
         return result
 
     @staticmethod
-    def _summary_failure_is_transient(error: Any) -> bool:
-        text = clean_text(error, 1000).lower()
-        if not text or text.startswith("repair:"):
-            return False
-        markers = (
-            "connection error",
-            "connectionerror",
-            "apiconnectionerror",
-            "apitimeouterror",
-            "timeoutexception",
-            "connecterror",
-            "connecttimeout",
-            "connection reset",
-            "connection refused",
-            "connection aborted",
-            "connection closed",
-            "broken pipe",
-            "remote end closed",
-            "server disconnected",
-            "remoteprotocolerror",
-            "readerror",
-            "readtimeout",
-            "network error",
-            "servererror",
-            "internal server error",
-            "internal_server_error",
-            "bad gateway",
-            "gateway timeout",
-            "temporarily unavailable",
-            "service unavailable",
-            "service_unavailable",
-            "overloaded",
-            "timeout",
-            "timed out",
-            "rate limit",
-            "rate_limit",
-            "ratelimit",
-            "too many requests",
-            "payment required",
-            "insufficient balance",
-            "insufficient_balance",
-            "insufficient quota",
-            "insufficient_quota",
-            "quota exceeded",
-            "exceeded your current quota",
-            "resource exhausted",
-            "queue full",
-            "当前无可用凭证",
-            "无可用凭证",
-            "无可用渠道",
-            "连接错误",
-            "连接失败",
-            "连接超时",
-            "连接中断",
-            "网络错误",
-            "网络异常",
-            "网络中断",
-            "暂时不可用",
-            "服务繁忙",
-            "服务过载",
-            "队列已满",
-            "余额不足",
-            "额度不足",
-            "配额不足",
-        )
-        if any(marker in text for marker in markers):
-            return True
-        if re.search(r"(?:^|\D)(?:402|429|502|503|504)(?:\D|$)", text):
-            return True
-        return bool(
-            re.search(
-                r"(?:server\s*error|internal\s+server\s+error|http(?:/\d(?:\.\d)?)?\s+500"
-                r"|status(?:_code)?\s*[=:]\s*500|error\s*code\s*[=:]\s*500"
-                r"|\b500\s+(?:internal|server|upstream|error|service|当前无可用))",
-                text,
-            )
-        )
-
-    @classmethod
-    def _summary_exception_is_transient(cls, exc: BaseException, error_text: str = "") -> bool:
-        if isinstance(exc, SummaryFormatError):
-            return False
-        if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
-            return True
-        status_code = getattr(exc, "status_code", None)
-        if status_code is None:
-            status_code = getattr(exc, "status", None)
-        if status_code is None:
-            response = getattr(exc, "response", None)
-            status_code = getattr(response, "status_code", None)
-        try:
-            code = int(status_code) if status_code is not None else 0
-        except (TypeError, ValueError):
-            code = 0
-        if code in {402, 429, 500, 502, 503, 504}:
-            return True
-        if code in {400, 401, 403, 404, 422}:
-            return False
-        return cls._summary_failure_is_transient(error_text or f"{type(exc).__name__}: {exc}")
-
-    @staticmethod
     def _parse_transient_retry_count(retry_reason: Any) -> int:
         text = clean_text(retry_reason, 80).lower()
         if text == "transient":
@@ -1229,7 +1139,20 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
         async with lock:
             if not self._summary_admission.allows(recovery_batch_id, force=force):
                 return ""
-            max_calls = max(1, self.config.int("memory_summary.max_retries", 5))
+            if not force:
+                daily_budget = self._summary_daily_budget_status()
+                if daily_budget["exceeded"]:
+                    self._log_summary_guard_warning(
+                        f"daily_budget:{daily_budget['day']}:{daily_budget['reason']}",
+                        "[MemoryCompanion] 今日总结安全上限已触发，暂停后台自动总结（保留原文，次日自动恢复；手动 /summary 不受限）: "
+                        "day=%s calls=%s/%s tokens=%s/%s reason=%s",
+                        daily_budget["day"], daily_budget["calls_today"],
+                        daily_budget["daily_max_calls"], daily_budget["tokens_today"],
+                        daily_budget["daily_max_tokens"], daily_budget["reason"],
+                    )
+                    return ""
+            max_calls = max(1, self.config.int("memory_summary.max_retries", 3))
+            max_transient_retries = max(1, self.config.int("memory_summary.max_transient_retries", 12))
             configured_hourly_limit = self.config.int("memory_summary.max_calls_per_session_hour", 24)
             hourly_limit = 0 if configured_hourly_limit == 0 else max(1, configured_hourly_limit)
             if hourly_limit == 0:
@@ -1433,7 +1356,7 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
             max_total_attempts = (
                 max(1, configured_max_attempts)
                 if configured_max_attempts > 0
-                else max(4, max_calls + 2)
+                else min(max(4, max_calls), 6)
             )
             provider_timeout_seconds = max(
                 5, self.config.int("memory_summary.provider_timeout_seconds", 300)
@@ -1444,15 +1367,29 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
             total_budget_seconds = (
                 max(0.05, float(configured_total_budget))
                 if configured_total_budget > 0
-                else min(180.0, max(30.0, float(provider_timeout_seconds) * 2.0))
+                else min(120.0, max(30.0, float(provider_timeout_seconds)))
             )
             run_deadline = time.monotonic() + total_budget_seconds
+            summary_breaker = self._configured_summary_circuit_breaker()
+            skipped_circuit_open = False
             provider_failed = False
             style_repair_attempted = False
             narrative_repair_attempted = False
             transient_failures = self._parse_transient_retry_count(batch.get("retry_reason"))
             best_valid_payload: dict[str, Any] | None = None
             best_valid_attempt: dict[str, Any] = {}
+
+            def _has_available_fallback(next_index: int) -> bool:
+                if force:
+                    return next_index < len(summary_attempts)
+                for candidate in summary_attempts[next_index:]:
+                    cand_key = (
+                        clean_text(candidate.get("provider_id") or candidate.get("source"), 160)
+                        or "<default>"
+                    )
+                    if not summary_breaker.is_open(cand_key):
+                        return True
+                return False
             owner_bot_id = self._bot_subject_id(ctx)
             effective_persona_id = normalize_persona_id(ctx.persona_id)
             active_open_loops: list[dict[str, Any]] = []
@@ -1506,6 +1443,12 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                     and round_calls < max_calls
                     and total_attempts < max_total_attempts
                 ):
+                    if not force and self._summary_daily_budget_status()["exceeded"]:
+                        if best_valid_payload is not None:
+                            payload = best_valid_payload
+                            used_summary = best_valid_attempt
+                            content = self.summarizer.compose_memory_content(payload)
+                        break
                     remaining_budget = run_deadline - time.monotonic()
                     if remaining_budget <= 0.0:
                         if best_valid_payload is not None:
@@ -1514,32 +1457,72 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                             content = self.summarizer.compose_memory_content(payload)
                             break
                         transient_failures += 1
-                        transient_delay = self._summary_transient_backoff_seconds(transient_failures)
+                        transient_exhausted = not force and transient_failures >= max_transient_retries
+                        transient_delay = (
+                            0
+                            if transient_exhausted
+                            else self._summary_transient_backoff_seconds(transient_failures)
+                        )
                         await self.store.defer_summary_batch(
                             batch_id,
                             f"summary_run_budget_exhausted:{total_budget_seconds:.1f}s",
+                            quarantine=transient_exhausted,
                             delay=transient_delay,
                             only_if_due=force,
                             lease_token=lease_token if not force else "",
                             preserve_lease=False,
-                            retry_reason=f"{self.store.TRANSIENT_RETRY_REASON}:{transient_failures}",
+                            retry_reason=(
+                                self.store.TRANSIENT_EXHAUSTED_REASON
+                                if transient_exhausted
+                                else f"{self.store.TRANSIENT_RETRY_REASON}:{transient_failures}"
+                            ),
                             refund_automatic_call=False,
                         )
+                        if transient_exhausted:
+                            current = await self.store.get_summary_batch(batch_id)
+                            self._warn_summary_batch_quarantined(
+                                ctx, batch_id, event_count=total,
+                                reason=(
+                                    f"{self.store.TRANSIENT_EXHAUSTED_REASON}"
+                                    f"({transient_failures}/{max_transient_retries}):"
+                                    f"summary_run_budget_exhausted:{total_budget_seconds:.1f}s"
+                                ),
+                                calls=(current or {}).get("automatic_calls"),
+                            )
                         return ""
                     attempt = summary_attempts[attempt_index]
-                    await self._validate_summary_trial(batch, summary_attempts)
-                    if not await self.store.reserve_summary_call(
-                        batch_id, max_calls=max_calls, hourly_limit=hourly_limit,
-                        repair=repair, force=force,
-                        lease_seconds=max(240, provider_timeout_seconds + 60),
-                        lease_token=lease_token,
-                        preserve_lease=bool(
-                            not force
-                            and (payload or best_valid_payload)
-                            and self.summarizer.compose_memory_content(payload or best_valid_payload or {})
-                        ),
-                        expected_session_revision=expected_session_revision,
-                    ):
+                    provider_key = (
+                        clean_text(attempt.get("provider_id") or attempt.get("source"), 160)
+                        or "<default>"
+                    )
+                    is_circuit_probe = False
+                    if not force:
+                        allowed, is_circuit_probe = summary_breaker.allow_request(provider_key)
+                        if not allowed:
+                            skipped_circuit_open = True
+                            attempt_index += 1
+                            continue
+                    try:
+                        await self._validate_summary_trial(batch, summary_attempts)
+                        reserved = await self.store.reserve_summary_call(
+                            batch_id, max_calls=max_calls, hourly_limit=hourly_limit,
+                            repair=repair, force=force,
+                            lease_seconds=max(240, provider_timeout_seconds + 60),
+                            lease_token=lease_token,
+                            preserve_lease=bool(
+                                not force
+                                and (payload or best_valid_payload)
+                                and self.summarizer.compose_memory_content(payload or best_valid_payload or {})
+                            ),
+                            expected_session_revision=expected_session_revision,
+                        )
+                    except BaseException:
+                        if is_circuit_probe:
+                            summary_breaker.release_probe(provider_key)
+                        raise
+                    if not reserved:
+                        if is_circuit_probe:
+                            summary_breaker.release_probe(provider_key)
                         current_session_revision = await self.store.get_session_revision(ctx.session_id)
                         if current_session_revision != expected_session_revision:
                             logger.info(
@@ -1577,6 +1560,7 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                             ),
                             timeout=call_timeout,
                         )
+                        summary_breaker.record_success(provider_key)
                         errors = self.summarizer.validation_errors(payload or {})
                         content = self.summarizer.compose_memory_content(payload or {})
                         used_summary = attempt
@@ -1660,7 +1644,13 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                             break
                         feedback = "; ".join(errors)
                         previous_response = json_dumps(payload or {})
+                    except asyncio.CancelledError:
+                        if is_circuit_probe:
+                            summary_breaker.release_probe(provider_key)
+                        raise
                     except SummaryFormatError as exc:
+                        if is_circuit_probe:
+                            summary_breaker.release_probe(provider_key)
                         if best_valid_payload is not None:
                             payload = best_valid_payload
                             used_summary = best_valid_attempt
@@ -1672,30 +1662,107 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                     except Exception as exc:
                         # A failed request has no model output to repair.
                         if await self.store.get_session_revision(ctx.session_id) != expected_session_revision:
+                            if is_circuit_probe:
+                                summary_breaker.release_probe(provider_key)
                             break
                         request_error = self._describe_exception(exc)
                         has_usable_body = bool(payload and self.summarizer.compose_memory_content(payload))
+                        if self._summary_exception_is_quota_or_billing(exc, request_error):
+                            quota_cooldown = max(
+                                SummaryProviderCircuitBreaker.DEFAULT_QUOTA_COOLDOWN_SECONDS,
+                                float(self._summary_transient_cooldown_seconds()),
+                            )
+                            trip_info = summary_breaker.trip_immediate(
+                                provider_key,
+                                cooldown_seconds=quota_cooldown,
+                                reason="quota_billing",
+                                error=request_error,
+                            )
+                            self._log_summary_guard_warning(
+                                f"quota_circuit:{provider_key}",
+                                "[MemoryCompanion] 总结模型触发额度/账单耗尽（HTTP 402 / quota），"
+                                "已立即熔断冷却 %ss 并停止静默重试: provider=%s session=%s batch=%s reason=%s",
+                                trip_info["remaining_seconds"], provider_key,
+                                ctx.session_id, batch_id, clean_text(request_error, 300),
+                            )
+                            if best_valid_payload is not None:
+                                payload = best_valid_payload
+                                used_summary = best_valid_attempt
+                                content = self.summarizer.compose_memory_content(payload)
+                                break
+                            current = await self.store.get_summary_batch(batch_id)
+                            exhausted = not force and int((current or {}).get("automatic_calls") or 0) >= max_calls
+                            can_continue_with_fallback = (
+                                _has_available_fallback(attempt_index + 1)
+                                and round_calls < max_calls
+                                and total_attempts < max_total_attempts
+                                and time.monotonic() < run_deadline
+                                and not exhausted
+                            )
+                            should_quarantine = exhausted and not has_usable_body
+                            if not await self.store.defer_summary_batch(
+                                batch_id, request_error,
+                                quarantine=should_quarantine,
+                                delay=0 if should_quarantine else int(quota_cooldown),
+                                only_if_due=force,
+                                lease_token=lease_token if not force else "",
+                                preserve_lease=has_usable_body or can_continue_with_fallback,
+                                retry_reason=self.store.QUOTA_EXHAUSTED_REASON,
+                                refund_automatic_call=False,
+                            ):
+                                return ""
+                            if should_quarantine:
+                                self._warn_summary_batch_quarantined(
+                                    ctx, batch_id, event_count=total,
+                                    reason=f"{self.store.QUOTA_EXHAUSTED_REASON}: {request_error}",
+                                    calls=(current or {}).get("automatic_calls"),
+                                )
+                                return ""
+                            if can_continue_with_fallback:
+                                attempt_index += 1
+                                continue
+                            if has_usable_body:
+                                break
+                            return ""
                         if self._summary_exception_is_transient(exc, request_error):
+                            trip_info = summary_breaker.record_transient_failure(
+                                provider_key, is_probe=is_circuit_probe, error=request_error,
+                            )
+                            if trip_info["opened"]:
+                                self._log_summary_guard_warning(
+                                    f"transient_circuit:{provider_key}:{trip_info['trip_count']}",
+                                    "[MemoryCompanion] 总结模型连续瞬时故障达到熔断阈值（%s 次），"
+                                    "全局熔断冷却 %ss 以阻断多会话并发惊群: provider=%s session=%s batch=%s reason=%s",
+                                    trip_info["consecutive_failures"], trip_info["remaining_seconds"],
+                                    provider_key, ctx.session_id, batch_id, clean_text(request_error, 300),
+                                )
                             can_continue_with_fallback = (
                                 best_valid_payload is None
-                                and attempt_index + 1 < len(summary_attempts)
+                                and _has_available_fallback(attempt_index + 1)
                                 and total_attempts < max_total_attempts
                                 and time.monotonic() < run_deadline
                             )
                             transient_delay = 0
                             retry_reason = ""
+                            transient_exhausted = False
                             if not can_continue_with_fallback:
                                 transient_failures += 1
-                                transient_delay = self._summary_transient_backoff_seconds(transient_failures)
-                                retry_reason = f"{self.store.TRANSIENT_RETRY_REASON}:{transient_failures}"
+                                transient_exhausted = not force and transient_failures >= max_transient_retries
+                                if transient_exhausted:
+                                    retry_reason = self.store.TRANSIENT_EXHAUSTED_REASON
+                                else:
+                                    transient_delay = self._summary_transient_backoff_seconds(transient_failures)
+                                    retry_reason = f"{self.store.TRANSIENT_RETRY_REASON}:{transient_failures}"
+                            should_quarantine = transient_exhausted and not has_usable_body
                             if not await self.store.defer_summary_batch(
                                 batch_id, request_error,
+                                quarantine=should_quarantine,
                                 delay=transient_delay,
                                 only_if_due=force,
                                 lease_token=lease_token if not force else "",
                                 preserve_lease=has_usable_body or can_continue_with_fallback,
                                 retry_reason=retry_reason,
-                                refund_automatic_call=not force,
+                                refund_automatic_call=(not force) and (not transient_exhausted),
                             ):
                                 return ""
                             if best_valid_payload is not None:
@@ -1703,22 +1770,32 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                                 used_summary = best_valid_attempt
                                 content = self.summarizer.compose_memory_content(payload)
                                 break
+                            if should_quarantine:
+                                current = await self.store.get_summary_batch(batch_id)
+                                self._warn_summary_batch_quarantined(
+                                    ctx, batch_id, event_count=total,
+                                    reason=(
+                                        f"{self.store.TRANSIENT_EXHAUSTED_REASON}"
+                                        f"({transient_failures}/{max_transient_retries}): {request_error}"
+                                    ),
+                                    calls=(current or {}).get("automatic_calls"),
+                                )
+                                return ""
                             if can_continue_with_fallback:
                                 round_calls = max(0, round_calls - 1)
                                 attempt_index += 1
                                 continue
                             logger.warning(
                                 "[MemoryCompanion] 阶段总结遇瞬时模型/网络故障，未计入隔离次数，"
-                                "已按退避冷却延后重试: session=%s batch=%s transient_attempt=%s delay_s=%s reason=%s",
-                                ctx.session_id,
-                                batch_id,
-                                transient_failures,
-                                transient_delay,
-                                clean_text(request_error, 300),
+                                "已按退避冷却延后重试: session=%s batch=%s transient_attempt=%s/%s delay_s=%s reason=%s",
+                                ctx.session_id, batch_id, transient_failures,
+                                max_transient_retries, transient_delay, clean_text(request_error, 300),
                             )
                             if has_usable_body:
                                 break
                             return ""
+                        if is_circuit_probe:
+                            summary_breaker.release_probe(provider_key)
                         if best_valid_payload is not None:
                             payload = best_valid_payload
                             used_summary = best_valid_attempt
@@ -1727,7 +1804,7 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
                         current = await self.store.get_summary_batch(batch_id)
                         exhausted = not force and current["automatic_calls"] >= max_calls
                         can_continue_with_fallback = (
-                            attempt_index + 1 < len(summary_attempts)
+                            _has_available_fallback(attempt_index + 1)
                             and round_calls < max_calls
                             and total_attempts < max_total_attempts
                             and time.monotonic() < run_deadline
@@ -1803,6 +1880,10 @@ class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
             finally:
                 if not force:
                     self._summary_call_semaphore.release()
+            if skipped_circuit_open and total_attempts == 0 and payload is None and not force:
+                if leased_for_prescreen:
+                    await self.store.release_summary_batch_lease(batch_id, lease_token=lease_token)
+                return ""
             current_session_revision = await self.store.get_session_revision(ctx.session_id)
             if current_session_revision != expected_session_revision:
                 await self.store.abort_stale_summary_batch(

@@ -535,7 +535,10 @@ class ServiceDispatchersMixin(ServiceCoreDistillPanelMixin):
                 if quarantine_days > 0:
                     await self.store.reap_stale_quarantined_batches(
                         older_than_days=quarantine_days,
-                        limit=max(1, self.config.int("memory_summary.quarantine_auto_retry_limit", 50)),
+                        limit=max(1, self.config.int("memory_summary.quarantine_auto_retry_limit", 10)),
+                        max_auto_requeues=max(
+                            1, self.config.int("memory_summary.quarantine_max_auto_requeues", 2)
+                        ),
                     )
                 try:
                     await self.maybe_run_daily_backup()
@@ -623,6 +626,27 @@ class ServiceDispatchersMixin(ServiceCoreDistillPanelMixin):
                     else:
                         self._clear_maintenance_barrier_backoff("核心记忆自动沉淀")
                         logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
+                daily_budget = self._summary_daily_budget_status()
+                if daily_budget["exceeded"]:
+                    self._summary_drain_status.update(
+                        {
+                            "state": "daily_budget_reached",
+                            "last_result": f"daily_budget:{daily_budget['reason']}",
+                            "last_error": "",
+                        }
+                    )
+                    self._log_summary_guard_warning(
+                        f"drain_daily_budget:{daily_budget['day']}:{daily_budget['reason']}",
+                        "[MemoryCompanion] 今日总结安全上限已触发，本轮跳过后台积压消化（原文保留，次日自动恢复）: "
+                        "day=%s calls=%s/%s tokens=%s/%s",
+                        daily_budget["day"], daily_budget["calls_today"],
+                        daily_budget["daily_max_calls"], daily_budget["tokens_today"],
+                        daily_budget["daily_max_tokens"],
+                    )
+                    await asyncio.sleep(
+                        max(60, self.config.int("memory_summary.auto_drain_interval_minutes", 10) * 60)
+                    )
+                    continue
                 per_round = max(1, self.config.int("memory_summary.auto_drain_sessions_per_round", 5))
                 sessions = await self.store.list_summary_backlog_sessions(limit=per_round)
                 self._summary_drain_status.update(
@@ -631,6 +655,9 @@ class ServiceDispatchersMixin(ServiceCoreDistillPanelMixin):
                 barrier_hit = False
                 for item in sessions:
                     if self._closing or self._closed:
+                        break
+                    if self._summary_daily_budget_status()["exceeded"]:
+                        self._summary_drain_status["state"] = "daily_budget_reached"
                         break
                     session_id = clean_text(item.get("session_id"), 200)
                     if not session_id:
@@ -672,8 +699,13 @@ class ServiceDispatchersMixin(ServiceCoreDistillPanelMixin):
                     await asyncio.sleep(2)
                 if not barrier_hit:
                     self._clear_maintenance_barrier_backoff("自动消化循环")
+                drain_next_state = (
+                    "daily_budget_reached" if self._summary_daily_budget_status()["exceeded"]
+                    else "circuit_open" if self._summary_circuit_breaker_snapshot()["open"]
+                    else "scheduled"
+                )
                 self._summary_drain_status.update(
-                    {"state": "scheduled", "last_completed_at": utc_now()}
+                    {"state": drain_next_state, "last_completed_at": utc_now()}
                 )
             except asyncio.CancelledError:
                 raise
@@ -1092,6 +1124,15 @@ class ServiceDispatchersMixin(ServiceCoreDistillPanelMixin):
         current_thinking_mode = self._summary_thinking_mode()
         diagnostics["summary_avg_output_tokens"] = avg_summary_out
         diagnostics["summary_thinking_mode"] = current_thinking_mode
+        circuit_snapshot = self._summary_circuit_breaker_snapshot()
+        daily_budget = self._summary_daily_budget_status()
+        diagnostics["summary_circuit_breaker"] = circuit_snapshot
+        diagnostics["summary_daily_budget"] = daily_budget
+        high_error_advisory = self._summary_high_error_rate_advisory(
+            payload=payload, circuit_snapshot=circuit_snapshot,
+        )
+        if high_error_advisory is not None:
+            diagnostics["high_error_rate_advisory"] = high_error_advisory
         if summary_calls >= 3 and avg_summary_out >= 4000.0 and current_thinking_mode == "inherit":
             diagnostics["summary_output_advisory"] = {
                 "code": "high_summary_output_tokens",
