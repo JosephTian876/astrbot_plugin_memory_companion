@@ -37,6 +37,7 @@ def compact_matrix(windows, ctx, exceptions):
     table = {}
     stats = Counter()
     directions = Counter()
+    explicit_directions = Counter()
     outgoing = defaultdict(Counter)
     incoming = defaultdict(Counter)
 
@@ -51,6 +52,8 @@ def compact_matrix(windows, ctx, exceptions):
         stats[kind + "_pairs"] += n
         if verdict.effective_allowed:
             directions[(a, b)] += n
+            if kind == "explicit_allow":
+                explicit_directions[(a, b)] += n
 
     for i, owners in members.items():
         for j, readers in members.items():
@@ -86,6 +89,7 @@ def compact_matrix(windows, ctx, exceptions):
         "privateCount": private_count,
         "g2gTotal": group_count * (group_count - 1),
         "g2gAllowed": directions["group", "group"],
+        "g2gExplicitAllowed": explicit_directions["group", "group"],
         "g2pTotal": group_count * private_count,
         "g2pAllowed": directions["group", "private"],
         "p2gTotal": group_count * private_count,

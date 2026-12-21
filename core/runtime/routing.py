@@ -2486,6 +2486,8 @@ class ServiceRoutingMixin:
         slot_map: dict[str, list[Any]],
         *,
         query_text: str = "",
+        target_filter: Any = None,
+        explicit_tool_recall: bool = False,
     ) -> tuple[dict[str, list[Any]], list[dict[str, str]]]:
         """Keep group injections tied to the current speaker without disabling explicit sharing."""
         if ctx.scope != "group" or not slot_map:
@@ -2494,10 +2496,15 @@ class ServiceRoutingMixin:
             return slot_map, []
 
         query = clean_text(query_text or ctx.message_text, 1200)
-        explicit_recall = self._message_is_contextual_memory_request(query) or self._message_requests_temporal_aggregate(query)
+        explicit_recall = (
+            bool(explicit_tool_recall)
+            or self._message_is_contextual_memory_request(query)
+            or self._message_requests_temporal_aggregate(query)
+        )
         personalized_context = self._message_requests_personalized_context(query)
         contextual_private_use = explicit_recall or personalized_context
         current_user_id = clean_text(ctx.user_id, 160)
+        target_uid = clean_text(getattr(target_filter, "user_id", ""), 160) if target_filter is not None else ""
         cleaned = {slot: list(items or []) for slot, items in (slot_map or {}).items()}
         blocked: list[dict[str, str]] = []
 
@@ -2509,7 +2516,10 @@ class ServiceRoutingMixin:
                     kept.append(item)
                     continue
                 owner_id, owner_names = self._memory_user_actor(memory)
-                actor_mentioned = self._query_mentions_memory_actor(query, owner_id, owner_names)
+                actor_mentioned = (
+                    (bool(target_uid) and bool(owner_id) and owner_id == target_uid)
+                    or self._query_mentions_memory_actor(query, owner_id, owner_names)
+                )
                 memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
                 visibility = clean_text(getattr(memory, "visibility", ""), 80).lower()
                 is_private = clean_text(getattr(memory, "scope", ""), 40).lower() == "private" or visibility == "private_pair"
