@@ -15,11 +15,14 @@ strength even when the latest message is brief conversational noise ("哈哈").
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import math
 import re
+import threading
 from typing import Any
 
 from .models import clean_text
@@ -36,6 +39,110 @@ _AT_HANDLE_RE = re.compile(r"@\S+")
 _TOKEN_ASCII_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{1,31}", re.IGNORECASE)
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}")
 _STRIP_PUNCT_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+
+_ANCHOR_CACHE_MAX_ENTRIES = 16384
+_ANCHOR_CACHE_LOCK = threading.Lock()
+# Maps (tag, blake2b_16, n_dim) -> (hay_norm, hay_compact, anchor_tuple_or_none, anchor_np_f64_or_none).
+_ANCHOR_CACHE: OrderedDict[
+    tuple[bytes, bytes, int], tuple[str, str, tuple[float, ...] | None, Any]
+] = OrderedDict()
+
+
+@lru_cache(maxsize=1)
+def _try_numpy() -> Any:
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    return np
+
+
+@lru_cache(maxsize=8192)
+def _normalize_local_entities(tags: tuple[str, ...], subj_name: str) -> tuple[str, ...]:
+    local_entities: list[str] = []
+    for tag in tags:
+        tn = clean_text(tag, 64).casefold()
+        if len(tn) >= 2 and not _is_repeated_char_noise(tn):
+            local_entities.append(tn)
+    if subj_name:
+        sn = clean_text(subj_name, 64).casefold()
+        if len(sn) >= 2 and not _is_repeated_char_noise(sn):
+            local_entities.append(sn)
+    return tuple(dict.fromkeys(local_entities))
+
+
+def clear_multi_turn_anchor_cache() -> None:
+    """Clear the process-scoped bounded LRU cache of candidate anchor vectors."""
+    with _ANCHOR_CACHE_LOCK:
+        _ANCHOR_CACHE.clear()
+    _normalize_local_entities.cache_clear()
+
+
+def _cached_candidate_features(
+    *,
+    raw_hay: str | None,
+    raw_content: str,
+    tags_tuple: tuple[str, ...],
+    subj_raw: str,
+    n_dim: int,
+    np_mod: Any,
+) -> tuple[str, str, tuple[float, ...] | None, Any]:
+    """Return ``(hay_norm, hay_compact, anchor_tuple_or_none, anchor_np_f64_or_none)`` from LRU cache.
+
+    Keyed by a 128-bit BLAKE2b digest of the raw candidate text fields plus ``n_dim``,
+    so any mutation to memory content, tags, subject name, or custom ``haystack_fn``
+    output produces a clean cache miss without stale entries. Heavy text cleaning and
+    hashing run outside ``_ANCHOR_CACHE_LOCK`` so concurrent callers never serialize on misses.
+    """
+    if raw_hay is not None:
+        digest = hashlib.blake2b(raw_hay.encode("utf-8", errors="ignore"), digest_size=16).digest()
+        key = (b"H", digest, n_dim)
+    else:
+        sep_tags = "\x1f".join(tags_tuple)
+        payload = f"{raw_content}\x00{sep_tags}\x00{subj_raw}"
+        digest = hashlib.blake2b(payload.encode("utf-8", errors="ignore"), digest_size=16).digest()
+        key = (b"D", digest, n_dim)
+
+    with _ANCHOR_CACHE_LOCK:
+        cached = _ANCHOR_CACHE.get(key)
+        if cached is not None:
+            _ANCHOR_CACHE.move_to_end(key)
+            hay_norm, hay_compact, vec_tuple, vec_np = cached
+            if np_mod is not None and vec_np is None and vec_tuple:
+                arr = np_mod.asarray(vec_tuple, dtype=np_mod.float64)
+                arr.setflags(write=False)
+                cached = (hay_norm, hay_compact, None, arr)
+                _ANCHOR_CACHE[key] = cached
+                return cached
+            return cached
+
+    if raw_hay is not None:
+        combined = raw_hay
+    else:
+        tags_str = " ".join(tags_tuple)
+        subj_clean = clean_text(subj_raw, 80) if subj_raw else ""
+        combined = f"{clean_text(raw_content, 1600)} {tags_str} {subj_clean}".strip()
+    hay_norm = clean_text(combined, 2000).casefold()
+    hay_compact = _compact_alnum_cjk(hay_norm)
+    if not hay_compact:
+        entry: tuple[str, str, tuple[float, ...] | None, Any] = (hay_norm, "", (), None)
+    else:
+        vec_tuple = lightweight_anchor_vector(hay_norm, dim=n_dim)
+        if not vec_tuple:
+            entry = (hay_norm, hay_compact, (), None)
+        elif np_mod is not None:
+            arr = np_mod.asarray(vec_tuple, dtype=np_mod.float64)
+            arr.setflags(write=False)
+            entry = (hay_norm, hay_compact, None, arr)
+        else:
+            entry = (hay_norm, hay_compact, vec_tuple, None)
+
+    with _ANCHOR_CACHE_LOCK:
+        _ANCHOR_CACHE[key] = entry
+        _ANCHOR_CACHE.move_to_end(key)
+        while len(_ANCHOR_CACHE) > _ANCHOR_CACHE_MAX_ENTRIES:
+            _ANCHOR_CACHE.popitem(last=False)
+    return entry
 
 
 def clean_turn_text(raw: Any, *, max_chars: int = 400) -> str:
@@ -452,59 +559,22 @@ def score_candidates_across_turns(
     )
 
     # Precompute candidate haystacks, tags, subject labels, and lightweight vectors once.
-    mem_entries: list[tuple[str, str, str, tuple[str, ...], tuple[float, ...]]] = []
+    n_dim = max(32, min(1024, int(anchor_dim or DEFAULT_ANCHOR_VECTOR_DIM)))
+    np_mod = _try_numpy()
+    use_custom_hay = callable(haystack_fn)
     term_df: dict[str, int] = {}
     all_turn_terms: set[str] = set()
     for turn in active_turns:
         all_turn_terms.update(turn.terms)
 
-    for mem in candidates:
-        mid = clean_text(getattr(mem, "id", ""), 120)
-        if not mid:
-            continue
-        if callable(haystack_fn):
-            raw_hay = haystack_fn(mem)
-        else:
-            tags_str = " ".join(str(t) for t in (getattr(mem, "tags", None) or ()))
-            subj = getattr(mem, "subject", None)
-            subj_name = clean_text(getattr(subj, "name", ""), 80) if subj is not None else ""
-            raw_hay = f"{clean_text(getattr(mem, 'content', ''), 1600)} {tags_str} {subj_name}".strip()
-        hay_norm = clean_text(raw_hay, 2000).casefold()
-        hay_compact = _compact_alnum_cjk(hay_norm)
-        if not hay_compact:
-            continue
-
-        # Collect memory-local entity labels (tags + subject name)
-        local_entities: list[str] = []
-        for tag in getattr(mem, "tags", None) or ():
-            tn = clean_text(tag, 64).casefold()
-            if len(tn) >= 2 and not _is_repeated_char_noise(tn):
-                local_entities.append(tn)
-        subj = getattr(mem, "subject", None)
-        if subj is not None:
-            sn = clean_text(getattr(subj, "name", ""), 64).casefold()
-            if len(sn) >= 2 and not _is_repeated_char_noise(sn):
-                local_entities.append(sn)
-
-        for tok in all_turn_terms:
-            if tok in hay_norm or tok in hay_compact:
-                term_df[tok] = term_df.get(tok, 0) + 1
-
-        mem_vec = lightweight_anchor_vector(hay_norm, dim=anchor_dim)
-        mem_entries.append((mid, hay_norm, hay_compact, tuple(dict.fromkeys(local_entities)), mem_vec))
-
-    if not mem_entries:
-        return {}
-
-    corpus_n = len(mem_entries)
-    term_idf: dict[str, float] = {
-        tok: math.log((corpus_n + 1.5) / (df + 0.5)) + 1.0
-        for tok, df in term_df.items()
-    }
-    max_idf = max(term_idf.values(), default=1.0)
+    # Punctuation-free terms appearing in hay_norm are guaranteed to appear contiguously
+    # in hay_compact, so scanning hay_compact alone is 100% logically equivalent and 2x faster.
+    compact_only_terms = tuple(tok for tok in all_turn_terms if _STRIP_PUNCT_RE.search(tok) is None)
+    dual_scan_terms = tuple(tok for tok in all_turn_terms if _STRIP_PUNCT_RE.search(tok) is not None)
 
     # Pre-match global graph entities per turn so inner loop stays O(1) per entity.
     turn_global_entities: dict[int, tuple[str, ...]] = {}
+    active_global_entities_set: set[str] = set()
     for turn in active_turns:
         matched_g = tuple(
             ent
@@ -512,22 +582,149 @@ def score_candidates_across_turns(
             if ent in turn.normalized or ent in turn.compact
         )
         turn_global_entities[turn.index] = matched_g
+        active_global_entities_set.update(matched_g)
+    compact_global_ents = tuple(
+        ent for ent in active_global_entities_set if _STRIP_PUNCT_RE.search(ent) is None
+    )
+    dual_global_ents = tuple(
+        ent for ent in active_global_entities_set if _STRIP_PUNCT_RE.search(ent) is not None
+    )
+
+    mem_entries: list[
+        tuple[
+            str,
+            tuple[str, ...],
+            frozenset[str],
+            frozenset[str],
+            tuple[float, ...] | None,
+            Any,
+        ]
+    ] = []
+
+    for mem in candidates:
+        raw_mid = getattr(mem, "id", "")
+        mid = raw_mid if (isinstance(raw_mid, str) and raw_mid and len(raw_mid) <= 120 and raw_mid.strip() == raw_mid and " " not in raw_mid) else clean_text(raw_mid, 120)
+        if not mid:
+            continue
+        raw_tags = getattr(mem, "tags", None)
+        tags_tuple = tuple(str(t) for t in raw_tags) if raw_tags else ()
+        subj = getattr(mem, "subject", None)
+        subj_raw = str(getattr(subj, "name", "") or "") if subj is not None else ""
+        if use_custom_hay:
+            raw_hay_val = haystack_fn(mem)
+            hay_norm, hay_compact, mem_vec_tuple, mem_vec_np = _cached_candidate_features(
+                raw_hay=raw_hay_val if isinstance(raw_hay_val, str) else str(raw_hay_val or ""),
+                raw_content="",
+                tags_tuple=(),
+                subj_raw="",
+                n_dim=n_dim,
+                np_mod=np_mod,
+            )
+        else:
+            raw_content = getattr(mem, "content", "")
+            hay_norm, hay_compact, mem_vec_tuple, mem_vec_np = _cached_candidate_features(
+                raw_hay=None,
+                raw_content=raw_content if isinstance(raw_content, str) else str(raw_content or ""),
+                tags_tuple=tags_tuple,
+                subj_raw=subj_raw,
+                n_dim=n_dim,
+                np_mod=np_mod,
+            )
+        if not hay_compact:
+            continue
+
+        local_entities = _normalize_local_entities(tags_tuple, subj_raw)
+
+        matched_toks: set[str] = set()
+        for tok in compact_only_terms:
+            if tok in hay_compact:
+                matched_toks.add(tok)
+                term_df[tok] = term_df.get(tok, 0) + 1
+        for tok in dual_scan_terms:
+            if tok in hay_norm or tok in hay_compact:
+                matched_toks.add(tok)
+                term_df[tok] = term_df.get(tok, 0) + 1
+
+        matched_global: set[str] = set()
+        for ent in compact_global_ents:
+            if ent in hay_compact:
+                matched_global.add(ent)
+        for ent in dual_global_ents:
+            if ent in hay_norm or ent in hay_compact:
+                matched_global.add(ent)
+
+        mem_entries.append(
+            (
+                mid,
+                local_entities,
+                frozenset(matched_toks),
+                frozenset(matched_global),
+                mem_vec_tuple,
+                mem_vec_np,
+            )
+        )
+
+    if not mem_entries:
+        return {}
+
+    # Vectorize all (N candidates x K turns) anchor cosine similarities in one BLAS matmul.
+    anchor_sim_matrix: Any = None
+    mem_row_idx: dict[int, int] = {}
+    turn_col_idx: dict[int, int] = {}
+    if np_mod is not None:
+        valid_turn_vecs: list[tuple[float, ...]] = []
+        for t_pos, turn in enumerate(active_turns):
+            if turn.anchor_vector and len(turn.anchor_vector) == n_dim:
+                turn_col_idx[t_pos] = len(valid_turn_vecs)
+                valid_turn_vecs.append(turn.anchor_vector)
+        if valid_turn_vecs:
+            valid_mem_vecs: list[Any] = []
+            for m_pos, entry in enumerate(mem_entries):
+                vec_np = entry[5]
+                if vec_np is not None and int(vec_np.shape[0]) == n_dim:
+                    mem_row_idx[m_pos] = len(valid_mem_vecs)
+                    valid_mem_vecs.append(vec_np)
+            if valid_mem_vecs:
+                mat_m = np_mod.vstack(valid_mem_vecs)
+                mat_t = np_mod.asarray(valid_turn_vecs, dtype=np_mod.float64)
+                anchor_sim_matrix = mat_m @ mat_t.T
+
+    corpus_n = len(mem_entries)
+    term_idf: dict[str, float] = {
+        tok: math.log((corpus_n + 1.5) / (df + 0.5)) + 1.0
+        for tok, df in term_df.items()
+    }
+    max_idf = max(term_idf.values(), default=1.0)
+    inv_max_idf = 1.0 / max(1.0, max_idf)
+
+    # Pre-sort each turn's terms by weighted IDF descending so pass 2 never sorts per memory.
+    turn_previews = [clean_text(turn.text, 48) for turn in active_turns]
+    turn_weighted_terms: list[tuple[tuple[float, str], ...]] = []
+    for turn in active_turns:
+        weighted = [
+            (term_idf.get(tok, 1.0) * (1.25 if len(tok) >= 3 else 1.0), tok)
+            for tok in turn.terms
+        ]
+        weighted.sort(key=lambda item: (-item[0], -len(item[1]), item[1]))
+        turn_weighted_terms.append(tuple(weighted))
 
     dense_map = memory_dense_vectors or {}
     threshold = max(0.05, float(min_score))
     results: dict[str, MultiTurnAssociation] = {}
 
-    for mid, hay_norm, hay_compact, local_entities, mem_vec in mem_entries:
+    for m_pos, (mid, local_entities, mem_matched_toks, mem_matched_global, mem_vec_tuple, mem_vec_np) in enumerate(mem_entries):
         mem_dense = dense_map.get(mid)
         best_assoc: MultiTurnAssociation | None = None
+        row_i = mem_row_idx.get(m_pos)
+        py_mem_vec: tuple[float, ...] | None = None
 
-        for turn in active_turns:
+        for t_pos, turn in enumerate(active_turns):
             # 1) Entity / tag anchor hits (shared between this turn and this memory)
             ent_hits: list[str] = []
             seen_ent: set[str] = set()
-            for ent in turn_global_entities.get(turn.index, ()):
-                if ent in hay_norm or ent in hay_compact:
-                    if ent not in seen_ent:
+            if mem_matched_global:
+                for ent in turn_global_entities.get(turn.index, ()):
+                    if ent in mem_matched_global and ent not in seen_ent:
                         seen_ent.add(ent)
                         ent_hits.append(ent)
             for ent in local_entities:
@@ -542,28 +739,22 @@ def score_candidates_across_turns(
 
             # 2) IDF-weighted lexical term overlap for this turn (saturated so a concise
             #    shared topic anchor in a longer conversational sentence still fires cleanly)
-            matched_terms: list[tuple[float, str]] = []
-            for tok in turn.terms:
-                if tok in hay_norm or tok in hay_compact:
-                    idf = term_idf.get(tok, 1.0)
-                    # Slightly favor longer specific terms over 2-char fragments
-                    len_boost = 1.25 if len(tok) >= 3 else 1.0
-                    matched_terms.append((idf * len_boost, tok))
-            matched_terms.sort(key=lambda item: (-item[0], -len(item[1]), item[1]))
-            # Deduplicate overlapping substrings when accumulating top-3 salient hits
             salient_terms: list[str] = []
             salient_idf_sum = 0.0
-            for weighted_idf, tok in matched_terms:
-                if any(tok in kept for kept in salient_terms):
-                    continue
-                salient_terms.append(tok)
-                salient_idf_sum += weighted_idf
-                if len(salient_terms) >= 3:
-                    break
+            if mem_matched_toks:
+                for weighted_idf, tok in turn_weighted_terms[t_pos]:
+                    if tok not in mem_matched_toks:
+                        continue
+                    if any(tok in kept for kept in salient_terms):
+                        continue
+                    salient_terms.append(tok)
+                    salient_idf_sum += weighted_idf
+                    if len(salient_terms) >= 3:
+                        break
 
             lexical_score = 0.0
             if salient_idf_sum > 0.0:
-                norm_idf_sum = salient_idf_sum / max(1.0, max_idf)
+                norm_idf_sum = salient_idf_sum * inv_max_idf
                 lexical_score = norm_idf_sum / (norm_idf_sum + 0.85)
                 # Guard against ubiquitous high-DF filler words when corpus is large
                 top_tok = salient_terms[0]
@@ -573,10 +764,24 @@ def score_candidates_across_turns(
 
             # 3) Lightweight local signed-hash vector cosine
             anchor_cos = 0.0
-            if turn.anchor_vector and mem_vec:
-                raw_cos = cosine_similarity_vectors(turn.anchor_vector, mem_vec)
-                if raw_cos > 0.0:
-                    anchor_cos = raw_cos
+            if turn.anchor_vector:
+                col_j = turn_col_idx.get(t_pos)
+                if anchor_sim_matrix is not None and row_i is not None and col_j is not None:
+                    raw_val = float(anchor_sim_matrix[row_i, col_j])
+                    if math.isfinite(raw_val) and raw_val > 0.0:
+                        anchor_cos = min(1.0, raw_val)
+                else:
+                    if py_mem_vec is None:
+                        if mem_vec_tuple is not None:
+                            py_mem_vec = mem_vec_tuple
+                        elif mem_vec_np is not None:
+                            py_mem_vec = tuple(float(v) for v in mem_vec_np.tolist())
+                        else:
+                            py_mem_vec = ()
+                    if py_mem_vec:
+                        raw_cos = cosine_similarity_vectors(turn.anchor_vector, py_mem_vec)
+                        if raw_cos > 0.0:
+                            anchor_cos = raw_cos
 
             # 4) Optional pre-cached dense embedding cosine (zero extra API calls)
             dense_cos = 0.0
@@ -603,7 +808,7 @@ def score_candidates_across_turns(
                     memory_id=mid,
                     score=round(turn_score, 6),
                     best_turn_index=turn.index,
-                    best_turn_preview=clean_text(turn.text, 48),
+                    best_turn_preview=turn_previews[t_pos],
                     entity_hits=tuple(ent_hits[:6]),
                     matched_terms=tuple(salient_terms[:6]),
                     lexical_score=round(lexical_score, 6),
@@ -629,6 +834,7 @@ __all__ = [
     "WindowTurn",
     "build_multi_turn_window",
     "clean_turn_text",
+    "clear_multi_turn_anchor_cache",
     "cosine_similarity_vectors",
     "default_turn_tokenize",
     "extract_recent_turns_from_context",

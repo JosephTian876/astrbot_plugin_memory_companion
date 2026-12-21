@@ -34,6 +34,11 @@ from .csls_index import clear_csls_index_cache, ensure_csls_index
 from .entity_vector_pool import clear_entity_vector_pool_cache
 from .evt_probe_pool import clear_evt_probe_pool_cache, ensure_evt_probe_pool
 from .memory_atom import row_value
+from .vector_accel import (
+    MAX_INCREMENTAL_SELECTION_PATCH_ROWS as _MAX_INCREMENTAL_SELECTION_PATCH_ROWS,
+    patch_selection_cache_entry as _patch_selection_cache_entry_impl,
+    score_view_block_array as _score_view_block_array,
+)
 from .models import (
     MemoryRecord,
     clean_text,
@@ -838,45 +843,15 @@ def _block_scores_array(block: VectorBlock, query: list[float]) -> Any:
     if block.is_view:
         parent = block.parent_block
         assert parent is not None
-        parent_mat = parent.matrix
-        indices = block.row_indices
-        count = len(block.refs)
-        if parent.dtype == "<f8":
-            q64 = np.asarray(query, dtype=np.float64)
-            if isinstance(indices, slice) or count <= _SCORE_STRIP_ROWS:
-                return parent_mat[indices] @ q64
-            out64 = np.empty(count, dtype=np.float64)
-            for start in range(0, count, _SCORE_STRIP_ROWS):
-                end = min(count, start + _SCORE_STRIP_ROWS)
-                out64[start:end] = parent_mat[indices[start:end]] @ q64
-            return out64
-
-        q32 = np.asarray(query, dtype=np.float32)
-        if isinstance(indices, slice):
-            sub = parent_mat[indices]
-            if sub.dtype == np.float32:
-                return sub @ q32
-            if count <= _SCORE_STRIP_ROWS:
-                return sub.astype(np.float32, copy=False) @ q32
-            out32 = np.empty(count, dtype=np.float32)
-            for start in range(0, count, _SCORE_STRIP_ROWS):
-                end = min(count, start + _SCORE_STRIP_ROWS)
-                out32[start:end] = sub[start:end].astype(np.float32, copy=False) @ q32
-            return out32
-
-        if count <= _SCORE_STRIP_ROWS:
-            strip = parent_mat[indices]
-            if strip.dtype != np.float32:
-                strip = strip.astype(np.float32, copy=False)
-            return strip @ q32
-        out32 = np.empty(count, dtype=np.float32)
-        for start in range(0, count, _SCORE_STRIP_ROWS):
-            end = min(count, start + _SCORE_STRIP_ROWS)
-            strip = parent_mat[indices[start:end]]
-            if strip.dtype != np.float32:
-                strip = strip.astype(np.float32, copy=False)
-            out32[start:end] = strip @ q32
-        return out32
+        return _score_view_block_array(
+            np,
+            parent.matrix,
+            parent.dtype,
+            block.row_indices,
+            len(block.refs),
+            query,
+            _SCORE_STRIP_ROWS,
+        )
 
     mat = block.matrix
     if mat.dtype == np.float32:
@@ -2386,6 +2361,12 @@ def _search_via_warm_corpus(
     if delta is None:
         return None
     changed_ids, new_last_seq = delta
+    prev_corpus_rev = corpus.corpus_revision
+    prev_sel = (
+        corpus.selection_cache.get((authorization_key, prev_corpus_rev, acl_rev))
+        if (prev_corpus_rev is not None and acl_rev is not None)
+        else None
+    )
     working = corpus.clone_for_update()
     target_dtype = _precision_to_dtype(working.precision)
     where = _candidate_where(store, include_pending)
@@ -2411,6 +2392,24 @@ def _search_via_warm_corpus(
             selection_time=selection_time,
         )
         working.selection_cache.clear()
+        if (
+            prev_sel is not None
+            and corpus_rev is not None
+            and acl_rev is not None
+            and len(changed_ids) <= _MAX_INCREMENTAL_SELECTION_PATCH_ROWS
+            and prev_sel.built_at <= selection_time < prev_sel.valid_until
+        ):
+            working.selection_cache[(authorization_key, corpus_rev, acl_rev)] = (
+                _patch_selection_cache_entry_impl(
+                    working,
+                    prev_sel,
+                    changed_ids,
+                    eligible,
+                    selection_time,
+                    entry_cls=SelectionCacheEntry,
+                    next_boundary_fn=_entry_next_boundary,
+                )
+            )
     working.corpus_revision = corpus_rev
     working.last_change_seq = new_last_seq
     working.retrieval_revision = revision

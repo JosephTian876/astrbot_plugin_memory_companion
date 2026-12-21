@@ -1198,19 +1198,11 @@ class StoreSchemaMixin:
             # - idx_memories_type_review_created：被 idx_memories_type_lifecycle 覆盖；
             # - idx_memories_archive_ref：被 idx_memories_archive_{time,importance_time}_order_nullif 覆盖。
             for redundant_idx in (
-                "idx_memories_session_id",
-                "idx_memories_time_order_nullif",
-                "idx_memories_time_order",
-                "idx_memories_reality",
-                "idx_memories_visibility",
-                "idx_memories_candidate",
-                "idx_memories_scope_session",
-                "idx_memories_created_at",
-                "idx_memories_updated_at",
-                "idx_memories_archive_ref",
-                "idx_memories_subject_person",
-                "idx_memories_type_review_created",
-                "idx_memories_profile_domain",
+                "idx_memories_session_id", "idx_memories_time_order_nullif", "idx_memories_time_order",
+                "idx_memories_reality", "idx_memories_visibility", "idx_memories_candidate",
+                "idx_memories_scope_session", "idx_memories_created_at", "idx_memories_updated_at",
+                "idx_memories_archive_ref", "idx_memories_subject_person",
+                "idx_memories_type_review_created", "idx_memories_profile_domain",
             ):
                 self._conn.execute(f"DROP INDEX IF EXISTS {redundant_idx}")
             time_no_updated_sql = _memory_time_sql(include_updated=False)
@@ -1242,6 +1234,11 @@ class StoreSchemaMixin:
                 "CREATE INDEX IF NOT EXISTS idx_memories_user_subject_active "
                 "ON memories(subject_id, owner_bot_id, durability, importance DESC, occurred_at DESC) "
                 "WHERE subject_kind='user' AND lifecycle!='archived'"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_active_importance_updated "
+                "ON memories(importance DESC, updated_at DESC) "
+                "WHERE lifecycle != 'archived'"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_updated "
@@ -1454,6 +1451,7 @@ class StoreSchemaMixin:
             "idx_memories_time_order_updated_nullif",
             "idx_memories_archive_time_order_nullif",
             "idx_memories_archive_importance_time_nullif",
+            "idx_memories_active_importance_updated",
         }
         try:
             has_bitemporal_rows = (
