@@ -703,14 +703,11 @@ UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
         "group_coalesce_quiet_seconds",
     ),
     "memory_summary.group_coalesce_max_wait_seconds": (
-        "群聊合批",
-        "批量总结",
-        "合批等待",
-        "合批最长等待",
-        "group_coalesce",
-        "group_coalesce_max_wait_seconds",
+        "群聊合批", "批量总结", "合批等待", "合批最长等待", "group_coalesce", "group_coalesce_max_wait_seconds",
     ),
 }
+from .core.page_api_extensions import EXTRA_CONFIG_SEARCH_ALIASES as _EXTRA_CONFIG_SEARCH_ALIASES
+CONFIG_SEARCH_ALIASES.update(_EXTRA_CONFIG_SEARCH_ALIASES)
 
 # 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）
 ATLAS_DEFAULTS_CATALOG_SPECS: tuple[dict[str, Any], ...] = (

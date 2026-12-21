@@ -29,9 +29,10 @@ from ..source_surface import aggregate_source_surface
 from ..summarizer import SummaryFormatError, normalize_weight_adjustment
 from ..summary_batches import SummarySessionRevisionMismatchError
 from ..summary_worthiness_gate import SummaryWorthinessGate, assess_summary_batch_worthiness
+from .summary_segments import ServiceSummarySegmentsMixin
 
 
-class ServiceSummariesMixin:
+class ServiceSummariesMixin(ServiceSummarySegmentsMixin):
     """Session summarization scheduling, recovery loop, transient failure/backoff/coalescing, and maybe_summarize_session core orchestration."""
 
     def _schedule_session_summary(self, ctx: SessionContext, *, reason: str) -> None:
@@ -1129,7 +1130,7 @@ class ServiceSummariesMixin:
             return True
         trigger_count = self.config.int("memory_summary.trigger_event_count", 20)
         if total >= max(min_events, trigger_count):
-            if self._group_coalesce_defer_seconds(
+            if self._summary_coalesce_defer_seconds(
                 window,
                 scope=scope,
                 force=force,
@@ -1283,7 +1284,7 @@ class ServiceSummariesMixin:
                     )
                 )
                 if batch is None and not window_ready and not recover_unassigned:
-                    defer_seconds = self._group_coalesce_defer_seconds(
+                    defer_seconds = self._summary_coalesce_defer_seconds(
                         window,
                         scope=ctx.scope,
                         force=force,
@@ -1300,6 +1301,10 @@ class ServiceSummariesMixin:
                         )
                         if confirmed != ctx:
                             return ""
+                    else:
+                        window_rows = self._slice_streaming_topic_window(
+                            window, window_rows, force=force, allow_aged_backlog=allow_aged_backlog
+                        )
                     rows = self.summarizer.rows_for_prompt(window_rows)
                     if not rows:
                         return ""
@@ -1568,6 +1573,7 @@ class ServiceSummariesMixin:
                                 repair_feedback=feedback, previous_response=previous_response,
                                 active_open_loops=active_open_loops,
                                 active_assertions=active_assertions,
+                                topic_segmentation_enabled=self.config.bool("memory_summary.topic_segmentation_enabled", True),
                             ),
                             timeout=call_timeout,
                         )
@@ -1910,149 +1916,38 @@ class ServiceSummariesMixin:
                 logger.info("[MemoryCompanion] 批次已处理，无新增记忆，原文保留: batch=%s", batch_id)
                 return ""
 
-            visibility = "group_public" if ctx.scope == "group" else "private_pair"
-            start_at = clean_text(rows[0].get("occurred_at") if rows else "", 80)
-            end_at = clean_text(rows[-1].get("occurred_at") if rows else "", 80)
-            start_at_local = self._local_time_label(start_at)
-            end_at_local = self._local_time_label(end_at)
-            evidence = "\n".join(
-                clean_text(row.get("content"), 220)
-                for row in rows[: self.config.int("memory_summary.evidence_events", 12)]
-                if clean_text(row.get("content"), 220)
+            record, segment_entries, evidence_gate_passed = self._prepare_summary_records_for_commit(
+                ctx=ctx, summary_ctx=summary_ctx, batch_id=batch_id, rows=rows,
+                total=total, payload=payload or {}, content=content, used_summary=used_summary,
             )
-            summary_quality = self.summarizer.summary_quality(payload or {})
-            evidence_gate_passed = summary_quality == "normal"
-            candidate_valid_days = max(1, self.config.int("memory_summary.candidate_valid_days", 30))
-            candidate_valid_to = (
-                (datetime.now(timezone.utc) + timedelta(days=candidate_valid_days)).isoformat(timespec="seconds")
-                if not evidence_gate_passed
-                else ""
-            )
-            summary_sensitivity = escalate_memory_sensitivity(
-                (payload or {}).get("sensitivity"),
-                f"{content}\n{evidence}",
-                scope=ctx.scope,
-                portrait_allow_owner_sensitivity_override=self._portrait_owner_sensitivity_override(
-                    ctx.scope
-                ),
-            )
-            batch_image_refs = self._collect_batch_image_refs(rows, payload)
-            record = MemoryRecord(
-                id=self.stable_id("summary_batch", batch_id),
-                memory_type="conversation_summary",
-                subject=self._bot_entity(summary_ctx) if summary_ctx.scope == "group" else EntityRef(kind="user", id=summary_ctx.user_id, name=summary_ctx.user_name, role="conversation_partner"),
-                object=EntityRef(kind="group", id=summary_ctx.group_id, name=summary_ctx.group_name, role="group") if summary_ctx.scope == "group" else self._bot_entity(summary_ctx),
-                scope=ctx.scope,
-                session_id=ctx.session_id,
-                platform=ctx.platform,
-                group_id=ctx.group_id,
-                visibility=visibility,
-                sayability="direct",
-                reality_level="llm_summary",
-                lifecycle="stable_memory" if evidence_gate_passed else "short_term_candidate",
-                content=content,
-                evidence=evidence,
-                confidence=0.72 if evidence_gate_passed else 0.42,
-                importance=float((payload or {}).get("importance", 0.68) or 0.68),
-                subject_person_id=ctx.subject_person_id,
-                identity_assurance=ctx.identity_assurance,
-                review_status="auto" if evidence_gate_passed else "pending",
-                tags=[
-                    "summary",
-                    "long_term" if evidence_gate_passed else "evidence_candidate",
-                    ctx.scope,
-                ] + [clean_text(topic, 80) for topic in (payload or {}).get("topics", [])[:5]],
-                owner_bot_id=self._bot_subject_id(ctx),
-                valid_to=candidate_valid_to,
-                occurred_at=end_at or start_at,
-                durability="normal" if evidence_gate_passed else "short",
-                sensitivity=summary_sensitivity,
-                metadata={
-                    "summary_batch_id": batch_id,
-                    "summary_refs": payload.get("summary_refs", []),
-                    "event_segments": self.summarizer.event_segments(rows),
-                    **({"image_refs": batch_image_refs} if batch_image_refs else {}),
-                    **aggregate_source_surface(rows, **self._source_surface_rules()),
-                    "summary_event_count": len(rows),
-                    "unsummarized_total": total,
-                    "start_at": start_at,
-                    "end_at": end_at,
-                    "start_at_local": start_at_local,
-                    "end_at_local": end_at_local,
-                    "timezone": timezone_name(),
-                    "summarizer": "companion_memory_schema_v1",
-                    "summary_schema_version": "companion_memory_v1",
-                    "owner_bot_id": self._bot_subject_id(ctx),
-                    "persona_id": clean_text(ctx.persona_id, 96),
-                    "summary_quality": summary_quality,
-                    "evidence_gate_passed": evidence_gate_passed,
-                    "raw_timeline_preserved": not evidence_gate_passed,
-                    "quality_warnings": list((payload or {}).get("_quality_warnings") or []),
-                    "cleanup_notices": list((payload or {}).get("_cleanup_notices") or []),
-                    "cleanup_warnings": self.summarizer.cleanup_warnings(payload or {}),
-                    "style_warnings": self.summarizer.style_warnings(payload or {}),
-                    "canonical_summary": clean_text((payload or {}).get("canonical_summary"), 2000),
-                    "persona_summary": clean_text((payload or {}).get("persona_summary") or (payload or {}).get("summary"), 2000),
-                    "topics": (payload or {}).get("topics", []),
-                    "key_facts": (payload or {}).get("key_facts", []),
-                    "key_facts_with_refs": (payload or {}).get("key_facts_with_refs", []),
-                    "associations": (payload or {}).get("associations", []),
-                    "routine_check_notes": (payload or {}).get("routine_check_notes", []),
-                    "bot_self_fact_count": len((payload or {}).get("bot_self_facts", []) or []),
-                    "participants": (payload or {}).get("participants", []),
-                    "sentiment": clean_text((payload or {}).get("sentiment"), 20),
-                    **self._extract_summary_emotion_metadata(payload),
-                    **self._extract_summary_governance_metadata(payload, rows, ctx),
-                    "summary_provider_id": clean_text(used_summary.get("provider_id"), 120),
-                    "summary_provider_source": clean_text(used_summary.get("source"), 40),
-                    "summary_boundary": clean_text(rows[-1].get("id") if rows else "", 160),
-                    "source_event_ids": [
-                        clean_text(row.get("id"), 160)
-                        for row in rows
-                        if clean_text(row.get("id"), 160)
-                    ],
-                    "policy_version": "memory_capture_v1",
-                },
-            )
-            self.importance.calibrate(record, source="conversation_summary")
-            _sum_stance = normalize_epistemic_stance(record.metadata.get("summary_epistemic_stance"))
-            _is_transient_tool = bool(record.metadata.get("transient_tool_failure"))
-            _is_speculative = _sum_stance == "hypothetical"
-            if _is_transient_tool or _is_speculative:
-                cap_imp = 0.45 if _is_transient_tool else 0.52
-                cap_conf = 0.45 if _is_speculative else 0.55
-                record.importance = min(float(record.importance or 0.0), cap_imp)
-                record.confidence = min(float(record.confidence or 0.0), cap_conf)
-                record.durability = "short"
-                record.review_status = "pending"
-                if not clean_text(record.valid_to, 80):
-                    ttl_days = 14 if _is_transient_tool else 30
-                    record.valid_to = (
-                        datetime.now(timezone.utc) + timedelta(days=ttl_days)
-                    ).isoformat(timespec="seconds")
-                if _is_transient_tool and "transient_tool_failure" not in record.tags:
-                    record.tags.append("transient_tool_failure")
-                if _is_speculative and "speculative" not in record.tags:
-                    record.tags.append("speculative")
             try:
-                memory_id = await self.store.finish_summary_batch(
-                    batch_id,
-                    [str(row["id"]) for row in rows],
-                    record=record,
-                    lease_token=lease_token if not force else "",
-                    source_rows=rows,
-                    expected_session_revision=expected_session_revision,
-                )
+                if segment_entries:
+                    memory_id = await self.store.finish_summary_batch(
+                        batch_id, [str(row["id"]) for row in rows],
+                        records=[(srec, seids) for srec, _srows, _sp, seids in segment_entries],
+                        lease_token=lease_token if not force else "",
+                        source_rows=rows, expected_session_revision=expected_session_revision,
+                    )
+                else:
+                    memory_id = await self.store.finish_summary_batch(
+                        batch_id, [str(row["id"]) for row in rows], record=record,
+                        lease_token=lease_token if not force else "",
+                        source_rows=rows, expected_session_revision=expected_session_revision,
+                    )
             except SummarySessionRevisionMismatchError as exc:
                 logger.info(
                     "[MemoryCompanion] 会话检查点已回滚，中止过期阶段性总结落库: session=%s batch=%s expected_rev=%s current_rev=%s",
-                    ctx.session_id,
-                    batch_id,
-                    exc.expected_revision,
-                    exc.current_revision,
+                    ctx.session_id, batch_id, exc.expected_revision, exc.current_revision,
                 )
                 return ""
-            self._schedule_memory_embedding(memory_id, record)
+            segment_memory_id_by_event: dict[str, str] = {}
+            if segment_entries:
+                for srec, _srows, _sp, seids in segment_entries:
+                    self._schedule_memory_embedding(srec.id, srec)
+                    for eid in seids:
+                        segment_memory_id_by_event.setdefault(eid, srec.id)
+            else:
+                self._schedule_memory_embedding(memory_id, record)
             if (
                 ctx.scope == "private"
                 and evidence_gate_passed
@@ -2096,36 +1991,29 @@ class ServiceSummariesMixin:
                             self._describe_exception(exc),
                         )
             await self._persist_assertions(
-                summary_ctx,
-                payload or {},
-                memory_id,
-                prompt_rows,
+                summary_ctx, payload or {}, memory_id, prompt_rows,
                 active_assertions=active_assertions,
+                segment_memory_id_by_event=segment_memory_id_by_event or None,
             )
             await self._persist_summary_interaction_events(summary_ctx, payload or {}, batch_id, rows)
             await self._apply_summary_memory_feedback(summary_ctx, payload or {}, batch_id, rows)
             await self._apply_summary_weight_adjustment(
-                summary_ctx,
-                payload or {},
-                batch_id,
-                rows,
-                evidence_gate_passed=evidence_gate_passed,
+                summary_ctx, payload or {}, batch_id, rows, evidence_gate_passed=evidence_gate_passed,
             )
-            self._schedule_person_weight_refresh(
-                self._collect_summary_person_weight_keys(
-                    summary_ctx, record, rows, payload or {}
-                )
-            )
+            if segment_entries:
+                wkeys = [k for srec, srows, sp, _ in segment_entries for k in self._collect_summary_person_weight_keys(summary_ctx, srec, srows, sp)]
+                self._schedule_person_weight_refresh(wkeys)
+            else:
+                self._schedule_person_weight_refresh(self._collect_summary_person_weight_keys(summary_ctx, record, rows, payload or {}))
             await self._record_verified_group_bot_self_facts(summary_ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(summary_ctx, rows, payload or {}, memory_id)
-            await self._index_summary_knowledge_graph(summary_ctx, record, payload or {}, memory_id)
-            await self._bind_summary_image_assets(
-                summary_ctx,
-                rows,
-                payload or {},
-                memory_id,
-                fallback_content=content,
-            )
+            if segment_entries:
+                for srec, srows, sp, _ in segment_entries:
+                    await self._index_summary_knowledge_graph(summary_ctx, srec, sp, srec.id)
+                    await self._bind_summary_image_assets(summary_ctx, srows, sp, srec.id, fallback_content=srec.content)
+            else:
+                await self._index_summary_knowledge_graph(summary_ctx, record, payload or {}, memory_id)
+                await self._bind_summary_image_assets(summary_ctx, rows, payload or {}, memory_id, fallback_content=content)
             marked = len(rows)
             logger.info(
                 "[MemoryCompanion] 已生成阶段性长期记忆: session=%s memory=%s events=%s marked=%s",

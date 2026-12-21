@@ -452,6 +452,8 @@ class StoreRetrievalMixin:
             self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (int(target_rowid),))
 
     def _memory_fts_text(self, row: sqlite3.Row) -> str:
+        from ..topic_segmentation import collect_fts_metadata_parts
+
         if is_memory_placeholder(MemoryRecord.from_row_light(row)):
             return ""
         metadata = json_loads(row["metadata"], {})
@@ -460,24 +462,7 @@ class StoreRetrievalMixin:
         tags = json_loads(row["tags"], [])
         if not isinstance(tags, list):
             tags = []
-        metadata_parts: list[str] = []
-        for key in (
-            "canonical_summary",
-            "persona_summary",
-            "memory_reason",
-            "title",
-            "topic",
-            "fact_key",
-        ):
-            value = metadata.get(key)
-            if isinstance(value, dict):
-                value = json_dumps(value)
-            if value:
-                metadata_parts.append(clean_text(value, 800))
-        for key in ("key_facts", "routine_check_notes", "topics", "participants", "aliases", "query_anchors"):
-            value = metadata.get(key)
-            if isinstance(value, list):
-                metadata_parts.extend(clean_text(item, 160) for item in value if clean_text(item, 160))
+        metadata_parts = collect_fts_metadata_parts(metadata, row["content"] or "")
         parts = [
             row["memory_type"],
             row["subject_id"],

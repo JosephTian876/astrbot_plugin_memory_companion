@@ -516,6 +516,7 @@ class ServiceDistillationMixin:
         rows: list[dict[str, Any]],
         *,
         active_assertions: list[dict[str, Any]] | None = None,
+        segment_memory_id_by_event: dict[str, str] | None = None,
     ) -> list[str]:
         """Store what this window says is true about the person, merged by slot.
 
@@ -677,10 +678,19 @@ class ServiceDistillationMixin:
                 cited_occurred_at = clean_text(row.get("occurred_at") or row.get("created_at"), 80)
                 if cited_occurred_at:
                     break
+            target_summary_memory_id = summary_memory_id
+            if segment_memory_id_by_event:
+                seg_hits: dict[str, int] = {}
+                for ref in assertion.get("refs") or []:
+                    seg_mid = segment_memory_id_by_event.get(clean_text(ref, 160))
+                    if seg_mid:
+                        seg_hits[seg_mid] = seg_hits.get(seg_mid, 0) + 1
+                if seg_hits:
+                    target_summary_memory_id = max(seg_hits.items(), key=lambda kv: kv[1])[0]
             record = self._assertion_record(
                 subject_ctx,
                 assertion,
-                summary_memory_id,
+                target_summary_memory_id,
                 evidence,
                 promotable,
                 short_term_visible=short_term_visible,
