@@ -761,6 +761,9 @@ def _marked_discovery_handler(tool: Any, module_path: str) -> bool:
 
 def _source_discovery_config_enabled(service: Any) -> bool:
     """Pin tool discovery exposure to static config (never transient runtime/ctx state)."""
+    mode = service.config.get("memory_tools.source_discovery_mode", "auto")
+    if mode in ("enabled", "disabled"):
+        return mode == "enabled"
     explicit = service.config.get("memory_tools.enable_source_discovery", None)
     if isinstance(explicit, bool):
         return explicit
@@ -1058,27 +1061,22 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         if wrapper_active and not (disc_cfg and wrapper_v3_bound) and name == DISCOVER_TOOL_NAME:
             continue
         if name == "memory_companion_sources":
-            is_v2_marked = _marked_source_v2_handler(item)
-            if is_v2_marked:
+            marked = _marked_source_v2_handler(item)
+            batch = v2_offered and marked
+            description = getattr(item, "description", "") or ""
+            parameters = getattr(item, "parameters", None)
+            properties = (parameters.get("properties") or {}) if isinstance(parameters, dict) else {}
+            action = properties.get("action") or {}
+            stale_batch = isinstance(action, dict) and "range_batch" in (action.get("enum") or ())
+            # Reused host toolsets can carry the previous binding's schema and
+            # hint. Re-project them together without changing the native tool.
+            if marked or notes_active or stale_batch or "query_note" in properties or _RANGE_BATCH_DESC in description:
                 item = copy(item)
-                # Static schema driven purely by static plugin config + active wrapper binding
-                item.parameters = compiled["sources"][(v2_cfg, notes_active)]
-                if v2_cfg:
-                    if _RANGE_BATCH_DESC not in item.description:
-                        item.description += _RANGE_BATCH_DESC
-                elif isinstance(getattr(item, "description", None), str) and _RANGE_BATCH_DESC in item.description:
-                    item.description = item.description.replace(_RANGE_BATCH_DESC, "")
-                if v2_offered and event is not None:
-                    event._memory_source_query_v2 = True
-                    event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
-            elif notes_active:
-                item = copy(item)
-                item.parameters = compiled["sources"][(False, True)]
-            elif isinstance(getattr(item, "parameters", None), dict) and "query_note" in (
-                item.parameters.get("properties") or {}
-            ):
-                item = copy(item)
-                item.parameters = compiled["sources"][(False, False)]
+                item.parameters = compiled["sources"][(batch, notes_active)]
+                item.description = description.replace(_RANGE_BATCH_DESC, "") + (_RANGE_BATCH_DESC if batch else "")
+            if batch and event is not None:
+                event._memory_source_query_v2 = True
+                event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
         elif wrapper_active and item is wrapper:
             item = copy(wrapper)
             # Frozen static superset schema & description (zero mid-session mutation)

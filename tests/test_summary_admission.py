@@ -191,6 +191,9 @@ class SummaryAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_trial_fallback_and_repair_are_automatic_and_share_budget(self):
         batch_id, event_id = await self.batch()
+        from astrbot_plugin_memory_companion.core.summary_evidence import event_aliases
+        key = event_aliases([{"id": event_id}])[event_id]
+        self.provider.responses[0]["summary_refs"] = [key]
         first = Provider([TimeoutError("fake provider timeout")])
         self.provider.responses.insert(0, "invalid json")
 
@@ -205,7 +208,14 @@ class SummaryAdmissionTests(unittest.IsolatedAsyncioTestCase):
         # Transient provider timeout is recorded in the hourly call ledger but
         # refunded from the per-batch quarantine counter (`automatic_calls`).
         self.assertEqual(2, (await self.service.store.get_summary_batch(batch_id))["automatic_calls"])
-        self.assertIn(event_id, self.provider.calls[-1]["prompt"])
+        prompt = self.provider.calls[-1]["prompt"]
+        self.assertIn(f'"event_id":"{key}"',prompt)
+        self.assertNotIn(event_id,prompt)
+        stored = await self.service.store.get_summary_batch(batch_id)
+        self.assertEqual("no_memory", stored["state"])
+        self.assertFalse(stored["memory_id"])
+        source = await self.service.store.get_timeline_by_ids([event_id])
+        self.assertEqual(event_id,source[event_id]["id"])
 
     async def test_pause_waits_for_inflight_manual_work_before_freeze(self):
         batch_id, _ = await self.batch()

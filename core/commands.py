@@ -6,7 +6,8 @@ import time
 from typing import Any
 
 from .migration_livingmemory import BindingTarget
-from .models import clean_text
+from .models import clean_text, json_loads
+from .scope_envelope import is_active_validity, normalize_persona_id
 from .service import MemoryCompanionService
 
 
@@ -35,7 +36,7 @@ def command_permission(name: str) -> str:
     """Return the minimum permission level for one mcomp sub-command."""
     return (
         COMMAND_PERMISSION_MEMBER
-        if clean_text(name, 40).strip().lower() in READ_ONLY_COMMANDS
+        if clean_text(name, 40).strip().lower() in READ_ONLY_COMMANDS | {"share"}
         else COMMAND_PERMISSION_ADMIN
     )
 
@@ -65,15 +66,16 @@ class MemoryCompanionCommandHandler:
             f"记忆：{stats['total_memories']} 条，稳定 {stats['stable_memories']} 条\n"
             f"身份：{stats['identities']} 个；关系边：{stats['relationships']} 条；自我时间线：{stats['timeline_events']} 条\n"
             f"跨窗口线程：{stats['open_threads']} 条；注入日志：{stats['injection_logs']} 条\n"
-            f"睡眠维护：{sleep.get('ran_at') or sleep.get('message') or '-'}\n"
-            f"范围：{by_scope}\n"
-            f"数据库：{stats['db_path']}"
+            f"睡眠维护：{sleep.get('ran_at') or '-'}\n"
+            f"范围：{by_scope}"
         )
 
     async def search(self, event: Any, query: str = "", k: int = 6) -> str:
         if not query.strip():
             return "用法：/mcomp search 关键词"
-        results = await self.service.search_for_event(event, query, k)
+        ctx = await self.service.identity.resolve_event_context(event)
+        results = await self.service.search_for_event(event, query, max(1, min(20, k)))
+        results = [hit for hit in results if self._visible_in_window(ctx, hit.memory)]
         if not results:
             return "没有检索到当前会话可见的记忆。"
         lines = [f"检索结果：{len(results)} 条"]
@@ -87,7 +89,10 @@ class MemoryCompanionCommandHandler:
     async def explain(self, event: Any, query: str = "", k: int = 6) -> str:
         if not query.strip():
             return "用法：/mcomp explain 关键词"
-        intent, selected, blocked, slot_map = await self.service.explain_context_for_event(event, query, k)
+        ctx = await self.service.identity.resolve_event_context(event)
+        intent, selected, blocked, slot_map = await self.service.explain_context_for_event(event, query, max(1, min(20, k)))
+        selected = [hit for hit in selected if self._visible_in_window(ctx, hit.memory)]
+        allowed = {hit.memory.id for hit in selected}
         lines = [
             f"召回解释：选中 {len(selected)} 条，过滤 {len(blocked)} 条",
             f"检索来源：{intent.source}｜检索词：{clean_text(intent.query, 180)}",
@@ -102,17 +107,34 @@ class MemoryCompanionCommandHandler:
             for slot, items in slot_map.items():
                 lines.append(f"[{slot}]")
                 for item in items:
+                    if item.memory.id not in allowed:
+                        continue
                     lines.append(
                         f"- {item.memory.id}｜{item.memory.visibility}｜score={item.score:.2f}｜{item.reason}｜{item.memory.content[:120]}"
                     )
         if blocked:
-            lines.append("【过滤示例】")
-            for item in blocked[:10]:
-                lines.append(f"- {item.get('id')}｜{item.get('reason')}｜{item.get('content')}")
+            lines.append("过滤项的来源和内容仅在授权管理面板中查看。")
         return "\n".join(lines)
 
-    async def recent(self, limit: int = 10) -> str:
-        memories = await self.service.store.recent_memories(limit=limit, include_pending=False)
+    def _visible_in_window(self, ctx, record) -> bool:
+        return bool(
+            record and ctx.session_id and record.session_id == ctx.session_id
+            and ctx.bot_id and record.owner_bot_id == ctx.bot_id
+            and normalize_persona_id(record.metadata.get("persona_id")) == normalize_persona_id(ctx.persona_id)
+            and record.sensitivity != "restricted"
+            and is_active_validity(record.validity_status, record.lifecycle, record.valid_to)
+            and self.service.visibility_policy().is_visible(record, ctx)[0]
+        )
+
+    async def recent(self, event: Any, limit: int = 10) -> str:
+        ctx = await self.service.identity.resolve_event_context(event)
+        if not ctx.session_id or not ctx.bot_id:
+            return "尚未识别当前会话。"
+        records = await self.service.store.list_memories(
+            limit=max(1, min(50, int(limit))), include_pending=False,
+            session_id=ctx.session_id, scope=ctx.scope, owner_bot_id=ctx.bot_id, owner_bot_strict=True,
+        )
+        memories = [m for m in records if self._visible_in_window(ctx, m)]
         if not memories:
             return "还没有记忆。"
         lines = [f"最近记忆：{len(memories)} 条"]
@@ -378,19 +400,60 @@ class MemoryCompanionCommandHandler:
         ok = await self.service.store.update_memory_lifecycle(memory_id, "archived")
         return "已归档。" if ok else "没有找到这条记忆。"
 
-    async def timeline(self, limit: int = 10) -> str:
-        rows = await self.service.store.recent_timeline(limit)
+    async def timeline(self, event: Any, limit: int = 10) -> str:
+        ctx = await self.service.identity.resolve_event_context(event)
+        if not ctx.session_id or not ctx.bot_id or not ctx.user_id:
+            return "尚未识别当前会话。"
+        rows = await self.service.store.recent_timeline(
+            limit=max(1, min(50, int(limit))), scope=ctx.scope, session_id=ctx.session_id, bot_id=ctx.bot_id,
+        )
+        rows = [row for row in rows if row.get("bot_id") == ctx.bot_id
+                and normalize_persona_id(json_loads(row.get("metadata"), {}).get("persona_id")) == normalize_persona_id(ctx.persona_id)
+                and row.get("event_type") == "user_message" and row.get("subject_id") == ctx.user_id]
         if not rows:
             return "还没有自我时间线事件。"
         lines = [f"最近自我时间线：{len(rows)} 条"]
         for row in rows:
             lines.append(
-                f"- {row.get('occurred_at')}｜{row.get('event_type')}｜{row.get('scope')}｜{clean_text(row.get('content'), 160)}"
+                f"- {row.get('id')}｜{row.get('occurred_at')}｜{clean_text(row.get('content'), 160)}"
             )
         return "\n".join(lines)
 
-    async def relations(self, limit: int = 20, entity_id: str = "") -> str:
-        rows = await self.service.store.list_relationships(limit=limit, entity_id=entity_id)
+    async def share(self, event: Any, group: str = "", source: str = "") -> str:
+        ctx = await self.service.identity.resolve_event_context(event)
+        if ctx.scope != "private":
+            return "请在本人私聊中选择要分享的片段和目标群。"
+        grants = self.service.private_shares
+        if group == "cancel":
+            grants.cancel(ctx)
+            return "已取消本次分享。"
+        if group == "confirm":
+            return ("已确认。请在目标群邀请我继续刚才的私聊话题。仅限本次，预览后两分钟内有效。"
+                    if grants.confirm(ctx, source) else "未确认或预览已失效，请重新选择。")
+        if not source or not group or len(group) > 120:
+            return "先用 /mcomp timeline 查看自己的消息，再用 /mcomp share 群号 事件编号 预览。"
+        rows = await self.service.store.get_timeline_by_ids([source])
+        row = rows.get(source) or {}
+        token = grants.prepare(ctx, group, row)
+        if not token:
+            return "无法验证该消息的发言人、会话或角色。"
+        snippet = self.service._sanitize_visible_timeline_text(row.get("content"))
+        snippet = self.service.injection._redact_sensitive_text(self.service._recent_fact_direct_text(snippet))
+        if not snippet:
+            grants.cancel(ctx)
+            return "所选消息没有可分享的内容。"
+        return (f"仅将以下内容用于目标群 {group} 的一次回复，尚未分享。\n{clean_text(snippet, 160)}\n"
+                f"两分钟内用 /mcomp share confirm {token} 确认，或 /mcomp share cancel 取消。")
+
+    async def relations(self, event: Any, limit: int = 20, entity_id: str = "") -> str:
+        ctx = await self.service.identity.resolve_event_context(event)
+        if not ctx.session_id or not ctx.bot_id:
+            return "尚未识别当前会话。"
+        rows = await self.service.store.list_relationships(
+            limit=max(1, min(50, int(limit))), entity_id=entity_id, scope=ctx.scope, session_id=ctx.session_id,
+        )
+        records = await self.service.store.get_memories_by_ids([r["source_memory_id"] for r in rows if r.get("source_memory_id")])
+        rows = [r for r in rows if self._visible_in_window(ctx, records.get(r.get("source_memory_id")))]
         if not rows:
             return "还没有关系边。"
         lines = [f"关系边：{len(rows)} 条"]
@@ -420,8 +483,14 @@ class MemoryCompanionCommandHandler:
             return "已关闭线程。" if ok else "没有找到这个线程。"
         return "用法：/mcomp threads list|close <thread_id>"
 
-    async def logs(self, limit: int = 5) -> str:
-        rows = await self.service.store.recent_injection_logs(limit)
+    async def logs(self, event: Any, limit: int = 5) -> str:
+        ctx = await self.service.identity.resolve_event_context(event)
+        if not ctx.session_id or not ctx.bot_id or not ctx.user_id:
+            return "尚未识别当前会话。"
+        rows = await self.service.store.recent_injection_logs(
+            limit=max(1, min(50, int(limit))), scope=ctx.scope, session_id=ctx.session_id,
+        )
+        rows = [row for row in rows if row.get("bot_id") == ctx.bot_id and row.get("user_id") == ctx.user_id]
         if not rows:
             return "还没有注入日志。"
         lines = [f"最近注入日志：{len(rows)} 条"]
@@ -429,7 +498,7 @@ class MemoryCompanionCommandHandler:
             selected = row.get("selected_memory_ids") or []
             blocked = row.get("blocked_reasons") or []
             lines.append(
-                f"- {row.get('created_at')}｜{row.get('scope')}｜选中 {len(selected)}｜过滤 {len(blocked)}｜chars={row.get('injection_chars')}｜{clean_text(row.get('query'), 100)}"
+                f"- {row.get('created_at')}｜{row.get('scope')}｜选中 {len(selected)}｜过滤 {len(blocked)}｜{row.get('injection_chars')} 字"
             )
         return "\n".join(lines)
 
@@ -974,6 +1043,7 @@ class MemoryCompanionCommandHandler:
             "/mcomp promote <memory_id>\n"
             "/mcomp archive <memory_id>\n"
             "/mcomp timeline 10\n"
+            "/mcomp share 群号 事件编号（本人私聊预览）\n"
             "/mcomp relations [数量] [用户或群ID]\n"
             "/mcomp people [关键词|--admins|--muted|--regulars|--fresh]\n"
             "/mcomp threads list|close <thread_id>\n"

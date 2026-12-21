@@ -789,6 +789,42 @@ class StoreConsistencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(max(0, snapshot["db_bytes"]), stats["memory_storage"]["database_bytes"])
         self.assertEqual(expected, stats["memory_storage"]["wal_bytes"])
 
+    async def test_entity_timeline_cursor_matches_sql_across_zones_and_submillisecond_ties(self) -> None:
+        store = self.make_store()
+        session = "qq:GroupMessage:window"
+        times = [
+            ("e1", "2026-01-01T08:00:00.123400+08:00"),
+            ("e2", "2025-12-31T19:00:00.123400-05:00"),
+            ("e3", "2026-01-01T00:00:00.123100Z"),
+            ("e4", "2026-01-01T00:00:00.124Z"),
+            ("e5", "2026-01-01T08:00:00.124+08:00"),
+            ("e6", "2025-12-31T19:00:00.124-05:00"),
+        ]
+        rows = [{
+            "id": key, "message_id": key, "scope": "group", "session_id": session,
+            "event_type": "user_message", "subject_id": "person" if index % 2 == 0 else "peer",
+            "object_id": "person" if index % 2 == 1 or index == 4 else "peer",
+            "content": key, "occurred_at": moment,
+        } for index, (key, moment) in enumerate(times)]
+        await store.add_historical_timeline_events(rows)
+        expected = [item["id"] for item in await store.recent_timeline(
+            scope="group", session_id=session, limit=10,
+        )]
+        self.assertEqual(["e6", "e5", "e4", "e3", "e2", "e1"], expected)
+        for size in (1, 2, 3, 4, 5):
+            cursor = None
+            result = []
+            for _ in range(len(times) + 1):
+                page = await store.recent_timeline(
+                    scope="group", session_id=session, entity_id="person", limit=size, cursor=cursor,
+                )
+                if not page:
+                    break
+                result.extend(item["id"] for item in page)
+                last = page[-1]
+                cursor = (last["occurred_at"], last["created_at"], last["id"])
+            self.assertEqual(expected, result, f"page size {size}")
+
     async def test_recent_timeline_entity_split_matches_baseline(self) -> None:
         store = self.make_store()
         scope = "group"

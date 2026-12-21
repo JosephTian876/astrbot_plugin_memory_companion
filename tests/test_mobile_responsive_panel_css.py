@@ -383,10 +383,10 @@ const source = fs.readFileSync(process.argv[1], "utf8");
           for (const childId of ["weightInput", "weightValue", "addressInput", "relationInput", "noteInput", "saveBtn", "resetWeightBtn", "erasePersonBtn", "eraseConfirmInput", "eraseHint"]) {
             delete nodes[childId];
           }
-          const matches = [...next.matchAll(/data-forget="([^"]+)"/g)];
+          const matches = [...next.matchAll(/data-archive="([^"]+)"/g)];
           forgetButtons = matches.map((m) => {
             const btn = makeNode(`forget_${m[1]}`);
-            btn.dataset = { forget: m[1] };
+            btn.dataset = { archive: m[1] };
             return btn;
           });
         }
@@ -398,7 +398,7 @@ const source = fs.readFileSync(process.argv[1], "utf8");
       getAttribute(k) { return attrs[k]; },
       contains() { return false; },
       querySelectorAll(sel) {
-        if (id === "drawerBody" && sel === "[data-forget]") return forgetButtons;
+        if (id === "drawerBody" && sel === "[data-archive]") return forgetButtons;
         return [];
       },
       focus() {},
@@ -442,10 +442,11 @@ const source = fs.readFileSync(process.argv[1], "utf8");
     user_id: uid,
     display_name: uid === "u1" ? "阿哲" : "小李",
     platform: "qq",
+    selected_scope: {platform:"qq",bot_id:"",key:"old"}, revision:"v1",
     profile: { relation_address: uid === "u1" ? "阿哲" : "", relation_label: "朋友", relation_note: "" },
     weight: { weight: weightVal, band: "close", band_label: "亲近的人" },
     total: memories.length,
-    memories: memories.slice(),
+    memories: memories.map((m) => ({...m,version:"v1"})),
   });
 
   const bridge = {
@@ -478,7 +479,10 @@ const source = fs.readFileSync(process.argv[1], "utf8");
     },
     apiPost(endpoint, body) {
       if (endpoint === "page/ui/confirm-nonce") {
-        return Promise.resolve({ success: true, data: { confirm: "nonce-for-" + body.route } });
+        return Promise.resolve({ success: true, data: {
+          confirm: "nonce-for-" + body.route, impact: {version:"preview",memories:2,logs:0,timeline:0,images:0,
+          uncertain:0,shared_sources:1,unlink:0}
+        } });
       }
       if (endpoint === "page/person/erase") {
         erasePosts.push(body);
@@ -486,10 +490,10 @@ const source = fs.readFileSync(process.argv[1], "utf8");
       }
       if (endpoint === "page/person/weight") {
         weightVal = body.weight === null ? 50 : Number(body.weight);
-        return Promise.resolve({ success: true, data: { ok: true } });
+        return Promise.resolve({ success: true, data: { ok: true, weight:{weight:weightVal,source:"auto"} } });
       }
-      if (endpoint === "page/memory/update") {
-        memories = memories.filter((m) => m.id !== body.id);
+      if (endpoint === "page/person/unlink" && body.action === "archive") {
+        memories = memories.filter((m) => m.id !== body.memory_id);
         return Promise.resolve({ success: true, data: { ok: true } });
       }
       return Promise.resolve({ success: true, data: {} });
@@ -606,11 +610,13 @@ const source = fs.readFileSync(process.argv[1], "utf8");
   const typedRequired = !nodes.personConfirm.open && erasePosts.length === 0;
   nodes.eraseConfirmInput.value = "擦掉";
   const cancelErase = nodes.erasePersonBtn.dispatch("click");
-  const eraseDialogOpened = nodes.personConfirm.open;
+  await new Promise((resolve) => setTimeout(resolve,0));
+  const eraseDialogOpened = nodes.personConfirm.open && nodes.personConfirmMessage.textContent.includes("2 条记忆");
   nodes.personConfirm.close();
   await cancelErase;
   const cancelWithoutWrite = erasePosts.length === 0 && !nodes.drawer.hidden;
   const confirmErase = nodes.erasePersonBtn.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve,0));
   nodes.personConfirm.close("confirm");
   await confirmErase;
 
@@ -676,7 +682,10 @@ const source = fs.readFileSync(process.argv[1], "utf8");
             [{
                 "user_id": "u1",
                 "platform": "qq",
-                "bot_id": "",
+                "bot_id": "__empty__",
+                "scope_key": "old",
+                "revision": "v1",
+                "impact_version": "preview",
                 "csrf_token": "csrf-1",
                 "confirm": "nonce-for-/person/erase",
             }],

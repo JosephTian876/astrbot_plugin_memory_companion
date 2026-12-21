@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from .forward_extractor import strip_forward_digest_segments
-from .identity import entity_for_current_target, entity_for_user, looks_like_command
+from .identity import entity_for_current_target, entity_for_user, looks_like_command, punctuation_only
 from .models import EntityRef, MemoryRecord, SessionContext, clean_text
 from .profile_quality import (
     extract_profile_candidates,
@@ -19,7 +19,7 @@ class MemoryClassifier:
 
     def from_user_message(self, ctx: SessionContext) -> MemoryRecord | None:
         text = clean_text(strip_forward_digest_segments(ctx.message_text), 1800)
-        if len(text) < self.capture_min_chars or looks_like_command(text):
+        if len(text) < self.capture_min_chars or looks_like_command(text) or punctuation_only(text):
             return None
 
         visibility = "group_public" if ctx.scope == "group" else "private_pair"
@@ -54,7 +54,7 @@ class MemoryClassifier:
 
     def from_bot_response(self, ctx: SessionContext, response_text: str) -> MemoryRecord | None:
         text = clean_text(response_text, 2000)
-        if len(text) < self.capture_min_chars or looks_like_command(text):
+        if len(text) < self.capture_min_chars or looks_like_command(text) or punctuation_only(text):
             return None
         visibility = "group_public" if ctx.scope == "group" else "private_pair"
         target = entity_for_current_target(ctx)
@@ -92,7 +92,7 @@ class MemoryClassifier:
     ) -> list[MemoryRecord]:
         own_raw = strip_forward_digest_segments(ctx.message_text)
         text = clean_text(own_raw, 1800)
-        if len(text) < self.capture_min_chars or looks_like_command(text):
+        if len(text) < self.capture_min_chars or looks_like_command(text) or punctuation_only(text):
             return []
 
         explicit_fastpath_only = bool(llm_summarizer_active and not rules_only)

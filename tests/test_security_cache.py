@@ -599,6 +599,19 @@ class SecurityAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(deleted["deleted"])
         self.assertIsNone(await service.store.get_memory(own["memory_id"]))
 
+    async def test_note_read_write_delete_keep_same_bot_personas_separate(self) -> None:
+        service = self.make_service({"retrieval": {"embedding_enabled": False}})
+        async def resolve(event):
+            return event
+        service.identity = SimpleNamespace(resolve_event_context=resolve)
+        a, b = [SessionContext(session_id="qq:FriendMessage:u", scope="private", bot_id="b", persona_id=p)
+                for p in ("a", "b")]
+        x = await service.tool_note_create(a, "约定", "同样的便签")
+        y = await service.tool_note_create(b, "约定", "同样的便签")
+        self.assertNotEqual(x["memory_id"], y["memory_id"])
+        self.assertFalse((await service.tool_note_delete(a, y["memory_id"]))["ok"])
+        self.assertEqual([x["memory_id"]], [n["id"] for n in (await service.tool_note_read(a))["notes"]])
+
     async def test_note_delete_requires_unique_exact_title_or_memory_id(self) -> None:
         service = self.make_service({"retrieval": {"embedding_enabled": False}})
 

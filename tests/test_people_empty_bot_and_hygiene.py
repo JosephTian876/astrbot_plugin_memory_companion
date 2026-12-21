@@ -209,7 +209,7 @@ class PeopleEmptyBotAndMergeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(200, response.status_code)
         eraser.assert_awaited_once_with(
-            user_id="u-empty", platform="qq", bot_id="__empty__"
+            user_id="u-empty", platform="qq", bot_id="__empty__", scope_key="", impact_version=""
         )
 
     async def test_merge_legacy_person_bots_dry_run_and_apply_preserve_manual_weight(

@@ -746,8 +746,12 @@ class CheckpointReconciliationOnRegenerateTests(unittest.IsolatedAsyncioTestCase
         clean_memory_id = await service.maybe_summarize_session(ctx)
         self.assertTrue(clean_memory_id)
         self.assertTrue(fresh_provider.seen_event_ids)
+        from astrbot_plugin_memory_companion.core.summary_evidence import event_aliases, restore_event_refs
+        refs = event_aliases([{"id": e1}, {"id": e2}])
         for batch_ids in fresh_provider.seen_event_ids:
-            self.assertEqual([e1, e2], batch_ids)
+            self.assertEqual([e1, e2], restore_event_refs({"refs": batch_ids}, refs)["refs"])
+            self.assertNotIn(e3, batch_ids)
+            self.assertNotIn(e4, batch_ids)
         memories = self._summary_memories(service.store, session_id)
         self.assertEqual(1, len(memories))
         self.assertIn("吉他", memories[0]["content"])

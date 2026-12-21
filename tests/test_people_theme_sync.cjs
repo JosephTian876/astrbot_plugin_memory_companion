@@ -699,6 +699,37 @@ test(
       }));
       assert.ok(overflow375Legacy.scrollW <= overflow375Legacy.clientW, `375px legacy.html 发生横向溢出: ${JSON.stringify(overflow375Legacy)}`);
 
+      // A slower request from a previous panel must not overwrite the next choice.
+      for (const file of ["people.html", "legacy.html"]) {
+        const endpoint = "**/page/ui-preferences";
+        const blocked = page.waitForRequest(endpoint, { timeout: 5000 });
+        let resume;
+        const release = new Promise((resolve) => { resume = resolve; });
+        await page.route(endpoint, async (route) => {
+          await release;
+          await route.fulfill({ json: { success: true, palette: "yingying", dark_mode: false, dark_mode_saved: true } });
+        });
+        await page.evaluate(() => {
+          localStorage.setItem("memory_companion_theme", "light");
+          localStorage.setItem("memory_companion_palette", "yingying");
+        });
+        await page.goto(`${baseUrl}/${file}`, { waitUntil: "domcontentloaded" });
+        await blocked;
+        await page.evaluate(() => {
+          localStorage.setItem("memory_companion_theme", "dark");
+          localStorage.setItem("memory_companion_palette", "yuebai");
+        });
+        const received = page.waitForResponse((resp) => resp.url().endsWith("/page/ui-preferences"));
+        resume();
+        await (await received).finished();
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const saved = await page.evaluate(() => [
+          localStorage.getItem("memory_companion_theme"), localStorage.getItem("memory_companion_palette"),
+        ]);
+        assert.deepEqual(saved, ["dark", "yuebai"], file);
+        await page.unroute(endpoint);
+      }
+
       assert.deepEqual(pageErrors, [], `Chromium 实测产生未捕获 pageerror: ${pageErrors.join("; ")}`);
     } finally {
       if (browser) await browser.close();

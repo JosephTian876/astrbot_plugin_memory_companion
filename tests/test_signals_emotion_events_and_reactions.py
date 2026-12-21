@@ -330,6 +330,72 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
         self.addCleanup(self.store.close)
         self.summarizer = MemorySummarizer()
 
+    async def test_delayed_reaction_cannot_cross_versions_and_uses_same_turn_correction(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        service=MemoryCompanionService(context=SimpleNamespace(),config={"memory_capture":{"write_gate_engine":"auto_jev"}},
+                                       plugin_root=ROOT,data_dir=Path(self.temp.name)/"other")
+        service._background_grace_seconds=0
+        ctx=SessionContext(session_id="qq:FriendMessage:u1",scope="private",platform="qq",user_id="u1",
+                           persona_id="p",bot_id="b",message_id="in-1",message_text="书店的紫色风铃是蓝色的。")
+        try:
+            entered,resume=asyncio.Event(),asyncio.Event()
+            async def delayed(**kwargs):
+                entered.set()
+                await resume.wait()
+                return SimpleNamespace(reaction="accepted")
+            gates=service._write_gates()
+            gates.has_fast_decision_provider=AsyncMock(return_value=True)
+            gates.classify_memory_reaction=AsyncMock(side_effect=delayed)
+            for mode in ("edited","reset","withdrawn","correction"):
+                ctx.message_id="in-"+mode
+                ctx.session_id="qq:FriendMessage:"+mode
+                memory=MemoryRecord(id="m-"+mode,content="书店的紫色风铃。"+mode,scope="private",session_id=ctx.session_id,
+                                    platform="qq",owner_bot_id="b",subject=EntityRef("user","u1"),
+                                    object=EntityRef.bot_self("b"),visibility="private_pair",lifecycle="stable_memory",
+                                    metadata={"persona_id":"p"})
+                await service.store.insert_memory(memory)
+                source_id=await service.store.add_timeline_event(
+                    event_type="bot_response",session_id=ctx.session_id,scope="private",subject_id="b",
+                    object_id="u1",content="还记得书店的紫色风铃。",metadata={
+                        "owner_bot_id":"b","participant_user_id":"u1","persona_id":"p",
+                        "message_id":"out-"+mode,"delivery_status":"accepted",
+                        "memory_companion_injection_state":{"injected_memory_ids":[memory.id],"feedback_target_memory_ids":[memory.id]},
+                    },
+                )
+                event = {"_companion_v2_laya_turn_bundle":{"source":"laya_bundle",
+                         "evaluated_heads":["memory_query_focus"],"memory_query_focus":"memory_correction"}} if mode=="correction" else {}
+                entered.clear()
+                resume.clear()
+                await asyncio.wait_for(service._apply_user_reaction_feedback(ctx,event=event,defer=True),0.5)
+                await asyncio.wait_for(service._apply_user_reaction_feedback(ctx,event=event,defer=True),0.5)
+                if mode!="correction":
+                    await asyncio.wait_for(entered.wait(),2)
+                if mode=="edited":
+                    service.store._conn.execute("UPDATE memories SET content='新内容' WHERE id=?",(memory.id,))
+                    service.store._conn.commit()
+                if mode=="reset":
+                    service._window_reset_boundaries[ctx.session_id]=(0,123.0)
+                if mode=="withdrawn":
+                    service.store._conn.execute("DELETE FROM timeline WHERE id=?",(source_id,))
+                    service.store._conn.commit()
+                resume.set()
+                pending=[t for t in service._background_tasks if "memory-feedback" in t.get_name()]
+                if pending:
+                    await asyncio.gather(*pending)
+                row=await service.store.get_memory(memory.id)
+                feedback = row.metadata.get("mention_feedback",{})
+                if mode=="correction":
+                    self.assertEqual("corrected",feedback["last_reaction"])
+                    self.assertEqual(1,feedback["corrected_count"])
+                else:
+                    self.assertEqual({},feedback)
+            self.assertEqual(3,gates.classify_memory_reaction.await_count)
+        finally:
+            await service.aclose()
+
     def test_online_reaction_classifier_eliminates_high_fp_substrings(self) -> None:
         classify = MemoryCompanionService._classify_memory_reaction
         # Schema-first: raw text without structured LLM reaction never triggers substring guesses.
@@ -391,7 +457,10 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
                 "哈哈我还记得你去崇礼滑雪摔跤和练木吉他的事。",
                 {
                     "sender_name": "她",
+                    "delivery_status": "accepted", "message_id": "sent",
+                    "owner_bot_id": "bot-1", "participant_user_id": "u-p1",
                     "memory_companion_injection_state": {
+                        "injected_memory_ids": ["mem-ski", "mem-guitar"],
                         "feedback_target_memory_ids": ["mem-ski", "mem-guitar"],
                     },
                 },
@@ -435,6 +504,11 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
             bot_id="bot-1",
             user_id="u-p1",
         )
+        meta = json.loads(rows[0]["metadata"])
+        for patch in ({"delivery_status": "generated"}, {"participant_user_id": "other"}, {"persona_id": "new"}):
+            rejected = [{**rows[0], "metadata": json.dumps({**meta, **patch})}, rows[1]]
+            self.assertEqual(0, await service._apply_summary_memory_feedback(ctx, normalized, "batch-fb", rejected))
+        self.assertEqual(0, await service._apply_summary_memory_feedback(ctx, normalized, "batch-fb", rows[::-1]))
         applied_1 = await service._apply_summary_memory_feedback(ctx, normalized, "batch-fb", rows)
         applied_2 = await service._apply_summary_memory_feedback(ctx, normalized, "batch-fb", rows)
         self.assertEqual(2, applied_1)
@@ -482,7 +556,10 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
                 "id": "tl-bot-1",
                 "event_type": "bot_response",
                 "metadata": json.dumps({
+                    "delivery_status": "accepted", "message_id": "sent",
+                    "owner_bot_id": "bot-1", "participant_user_id": "u-p1",
                     "memory_companion_injection_state": {
+                        "injected_memory_ids": ["mem-awk-ski", "mem-awk-tea"],
                         "feedback_target_memory_ids": ["mem-awk-ski", "mem-awk-tea"],
                     }
                 }),

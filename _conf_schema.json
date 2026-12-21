@@ -35,7 +35,8 @@
           "控制台",
           "三维终端"
         ],
-        "default": "人物"
+        "default": "人物",
+        "search_aliases": ["拓展页 UI 样式"]
       }
     }
   },
@@ -95,7 +96,8 @@
           "阶段总结优先：由模型统一整理长期记忆（summary_first）",
           "仅显式记住：仅保存明确要求记住的内容（explicit_only）"
         ],
-        "default": "summary_first"
+        "default": "summary_first",
+        "search_aliases": ["混合模式（推荐）", "阶段总结优先", "仅显式记住"]
       },
       "record_relationship_edges": {
         "description": "记录关系边",
@@ -134,6 +136,33 @@
           "仅本地规则：纯本地零网络调用（rules_only）"
         ],
         "default": "auto_jev"
+      },
+      "write_gate_async_timeout_seconds": {
+        "description": "后台摘要质量检查等待上限（秒）",
+        "hint": "后台检查记忆摘要有没有「出戏」或串味时的最长等待时间。通常 0.5–1.5 秒就能完成，默认 4.5 秒既稳妥又完全不会卡住前台聊天。",
+        "type": "float",
+        "default": 4.5,
+        "min": 1.0,
+        "max": 15.0,
+        "slider": {
+          "min": 1.0,
+          "max": 15.0,
+          "step": 0.5
+        },
+        "search_aliases": [
+          "capture.write_gate_async_timeout_seconds",
+          "write_gate_async_timeout_seconds",
+          "后台摘要质量检查等待上限",
+          "摘要校验超时",
+          "防出戏超时",
+          "记忆异步摘要写门控超时",
+          "后台摘要门控超时",
+          "摘要门控超时",
+          "写入门控超时",
+          "异步摘要写门控超时",
+          "summary_narrative_frame",
+          "防出戏校验"
+        ]
       },
       "hybrid_demote_regex_to_candidate": {
         "description": "混合模式下正则命中降级为候选",
@@ -311,7 +340,8 @@
         "description": "私聊允许用户放开敏感画像召回",
         "type": "bool",
         "default": false,
-        "hint": "默认关闭（保守隔离）。开启后仅在私聊本人范围内放开过敏/医疗/地址/行程等个人事实的敏感度硬锁，群聊隐私隔离与凭证/安全红线始终保持默认拦截。"
+        "hint": "默认关闭（保守隔离）。开启后仅在私聊本人范围内放开过敏/医疗/地址/行程等个人事实的敏感度硬锁，群聊隐私隔离与凭证/安全红线始终保持默认拦截。",
+        "search_aliases": ["portrait.allow_owner_sensitivity_override", "私聊画像敏感度", "私聊画像敏感度放宽", "放宽画像", "放宽画像敏感度", "过敏", "过敏不能记", "医疗", "地址", "行程", "敏感信息画像", "owner_sensitivity_override", "个人敏感信息", "画像敏感度放宽", "sensitivity_override"]
       }
     }
   },
@@ -356,7 +386,8 @@
         "description": "启用静默会话恢复",
         "hint": "开启后，插件会定期检查到期批次和达到总结条件但尚未分批的原文；没有新消息的会话也能继续整理。仅处理身份信息完整且一致的内容，仍受原有调用额度与并发限制。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["启用静默批次恢复"]
       },
       "recovery_startup_delay_seconds": {
         "description": "启动后恢复等待秒数",
@@ -408,7 +439,8 @@
           "min": 60,
           "max": 604800,
           "step": 60
-        }
+        },
+        "search_aliases": ["身份校验失败重试秒数"]
       },
       "recovery_disabled_retry_seconds": {
         "description": "捕获关闭重试秒数",
@@ -428,14 +460,16 @@
         "_special": "select_provider",
         "hint": "私聊或群聊专用 Provider 未配置或专用模型失败时使用此通用 Provider；留空则使用当前会话正在使用的模型。",
         "type": "string",
-        "default": ""
+        "default": "",
+        "search_aliases": ["总结模型提供商", "通用总结模型提供商"]
       },
       "fallback_provider_id": {
         "description": "通用备用总结模型提供商（兼容回退）",
         "_special": "select_provider",
         "hint": "对应专用备用 Provider 未配置时使用；专用主模型不可用或总结失败时也会尝试。留空则直接回退当前会话模型。",
         "type": "string",
-        "default": ""
+        "default": "",
+        "search_aliases": ["备用总结模型提供商"]
       },
       "private_provider_id": {
         "description": "私聊总结模型提供商",
@@ -539,7 +573,8 @@
           "低档思考（low · 兼顾质量与省流）",
           "中档思考（medium · 较深推理）",
           "高档思考（high · 深度推理）"
-        ]
+        ],
+        "search_aliases": ["思考模式", "低思考", "低档思考", "省流思考", "关闭思考", "推理思考", "思考强度", "reasoning", "reasoning_effort", "低档思考（推荐，兼顾质量与省流）", "关闭思考（最低延迟）", "沿用模型默认配置"]
       },
       "group_coalesce_quiet_seconds": {
         "description": "活跃群静默合批等待（秒）",
@@ -552,7 +587,8 @@
           "min": 0,
           "max": 1800,
           "step": 10
-        }
+        },
+        "search_aliases": ["活跃群静默合批等待", "活跃群静默合批", "群聊合批", "批量总结", "合批等待", "静默合批", "动态合批", "活跃群合批", "防碎裂总结", "group_coalesce"]
       },
       "group_coalesce_max_wait_seconds": {
         "description": "活跃群合批最长等待（秒）",
@@ -565,7 +601,8 @@
           "min": 60,
           "max": 3600,
           "step": 30
-        }
+        },
+        "search_aliases": ["活跃群合批最长等待", "合批最长等待", "群聊合批", "批量总结", "合批等待", "静默合批", "动态合批", "活跃群合批", "防碎裂总结", "group_coalesce"]
       },
       "max_input_chars": {
         "description": "总结输入字数",
@@ -674,7 +711,8 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["失败重试次数"]
       },
       "retry_backoff_seconds": {
         "description": "自动重试退避秒数",
@@ -900,7 +938,8 @@
           "min": 8,
           "max": 128,
           "step": 4
-        }
+        },
+        "search_aliases": ["历史聊天导入单文件大小上限", "单文件上传上限", "大文件导入", "分片上传", "Telegram result.json", "413"]
       },
       "max_retries": {
         "description": "片段失败重试次数",
@@ -1104,7 +1143,8 @@
           "基础检索：语义 + 关键词，不调用重排（basic）",
           "强制重排：优先调用重排模型（rerank）"
         ],
-        "default": "auto"
+        "default": "auto",
+        "search_aliases": ["自动（有重排模型时自动启用）", "基础检索（语义 + 关键词）", "强制重排"]
       },
       "rerank_provider_id": {
         "description": "重排模型 Provider",
@@ -1156,6 +1196,67 @@
         "_special": "select_provider",
         "type": "string",
         "default": ""
+      },
+      "multi_turn_window_enabled": {
+        "description": "结合最近几条消息自然联想",
+        "hint": "开启后，查找记忆会自动把最近 3–5 条聊天连起来看——就算你刚只回了句「哈哈」或「嗯嗯」，前几句聊到的旧事（如「上次那家拉面」）也能自然想起来，且不增加额外模型花销。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.multi_turn_window_enabled",
+          "multi_turn_window_enabled",
+          "结合最近几条消息自然联想",
+          "多消息窗口无感联想",
+          "多消息窗口",
+          "多轮无感联想",
+          "上下文窗口联想",
+          "前几条消息联想",
+          "最近消息联想",
+          "位置无关联想",
+          "multi_turn_window",
+          "recent_turns"
+        ]
+      },
+      "csls_hubness_enabled": {
+        "description": "防止泛泛的老记忆霸占前排",
+        "hint": "开启后，会自动压低那些「聊什么都沾点边」的万能旧记忆权重，避免几条笼统的老印象总排在最前面，把真正贴合当下细节的记忆挤掉。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.csls_hubness_enabled",
+          "csls_hubness_enabled",
+          "防止泛泛的老记忆霸占前排",
+          "CSLS 去老记忆霸榜校正",
+          "去老记忆霸榜",
+          "老记忆霸榜",
+          "去Hubness",
+          "CSLS去偏",
+          "中心化去偏",
+          "万能记忆霸榜",
+          "hubness",
+          "csls"
+        ]
+      },
+      "fuzzy_correction_enabled": {
+        "description": "聊天中自然修改或忘掉旧记忆",
+        "hint": "开启后，你可以直接说「我其实不爱吃香菜了」或「帮我忘掉那件记错的事」；系统会先给你看修改预览，经你确认后再安全更新旧记录，并自动同步刷新人物印象与过往摘要。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "memory_tools.fuzzy_correction_enabled",
+          "fuzzy_correction_enabled",
+          "聊天中自然修改或忘掉旧记忆",
+          "自然语言模糊纠错与画像联动",
+          "模糊纠错",
+          "自然语言纠错",
+          "改记忆",
+          "记忆纠错",
+          "纠错级联",
+          "memory_companion_correct",
+          "supersede_value",
+          "rectify_error",
+          "retract_forget"
+        ]
       }
     }
   },
@@ -1242,7 +1343,8 @@
           "min": 0,
           "max": 8000,
           "step": 100
-        }
+        },
+        "search_aliases": ["召回预算", "精排预算", "延迟", "卡顿", "召回精排时间预算"]
       },
       "query_vector_cache_ttl_seconds": {
         "description": "问句向量缓存秒数",
@@ -1268,7 +1370,8 @@
           "min": 1,
           "max": 5000,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.embedding_candidate_limit", "向量扫描上限"]
       },
       "embedding_top_k": {
         "description": "向量合并数量",
@@ -1281,20 +1384,22 @@
           "min": 1,
           "max": 100,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.embedding_top_k"]
       },
       "embedding_score_threshold": {
         "description": "向量相似度阈值",
         "hint": "低于该相似度的向量结果不会进入候选池。建议 0.30-0.42；过高会漏召回，过低会带来无关记忆。",
         "type": "float",
-        "default": 0.30,
+        "default": 0.3,
         "min": 0.0,
         "max": 1.0,
         "slider": {
           "min": 0.0,
           "max": 1.0,
           "step": 0.01
-        }
+        },
+        "search_aliases": ["retrieval.embedding_score_threshold"]
       },
       "embedding_weight": {
         "description": "向量加权分",
@@ -1307,7 +1412,8 @@
           "min": 0.0,
           "max": 1.0,
           "step": 0.01
-        }
+        },
+        "search_aliases": ["retrieval.embedding_weight"]
       },
       "embedding_timeout_ms": {
         "description": "嵌入超时毫秒",
@@ -1320,7 +1426,8 @@
           "min": 0,
           "max": 10000,
           "step": 10
-        }
+        },
+        "search_aliases": ["retrieval.embedding_timeout_ms"]
       },
       "rerank_timeout_ms": {
         "description": "重排超时毫秒",
@@ -1333,7 +1440,8 @@
           "min": 0,
           "max": 10000,
           "step": 10
-        }
+        },
+        "search_aliases": ["retrieval.rerank_timeout_ms"]
       },
       "embedding_max_text_chars": {
         "description": "嵌入文本上限",
@@ -1346,13 +1454,15 @@
           "min": 0,
           "max": 5000,
           "step": 10
-        }
+        },
+        "search_aliases": ["retrieval.embedding_max_text_chars"]
       },
       "embedding_backfill_enabled": {
         "description": "补齐旧记忆向量",
-        "hint": "开启嵌入召回后，每次检索会小批量补齐旧记忆的向量索引，不阻塞当前回复。",
+        "hint": "开启嵌入召回后，按设置的间隔在后台优先补齐缺失向量，再分批核对旧记录。检索时也会尝试启动，不阻塞回复。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["retrieval.embedding_backfill_enabled"]
       },
       "embedding_backfill_batch_size": {
         "description": "补向量批量",
@@ -1365,7 +1475,8 @@
           "min": 1,
           "max": 200,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.embedding_backfill_batch_size"]
       },
       "embedding_backfill_interval_seconds": {
         "description": "补向量最短间隔",
@@ -1378,7 +1489,8 @@
           "min": 0,
           "max": 1000,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.embedding_backfill_interval_seconds"]
       },
       "embedding_background_concurrency": {
         "description": "向量后台并发",
@@ -1391,7 +1503,8 @@
           "min": 0,
           "max": 10,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.embedding_background_concurrency", "向量并发", "补索引并发", "限流", "后台向量补齐并发"]
       },
       "current_window_candidate_limit": {
         "description": "当前窗口候选保底",
@@ -1404,7 +1517,8 @@
           "min": 1,
           "max": 2000,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.current_window_candidate_limit"]
       },
       "keyword_fallback_min_fts_candidates": {
         "description": "宽泛关键词回退阈值",
@@ -1417,13 +1531,15 @@
           "min": 0,
           "max": 250,
           "step": 1
-        }
+        },
+        "search_aliases": ["retrieval.keyword_fallback_min_fts_candidates"]
       },
       "relax_keyword_min_hits": {
         "description": "弱关键词也允许召回：查询词只命中 1 个时仍进入注入候选（默认开；关闭后要求命中 2 个以上，短句更容易注入为空）",
         "hint": "默认关闭（行为与旧版一致）。开启后，语义候选的词法复核 min_hits 统一降到 1——语义相关但关键词不重叠的记忆更容易通过复核（配合调大向量合并数量效果明显），噪声由评分与注入条数兜底。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["放宽词法复核门槛"]
       },
       "proactive_message_score_penalty": {
         "description": "主动消息记忆降权",
@@ -1476,7 +1592,8 @@
         "labels": [
           "标准精度：精度无损、空间减半（float32 · 推荐）",
           "半精度省流：空间直降 75%、适合低配机（float16）"
-        ]
+        ],
+        "search_aliases": ["retrieval.vector_precision", "retrieval_advanced.vector_storage_precision", "标准精度（float32 · 推荐）", "半精度省流（float16 · 空间直降 75%）", "标准精度", "半精度省流", "空间直降 75%", "向量精度", "半精度", "float16", "float32", "省内存", "瘦身"]
       },
       "vector_snapshot_cache_mb": {
         "description": "向量快照缓存上限（MB）",
@@ -1489,13 +1606,15 @@
           "min": 64,
           "max": 8192,
           "step": 64
-        }
+        },
+        "search_aliases": ["向量缓存", "快照缓存", "省内存", "大内存", "向量快照缓存上限"]
       },
       "startup_vector_warmup_enabled": {
         "description": "启动时后台预热向量语料库",
         "hint": "默认开启。插件启动或重载后在后台线程异步预热记忆轻量行缓存与归一化向量语料库（不发起任何 Embedding API 调用），显著降低首轮群聊/私聊的冷启动超时概率。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["启动预热", "向量预热", "冷启动", "开机卡顿", "启动后台预热向量库"]
       },
       "rerank_failure_cooldown_threshold": {
         "description": "重排连续失败熔断阈值",
@@ -1560,6 +1679,34 @@
           "min": 0.0,
           "max": 86400.0,
           "step": 30.0
+        }
+      },
+      "materialize_candidate_limit": {
+        "description": "按重要性选取的候选记忆上限",
+        "search_aliases": ["重要性物化候选上限"],
+        "hint": "每次检索最多按重要性读取多少条候选记忆。默认 2000 条。减少数量可以加快读取，也可能漏掉相关记忆。",
+        "type": "int",
+        "default": 2000,
+        "min": 200,
+        "max": 5000,
+        "slider": {
+          "min": 200,
+          "max": 5000,
+          "step": 100
+        }
+      },
+      "fts_candidate_limit": {
+        "description": "全文检索与关键词候选上限",
+        "search_aliases": ["FTS 与关键词候选上限"],
+        "hint": "全文检索和备用关键词搜索各自最多读取多少条候选记忆。默认 1200 条。上限越大，搜索范围越广，耗时也可能越长。",
+        "type": "int",
+        "default": 1200,
+        "min": 100,
+        "max": 5000,
+        "slider": {
+          "min": 100,
+          "max": 5000,
+          "step": 100
         }
       }
     }
@@ -1822,7 +1969,8 @@
           "min": 0.0,
           "max": 8.0,
           "step": 0.1
-        }
+        },
+        "search_aliases": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆", "回复前记忆等待上限"]
       },
       "empty_recall_notice": {
         "description": "空召回时提示「没检索到记忆」",
@@ -1924,7 +2072,8 @@
         "description": "记录群聊消息",
         "hint": "默认开启。开启后按下方「群聊采集模式」记录群聊对话（默认「互动前后滑窗」，静默群零落库，互动时自动补全前后语境）；关闭后不再采集群聊观察消息。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["记录群聊普通发言"]
       },
       "group_capture_mode": {
         "description": "群聊采集模式",
@@ -1942,7 +2091,8 @@
           "全群旁听模式（记录群内所有正常群友发言）",
           "仅直呼模式（仅记录 @ 或回复她的发言，适合超大水群）"
         ],
-        "default": "auto"
+        "default": "auto",
+        "search_aliases": ["conversation_memory.group_capture_engagement_only", "group_capture_engagement_only", "旧版群聊采集设置", "群聊只记与 Bot 相关的话"]
       },
       "group_capture_engagement_only": {
         "description": "旧版群聊采集设置",
@@ -2000,7 +2150,8 @@
           "min": 0,
           "max": 50,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.recent_events_for_followup"]
       },
       "time_window_timeline_limit": {
         "description": "时间窗口时间线条数",
@@ -2013,13 +2164,15 @@
           "min": 1,
           "max": 50,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.time_window_timeline_limit"]
       },
       "recent_fact_guard_enabled": {
         "description": "近期事实防遗忘",
         "hint": "开启后，从同一私聊近期时间线中提取少量吃饭、洗澡、上下班、位置和休息状态，轻量提醒模型避免重复询问；不会回灌整段聊天。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.recent_fact_guard_enabled"]
       },
       "recent_fact_guard_hours": {
         "description": "近期事实有效小时",
@@ -2032,7 +2185,8 @@
           "min": 1,
           "max": 10,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.recent_fact_guard_hours"]
       },
       "recent_fact_guard_event_limit": {
         "description": "近期事实扫描事件数",
@@ -2045,7 +2199,8 @@
           "min": 1,
           "max": 100,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.recent_fact_guard_event_limit"]
       },
       "recent_fact_guard_max_items": {
         "description": "近期事实最多条数",
@@ -2058,13 +2213,15 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.recent_fact_guard_max_items"]
       },
       "low_information_guard_enabled": {
         "description": "低信息输入保护",
         "hint": "开启后，摸摸、贴贴、嗯、哈哈等弱语义输入不会轻易继承过期话题。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.low_information_guard_enabled"]
       },
       "low_information_gap_minutes": {
         "description": "低信息过期分钟",
@@ -2077,25 +2234,29 @@
           "min": 0,
           "max": 100,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.low_information_gap_minutes"]
       },
       "suppress_memory_on_low_information": {
-        "description": "低信息量消息（嗯/好的/表情）也允许注入少量相关记忆。默认关掉抑制：真实聊天里短句占多数，抑制会让记忆长期不出现。",
-        "hint": "开启后，弱语义输入不使用长期记忆和陪伴插件检索线索，只根据当前消息与必要的近期原始上下文回复。",
+        "description": "短句寒暄时跳过长期记忆",
+        "hint": "建议保持关闭。开启后，发「嗯嗯」「好的」「表情」等简短消息时会跳过长期记忆；真实聊天里短句占多数，关闭可让相关回忆自然浮现，不必担心失忆。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["conversation_memory.suppress_memory_on_low_information", "弱语义禁用长期召回", "短句寒暄跳过记忆", "低信息量跳过长期记忆"]
       },
       "topic_shift_guard_enabled": {
         "description": "新话题隔离保护",
         "hint": "开启后，发自拍、上传图、生成图、查询等明确新请求若与最近历史无主题重叠，会隔离旧话题，避免旧话题抢答。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.topic_shift_guard_enabled"]
       },
       "suppress_memory_on_topic_shift": {
-        "description": "话题切换时也允许注入相关记忆。默认关掉抑制：切话题不等于要失忆，检索仍会按相关度过滤。",
-        "hint": "开启后，新话题隔离触发时也会跳过长期记忆召回；用户明确说记得、之前、上次、按我喜欢的等需要记忆时不会跳过。",
+        "description": "切换新话题时跳过长期记忆",
+        "hint": "建议保持关闭。开启后，刚切到新话题时会暂时跳过长期记忆；关闭后依然会按相关度智能筛选，换话题不会突然失忆。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["conversation_memory.suppress_memory_on_topic_shift", "新话题禁用长期召回", "切换新话题跳过记忆"]
       },
       "topic_shift_guard_recent_events": {
         "description": "新话题比较事件数",
@@ -2108,19 +2269,22 @@
           "min": 0,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.topic_shift_guard_recent_events"]
       },
       "group_actor_relevance_guard_enabled": {
         "description": "群聊发言者相关性保护",
         "hint": "开启后，群聊不会因普通请求带出其他成员画像；获准共享的私聊记忆只在明确回忆或个性化请求中，且当前发言者或点名对象匹配时注入。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.group_actor_relevance_guard_enabled"]
       },
       "cross_window_recent_continuity_enabled": {
         "description": "跨窗口近期衔接",
         "hint": "开启后，为同一平台、同一 Bot 和同一用户生成少量短时上下文片段，使群聊与私聊切换后可以自然续接；不会回灌完整聊天记录。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.cross_window_recent_continuity_enabled"]
       },
       "cross_window_recent_minutes": {
         "description": "跨窗口衔接有效分钟",
@@ -2133,7 +2297,8 @@
           "min": 0,
           "max": 500,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.cross_window_recent_minutes"]
       },
       "cross_window_recent_event_limit": {
         "description": "跨窗口衔接片段数",
@@ -2146,31 +2311,36 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["conversation_memory.cross_window_recent_event_limit"]
       },
       "cross_window_group_to_private_enabled": {
         "description": "群聊衔接到私聊",
         "hint": "开启后，当前用户参与的近期群聊内容可在其私聊中作为语义续接参考。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.cross_window_group_to_private_enabled"]
       },
       "cross_window_private_to_group_enabled": {
         "description": "允许私聊授权后衔接群聊",
         "hint": "开启后，当前用户可在群聊本轮明确授权，把自己的近期私聊话题带到群里；明确授权始终是必要条件。关闭后完全禁用该方向。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.cross_window_private_to_group_enabled"]
       },
       "cross_window_group_to_group_enabled": {
         "description": "群聊衔接到其他群聊",
         "hint": "开启后，同一用户近期在另一个群公开说过的话，可作为当前群的续接参考（只取该用户自己的发言，不取其他群成员或 Bot 内容，也不暴露群号/群名）。默认开启；担心群与群之间串话时可关闭。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["conversation_memory.cross_window_group_to_group_enabled"]
       },
       "cross_window_excluded_groups": {
         "description": "跨窗口隔离群黑名单",
         "hint": "填入需要隔离的群号（如工作群、敏感群），多个群号用逗号、分号、换行或空格分隔；名单内的群既不会向其他群或私聊导出近期跨窗口片段，也不会接收来自其他群的跨窗口衔接。留空表示不额外排除。",
         "type": "string",
-        "default": ""
+        "default": "",
+        "search_aliases": ["conversation_memory.cross_window_excluded_groups"]
       }
     }
   },
@@ -2399,7 +2569,8 @@
           "带保护的陪伴协同：主题相关时扩展（guarded_companion）",
           "陪伴上下文增强：旧式直接拼接（companion_augmented）"
         ],
-        "default": "current_message"
+        "default": "current_message",
+        "search_aliases": ["按当前消息检索", "带保护的陪伴协同", "陪伴上下文增强"]
       },
       "include_intent_diagnostics": {
         "description": "注入里回显检索诊断",
@@ -2423,7 +2594,8 @@
         "description": "启用上下文查询扩展",
         "hint": "将当前消息与本轮前文合并提取少量锚点；时间查询和没有明确上下文时不扩展。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["上下文查询扩展"]
       },
       "contextual_query_recent_events": {
         "description": "上下文扩展读取消息数",
@@ -2436,7 +2608,8 @@
           "min": 0,
           "max": 50,
           "step": 1
-        }
+        },
+        "search_aliases": ["查询扩展取多少条近期事件"]
       },
       "contextual_query_anchor_limit": {
         "description": "上下文查询锚点上限",
@@ -2449,7 +2622,8 @@
           "min": 1,
           "max": 25,
           "step": 1
-        }
+        },
+        "search_aliases": ["查询扩展取多少个锚点"]
       }
     }
   },
@@ -2469,7 +2643,8 @@
           "min": 0,
           "max": 2000,
           "step": 10
-        }
+        },
+        "search_aliases": ["context_orchestration.intent_max_chars"]
       },
       "self_timeline_limit": {
         "description": "Bot 自我时间线槽",
@@ -2482,7 +2657,8 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["context_orchestration.self_timeline_limit"]
       },
       "user_profile_limit": {
         "description": "用户画像槽",
@@ -2495,7 +2671,8 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["context_orchestration.user_profile_limit"]
       },
       "current_window_limit": {
         "description": "当前窗口槽",
@@ -2508,7 +2685,8 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["context_orchestration.current_window_limit"]
       },
       "conversation_summary_limit": {
         "description": "阶段总结槽",
@@ -2521,7 +2699,8 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["context_orchestration.conversation_summary_limit"]
       },
       "stable_memory_limit": {
         "description": "稳定记忆槽",
@@ -2534,7 +2713,8 @@
           "min": 1,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["context_orchestration.stable_memory_limit"]
       }
     }
   },
@@ -2610,7 +2790,8 @@
         "description": "群聊熟人锚点",
         "hint": "默认开启。在群聊系统前缀中按日冻结一小段本群常见熟人（仅基于本群公开记忆，不含私聊关系，不破 KV-Cache 缓存）。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["群熟人", "常见熟人", "群聊熟人", "group_regulars"]
       },
       "group_regulars_limit": {
         "description": "群聊熟人展示人数",
@@ -2623,7 +2804,8 @@
           "min": 1,
           "max": 25,
           "step": 1
-        }
+        },
+        "search_aliases": ["群熟人人数", "熟人上限"]
       },
       "group_regulars_max_chars": {
         "description": "群聊熟人锚点字数上限",
@@ -2636,7 +2818,8 @@
           "min": 120,
           "max": 1200,
           "step": 20
-        }
+        },
+        "search_aliases": ["群熟人字数"]
       }
     }
   },
@@ -2673,13 +2856,15 @@
         "description": "联动记忆读取强校验（高级）",
         "hint": "默认关闭，普通用户无需开启。开启后，普通记忆注入与主动检索会要求陪伴插件附带本轮一次性联动凭证；凭证缺失或失效时将自动回退为安全降级状态，不影响其他配置中的语义召回门控。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["启用 P5-B1 召回闸门"]
       },
       "enable_p5_b1_bridge_gate": {
         "description": "跨插件接口调用强校验（高级）",
         "hint": "默认关闭，普通用户无需开启。开启后，外部插件经跨插件桥接执行搜索、上下文读取或数据序列化时需提供本轮一次性联动凭证；不会删除已有互动或娱乐写入。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["启用 P5-B1 Bridge 闸门"]
       },
       "dedupe_prompt_context": {
         "description": "协同去重陪伴注入",
@@ -2709,7 +2894,8 @@
         "description": "清理自家残留的主动消息提示",
         "hint": "默认关闭。开启后只清理本插件自己塞进请求的临时片段（主动消息生成提示、send_message_to_user 说明、主动承接占位、TTS/定时控制标签），绝不改动用户和宿主写入的历史。以前这项会顺手改写宿主传来的整段上下文，已收窄。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["清理主动消息历史提示", "清理主动消息历史提示与外部残留块"]
       },
       "suppress_self_timeline_when_companion_seen": {
         "description": "陪伴已注入时隐藏自我时间线槽",
@@ -2740,7 +2926,8 @@
         "description": "私聊可见群公共记忆",
         "hint": "开启后，私聊里也能想起这个人在群里公开说过的事（跨群、跨会话的「同一个人」记忆）。关掉则群聊记忆只在原群里可见。默认开启；涉及他人隐私时可关闭。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["privacy_guard.allow_group_public_in_private"]
       },
       "enable_acl_rules": {
         "description": "启用卡片权限",
@@ -2795,7 +2982,8 @@
         "description": "启用群成员与熟人查询工具",
         "hint": "开启后模型在群聊中可调用 memory_companion_people 查询本群人数、群主管理、熟人与成员信息（私聊自动隐藏，严格隔离私聊隐私）。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["群成员与熟人查询工具", "群成员查询", "群熟人工具", "memory_companion_people"]
       },
       "enable_note_tools": {
         "description": "启用陪伴笔记工具",
@@ -2808,6 +2996,23 @@
         "hint": "开启后，模型可在普通召回证据不足时调用 memory_companion_navigate，按当前证据逐步补查；每一步仍会重新检查窗口、平台、Bot、权限和群发言者边界。",
         "type": "bool",
         "default": true
+      },
+      "source_discovery_mode": {
+        "description": "原文发现工具",
+        "type": "string",
+        "options": [
+          "auto",
+          "enabled",
+          "disabled"
+        ],
+        "labels": [
+          "跟随原文语义索引（保留旧版显式选择）",
+          "允许提供",
+          "不提供"
+        ],
+        "hint": "自动模式沿用旧开关，未设置时跟随原文语义索引。工具还需要启用主动记忆重建，并通过当前会话的权限检查。",
+        "default": "auto",
+        "search_aliases": ["memory_tools.enable_source_discovery", "enable_source_discovery", "旧版原文发现开关"]
       },
       "enable_source_query_v2": {
         "description": "启用原文范围批读",
@@ -3008,7 +3213,8 @@
           "直接生效：导入后立即参与召回（auto）",
           "进入待复核：人工确认后再召回（pending）"
         ],
-        "default": "auto"
+        "default": "auto",
+        "search_aliases": ["直接生效（auto）", "进入待复核（pending）"]
       }
     }
   },
@@ -3033,7 +3239,8 @@
         "description": "启用每日自动滚动备份",
         "hint": "开启后后台维护循环每天最多生成一份经过完整性校验的 SQLite 快照，并按滚动备份空间配额与保留天数自动清理旧备份（版本升级与表结构迁移前始终强制备份）。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["每日自动滚动备份", "每日自动备份", "自动备份", "滚动备份开关", "滚动备份"]
       },
       "backup_max_total_mb": {
         "description": "滚动备份空间配额（MB）",
@@ -3046,7 +3253,8 @@
           "min": 64,
           "max": 51200,
           "step": 64
-        }
+        },
+        "search_aliases": ["滚动备份空间配额", "备份空间配额", "空间配额", "备份配额", "配额", "备份总容量上限", "备份容量上限", "备份上限", "滚动备份"]
       },
       "backup_retention_days": {
         "description": "滚动备份保留天数",
@@ -3059,13 +3267,15 @@
           "min": 1,
           "max": 365,
           "step": 1
-        }
+        },
+        "search_aliases": ["备份保留天数", "保留天数", "滚动备份"]
       },
       "backup_dir": {
         "description": "自动备份保存目录",
         "hint": "留空则保存在默认插件数据目录 backups/ 下；可填写其他本地磁盘的绝对路径（如 D:\\AstrBotBackups\\memory_companion）以释放系统盘空间。切换后立即生效，原目录中的历史快照不会被删除。",
         "type": "string",
-        "default": ""
+        "default": "",
+        "search_aliases": ["备份路径", "备份目录", "自定义备份路径", "备份位置", "滚动备份目录"]
       },
       "retention_raw_event_days": {
         "description": "原始事件保留天数",
@@ -3258,7 +3468,8 @@
           "min": 0,
           "max": 50000000,
           "step": 10
-        }
+        },
+        "search_aliases": ["WAL", "wal截断", "日志阈值", "释放空间", "WAL 日志清理阈值"]
       },
       "memory_decay_archive_without_summary": {
         "description": "无模型时冷归档",
@@ -3277,13 +3488,17 @@
           "min": 1,
           "max": 10000,
           "step": 1
-        }
+        },
+        "invisible": true,
+        "alias_for": "maintenance_decay.memory_decay_scan_limit"
       },
       "memory_decay_include_bot_self": {
         "description": "衰减包含 Bot 自我记录",
         "hint": "默认只衰减用户相关记忆，Bot 自己的时间线不参与。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "invisible": true,
+        "alias_for": "maintenance_decay.memory_decay_include_bot_self"
       },
       "reinforcement_heat_decay_enabled": {
         "description": "启用召回强化热度自动衰减",
@@ -3413,7 +3628,8 @@
           "min": 0,
           "max": 500,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_after_days"]
       },
       "memory_decay_idle_days": {
         "description": "未访问天数",
@@ -3426,7 +3642,8 @@
           "min": 0,
           "max": 200,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_idle_days"]
       },
       "memory_decay_max_importance_percent": {
         "description": "重要记忆慢忘阈值",
@@ -3439,7 +3656,8 @@
           "min": 1,
           "max": 250,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_max_importance_percent", "最大衰减重要度"]
       },
       "memory_decay_score_threshold_percent": {
         "description": "衰减分阈值",
@@ -3452,13 +3670,15 @@
           "min": 0,
           "max": 200,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_score_threshold_percent"]
       },
       "memory_decay_gradual_enabled": {
         "description": "先淡再忘",
         "hint": "打开后，老记忆先一档一档褪色（召回分数越来越低），褪到很淡才归档；不会某天突然整条消失。关掉就退回「到点直接归档」的老做法。",
         "type": "bool",
-        "default": true
+        "default": true,
+        "search_aliases": ["maintenance.memory_decay_gradual_enabled"]
       },
       "memory_decay_fade_floor_percent": {
         "description": "淡到什么程度才归档",
@@ -3471,7 +3691,8 @@
           "min": 0,
           "max": 100,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_fade_floor_percent"]
       },
       "memory_decay_fade_ratio_percent": {
         "description": "每次褪色比例",
@@ -3484,7 +3705,8 @@
           "min": 0,
           "max": 250,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_fade_ratio_percent"]
       },
       "memory_decay_fade_interval_days": {
         "description": "褪色间隔天数",
@@ -3497,7 +3719,8 @@
           "min": 0,
           "max": 7,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_fade_interval_days"]
       },
       "memory_decay_max_candidates": {
         "description": "单次候选上限",
@@ -3510,7 +3733,8 @@
           "min": 1,
           "max": 500,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_max_candidates"]
       },
       "memory_decay_max_groups": {
         "description": "单次窗口组上限",
@@ -3523,7 +3747,8 @@
           "min": 1,
           "max": 25,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_max_groups"]
       },
       "memory_decay_min_items_per_summary": {
         "description": "摘要最少碎片",
@@ -3536,7 +3761,8 @@
           "min": 0,
           "max": 20,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_min_items_per_summary"]
       },
       "memory_decay_max_items_per_summary": {
         "description": "单摘要碎片上限",
@@ -3549,7 +3775,8 @@
           "min": 1,
           "max": 100,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_max_items_per_summary"]
       },
       "memory_decay_summary_input_chars": {
         "description": "衰减摘要输入字数",
@@ -3562,7 +3789,8 @@
           "min": 0,
           "max": 20000,
           "step": 10
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_summary_input_chars"]
       },
       "memory_decay_summary_chars": {
         "description": "衰减摘要字数",
@@ -3575,7 +3803,8 @@
           "min": 0,
           "max": 5000,
           "step": 10
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_summary_chars"]
       },
       "memory_decay_timeout_seconds": {
         "description": "衰减摘要超时秒数",
@@ -3588,7 +3817,8 @@
           "min": 0,
           "max": 600,
           "step": 5
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_llm_timeout_seconds", "maintenance.memory_decay_timeout_seconds", "maintenance_decay.memory_decay_llm_timeout_seconds"]
       },
       "memory_decay_scan_limit": {
         "description": "衰减候选扫描池",
@@ -3601,19 +3831,22 @@
           "min": 1,
           "max": 10000,
           "step": 1
-        }
+        },
+        "search_aliases": ["maintenance.memory_decay_scan_limit", "自然衰减扫描上限"]
       },
       "memory_decay_include_bot_self": {
         "description": "允许衰减 Bot 自身记忆",
         "hint": "关闭时 Bot 自身时间线不会进入自然衰减。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["maintenance.memory_decay_include_bot_self", "衰减包含 Bot 自我记录"]
       },
       "memory_decay_include_tool_memories": {
         "description": "允许衰减工具写入记忆",
         "hint": "关闭时由记忆工具明确写入的内容不会进入自然衰减。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["maintenance.memory_decay_include_tool_memories"]
       }
     }
   },
@@ -3633,7 +3866,8 @@
           "min": 0,
           "max": 600,
           "step": 10
-        }
+        },
+        "search_aliases": ["启动宽限期", "错峰启动", "开机卡顿", "启动后台错峰宽限期"]
       }
     }
   },
@@ -3660,7 +3894,8 @@
           "均衡推荐：适合 4–8G 日常主机（balanced）",
           "高性能：适合 16G+ 桌面机与大记忆库（turbo）",
           "慢盘稳妥兼容：适合机械硬盘 / NAS / 弱网（compat）"
-        ]
+        ],
+        "search_aliases": ["智能自动（按机器与容器内存自动推荐）", "省资源（1–2G 低配云服 / Docker 容器）", "均衡推荐（4–8G 日常主机）", "高性能（16G+ 桌面机 / 大记忆库）", "慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）", "5档总开关", "0跟随档位", "自动预算", "5档性能策略", "5档一键配置", "智能自动", "省资源", "均衡推荐", "高性能", "慢盘兼容"]
       },
       "sqlite_cache_size_mb": {
         "type": "int",
@@ -3673,7 +3908,8 @@
           "min": 0,
           "max": 256,
           "step": 4
-        }
+        },
+        "search_aliases": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存", "数据库页缓存"]
       },
       "sqlite_mmap_size_mb": {
         "type": "int",
@@ -3686,7 +3922,8 @@
           "min": -1,
           "max": 2048,
           "step": 64
-        }
+        },
+        "search_aliases": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿", "内存映射上限（mmap）"]
       },
       "sqlite_read_pool_size": {
         "type": "int",
@@ -3699,7 +3936,8 @@
           "min": 0,
           "max": 4,
           "step": 1
-        }
+        },
+        "search_aliases": ["连接池", "读连接池", "并发读", "read_pool", "多群卡顿", "并发读连接池数"]
       },
       "sqlite_synchronous": {
         "type": "string",
@@ -3715,7 +3953,8 @@
           "跟随性能档位（auto · 默认）",
           "速度与安全兼顾（NORMAL · 推荐）",
           "每次提交强刷磁盘防断电（FULL）"
-        ]
+        ],
+        "search_aliases": ["跟随性能档位（auto）", "常规平衡（NORMAL）", "严格防断电（FULL）", "落盘", "同步策略", "synchronous", "机械硬盘", "防断电", "写盘", "落盘同步策略"]
       }
     }
   },
@@ -3741,13 +3980,15 @@
         "type": "bool",
         "description": "启用外部记忆接口",
         "default": false,
-        "hint": "总开关，默认关闭（不监听任何端口）。开启后启动独立本机回环 HTTP 服务并放行持合法 API Key 的 /external/v1/* 请求。"
+        "hint": "总开关，默认关闭（不监听任何端口）。开启后启动独立本机回环 HTTP 服务并放行持合法 API Key 的 /external/v1/* 请求。",
+        "search_aliases": ["外部记忆接口", "外部记忆 API", "MCP 桥接", "外部开关", "外部接口"]
       },
       "listen_host": {
         "type": "string",
         "description": "独立回环监听地址",
         "default": "127.0.0.1",
-        "hint": "外部记忆独立 HTTP 服务绑定的地址，默认 127.0.0.1。allow_remote 为关闭时若填非回环地址将拒绝绑定以防暴露。"
+        "hint": "外部记忆独立 HTTP 服务绑定的地址，默认 127.0.0.1。allow_remote 为关闭时若填非回环地址将拒绝绑定以防暴露。",
+        "search_aliases": ["监听地址", "回环地址", "外部监听"]
       },
       "listen_port": {
         "type": "int",
@@ -3755,13 +3996,15 @@
         "default": 18765,
         "min": 1024,
         "max": 65535,
-        "hint": "外部记忆独立 HTTP 服务监听端口（1024–65535，默认 18765），供 MCP 桥接与本地 Harness 直连（无需 Dashboard JWT）。"
+        "hint": "外部记忆独立 HTTP 服务监听端口（1024–65535，默认 18765），供 MCP 桥接与本地 Harness 直连（无需 Dashboard JWT）。",
+        "search_aliases": ["监听端口", "外部端口", "MCP 端口"]
       },
       "allow_remote": {
         "type": "bool",
         "description": "允许非本机地址访问",
         "default": false,
-        "hint": "默认关闭，严格仅放行本机回环地址（127.0.0.1 / ::1）。如需局域网或反向代理访问请先确保传输加密并显式开启。"
+        "hint": "默认关闭，严格仅放行本机回环地址（127.0.0.1 / ::1）。如需局域网或反向代理访问请先确保传输加密并显式开启。",
+        "search_aliases": ["远程访问", "非本机访问", "局域网访问"]
       },
       "default_rate_limit_rpm": {
         "type": "int",
@@ -3774,7 +4017,8 @@
           "min": 1,
           "max": 600,
           "step": 10
-        }
+        },
+        "search_aliases": ["读取限流", "请求限流", "RPM", "限流"]
       },
       "default_write_limit_rpm": {
         "type": "int",
@@ -3787,7 +4031,8 @@
           "min": 1,
           "max": 600,
           "step": 5
-        }
+        },
+        "search_aliases": ["写入限流", "写限流", "写入速率上限", "write_limit_rpm"]
       },
       "audit_retention_days": {
         "type": "int",
@@ -3800,7 +4045,8 @@
           "min": 1,
           "max": 365,
           "step": 5
-        }
+        },
+        "search_aliases": ["外部接口审计日志保留天数", "外部审计"]
       }
     }
   },
@@ -3827,7 +4073,8 @@
           "均衡推荐：日常主机（balanced）",
           "高性能：高配机 / 大记忆库（turbo）",
           "慢盘稳妥兼容（compat）"
-        ]
+        ],
+        "search_aliases": ["星图性能", "星图性能档位", "星图画质", "星图渲染档位", "渲染档位", "极速档", "均衡档", "高画质", "星图档位"]
       },
       "max_vector_points": {
         "type": "int",
@@ -3835,7 +4082,8 @@
         "hint": "0 表示跟随当前星图性能档位自动分配；手动填写 500–50000 可覆盖星海计算的记忆点数上限。",
         "default": 0,
         "min": 0,
-        "max": 50000
+        "max": 50000,
+        "search_aliases": ["星海点数", "星图点数上限", "星图高级", "星海点数上限", "max_stars"]
       },
       "max_clusters": {
         "type": "int",
@@ -3843,7 +4091,8 @@
         "hint": "0 表示跟随当前星图性能档位默认；手动填写 4–48 可控制星海自动聚合的主题星团数量上限。",
         "default": 0,
         "min": 0,
-        "max": 48
+        "max": 48,
+        "search_aliases": ["星图聚类数", "星团数量", "星团数量上限", "星团聚类数"]
       },
       "core_graph_max_nodes": {
         "type": "int",
@@ -3851,7 +4100,8 @@
         "hint": "0 表示跟随当前星图性能档位自动分配；手动填写 80–2000 可控制默认「核心关系网」展示的高频枢纽节点上限。",
         "default": 0,
         "min": 0,
-        "max": 2000
+        "max": 2000,
+        "search_aliases": ["核心图谱节点", "星图核心节点", "关系网节点上限", "核心图谱上限"]
       },
       "full_graph_max_nodes": {
         "type": "int",
@@ -3859,7 +4109,8 @@
         "hint": "0 表示跟随当前星图性能档位自动分配；手动填写 500–20000 可控制展开「完整关系网」时加载的最大节点数。",
         "default": 0,
         "min": 0,
-        "max": 20000
+        "max": 20000,
+        "search_aliases": ["完整图谱节点", "星图完整节点", "关系网节点上限", "完整图谱上限"]
       },
       "cache_ttl_seconds": {
         "type": "int",
@@ -3867,25 +4118,27 @@
         "hint": "0 表示跟随当前星图性能档位默认；手动填写 30–86400 可调整后台静默刷新星图快照的时间间隔（秒）。",
         "default": 0,
         "min": 0,
-        "max": 86400
+        "max": 86400,
+        "search_aliases": ["星图缓存有效期", "星图缓存", "星图刷新间隔", "缓存刷新周期"]
       },
       "background_prewarm_enabled": {
         "type": "bool",
         "description": "星图后台自动预热",
         "hint": "开启后在后台错峰预热记忆星图缓存，打开星图可瞬时呈现；关闭则仅在手动进入星图时按需构建。",
-        "default": true
+        "default": true,
+        "search_aliases": ["星图预热", "后台预热", "星图后台预热", "prewarm"]
       }
     }
   },
   "recall_gate": {
     "type": "object",
     "description": "语义召回门控",
-    "hint": "在短闲聊（20 字以内，如「嗯嗯」「哈哈」「晚安」）不需要查旧账时自动跳过重型长期记忆检索，降低回复延迟并减少无关旧事打断。开启后优先复用陪伴插件的意图汇总或共享 Laya 决策总线（无需重复配置 Laya），独立使用时自动尝试 AstrBot 决策提供商并安全降级到 0ms 本地规则。",
+    "hint": "在简短日常寒暄（20 字以内，如「嗯嗯」「哈哈」「晚安」）不需要翻旧账时自动跳过重型检索，降低回复延迟并减少无关旧事打断。开启后优先复用陪伴插件的意图理解与共享决策服务，独立使用时也会平滑降级到毫秒级本地规则。",
     "items": {
       "mode": {
         "type": "string",
-        "description": "语义召回门控模式",
-        "hint": "对 20 字以内的简短日常寒暄判断是否需要触发长期记忆重检索：auto（默认）优先零开销复用陪伴插件的 TurnIntentBundle 与共享 Laya 决策总线，未安装时自动回退到 AstrBot 决策提供商，最终安全降级到 0ms 本地规则；laya_only 仅使用共享 Laya 总线或 AstrBot 决策提供商，不可用或熔断时默认放行召回；rules_only 仅使用 0ms 本地确定性规则，不发起网络调用；off 关闭门控，所有对话按原流程检索。",
+        "description": "短寒暄智能跳检模式",
+        "hint": "控制 20 字以内的简短日常寒暄是否跳过长期记忆重检索：智能自动（默认）优先复用陪伴插件的意图理解与共享决策服务，未安装时自动尝试内置轻量判断并兜底到毫秒级本地规则；始终由语义模型判断在服务不可用时默认放行召回；仅用本机快速规则全程零网络调用；关闭则每次对话都走完整检索。",
         "default": "auto",
         "options": [
           "auto",
@@ -3894,11 +4147,12 @@
           "off"
         ],
         "labels": [
-          "智能自动：复用决策总线并安全降级（auto · 推荐）",
-          "仅用语义决策模型（laya_only）",
-          "仅用本地快速规则（rules_only）",
-          "关闭语义召回门控（off）"
-        ]
+          "智能自动（推荐）",
+          "始终由语义模型判断",
+          "仅用本机快速规则",
+          "关闭（每次都完整检索）"
+        ],
+        "search_aliases": ["召回门控", "语义门控", "语义召回门控模式", "智能自动（推荐）", "始终由语义模型判断", "仅用本机快速规则", "关闭（每次都完整检索）", "自动复用决策总线并安全降级（auto · 推荐）", "仅使用语义决策（laya_only）", "仅使用本地规则（rules_only）", "关闭语义召回门控（off）", "闲聊跳过", "短消息跳过", "寒暄跳过", "寒暄", "Laya 门控", "laya_only", "rules_only", "省 token 跳过"]
       },
       "timeout_seconds": {
         "type": "float",
@@ -3911,7 +4165,8 @@
           "min": 0.3,
           "max": 5.0,
           "step": 0.1
-        }
+        },
+        "search_aliases": ["语义召回门控超时", "门控超时", "召回门控超时", "闲聊跳过超时", "Laya 门控超时"]
       }
     }
   }

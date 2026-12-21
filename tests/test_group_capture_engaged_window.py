@@ -344,6 +344,22 @@ class EngagedWindowServiceTests(unittest.IsolatedAsyncioTestCase):
             out.append(item)
         return out
 
+    async def test_same_group_switching_persona_keeps_pre_and_tail_windows_independent(self) -> None:
+        service = self.make_service()
+        for i, (persona, directed) in enumerate((("a", False), ("b", True), ("a", False), ("a", True))):
+            ctx = self.group_ctx(message_id=f"m{i}", message_text="同一句话")
+            ctx.persona_id = persona
+            await self.observe(service, ctx, self.fake_event([At("b1")] if directed else [Plain("同一句话")]))
+        rows = self.timeline_rows(service, ctx.session_id)
+        event_owners = {r["metadata"]["message_id"]: (r["metadata"]["persona_id"], r["metadata"]["group_capture_window"])
+                        for r in rows}
+        self.assertEqual({"m0": ("a", "pre"), "m1": ("b", "engaged"), "m2": ("a", "pre"),
+                          "m3": ("a", "engaged")}, event_owners)
+        a_window = await service.store.unsummarized_timeline_window(session_id=ctx.session_id, persona_id="a")
+        self.assertEqual(3, a_window["total"])
+        b_window = await service.store.unsummarized_timeline_window(session_id=ctx.session_id, persona_id="b")
+        self.assertEqual(1, b_window["total"])
+
     async def test_silent_group_writes_zero_rows_and_stays_bounded(self) -> None:
         clock = _FakeClock(1000.0)
         service = self.make_service(clock=clock)

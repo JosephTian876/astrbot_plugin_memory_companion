@@ -217,6 +217,46 @@ class BackupManagerCoreTests(unittest.TestCase):
         self.assertFalse(Path(first["path"]).exists())
         self.assertEqual(1, len(self.manager.list_backups()["backups"]))
 
+    def test_paired_wal_snapshot_restore_tamper_and_failure(self) -> None:
+        side = self.root / "req041_scoped.db"
+        member = sqlite3.connect(side)
+        self.addCleanup(member.close)
+        member.execute("PRAGMA journal_mode=WAL")
+        member.execute("CREATE TABLE scoped_records(id TEXT PRIMARY KEY)")
+        member.execute("INSERT INTO scoped_records VALUES('one')")
+        member.commit()
+        first = self.manager.create_backup(source_db_path=self.db_path,trigger="daily_auto")
+        extra = Path(first["path"] + ".scoped")
+        self.assertTrue(extra.is_file())
+        self.assertEqual(extra.stat().st_size, first["scoped"]["size_bytes"])
+        self.assertEqual(extra.stat().st_size + Path(first["path"]).stat().st_size,first["size_bytes"])
+        self.assertTrue(self.manager.verify_backup(first["id"])["scoped_included"])
+        member.execute("INSERT INTO scoped_records VALUES('two')")
+        member.commit()
+        with patch.object(backup_mod, "_copy_scoped", side_effect=OSError("disk_full")):
+            with self.assertRaises(BackupError):
+                self.manager.create_backup(source_db_path=self.db_path)
+        self.assertEqual([first["id"]],[item["id"] for item in self.manager.list_backups()["backups"]])
+        folder = self.root / "restored"
+        self.assertEqual(0, self.manager.stage_restore(first["id"],folder)["written"])
+        self.assertFalse(folder.exists())
+        self.assertEqual(2,self.manager.stage_restore(first["id"],folder,dry_run=False)["written"])
+        self.assertTrue(self.manager.stage_restore(first["id"],folder,dry_run=False)["already_restored"])
+        check = sqlite3.connect(folder / "req041_scoped.db")
+        try:
+            self.assertEqual([("one",)], check.execute("SELECT * FROM scoped_records").fetchall())
+        finally:
+            check.close()
+        with self.assertRaises(BackupError):
+            self.manager.stage_restore(first["id"],self.root,dry_run=False)
+        extra.write_bytes(b"truncated")
+        self.assertFalse(self.manager.verify_backup(first["id"])["ok"])
+        with self.assertRaises(BackupIntegrityError):
+            self.manager.stage_restore(first["id"],self.root / "restore-bad",dry_run=False)
+        self.assertFalse((self.root / "restore-bad").exists())
+        self.manager.delete_backup(first["id"])
+        self.assertFalse(extra.exists())
+
     def test_create_backup_fails_closed_on_integrity_failure(self) -> None:
         with patch.object(
             backup_mod,

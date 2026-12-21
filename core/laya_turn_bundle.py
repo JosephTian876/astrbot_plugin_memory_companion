@@ -30,6 +30,9 @@ from .time_intent import (
 )
 
 VALID_MEMORY_RECALL_NEEDS = frozenset({"none", "light", "deep"})
+MEMORY_QUERY_FOCUS = frozenset({
+    "self_profile", "bot_current_state", "open_loop_followup", "past_episode_why", "memory_correction",
+})
 VALID_BUNDLE_TURN_TONES = frozenset(
     {
         "warm",
@@ -125,6 +128,7 @@ class SharedTurnIntentBundle:
     standalone_request: bool | None = None
     source: str = "laya_bundle"
     authoritative: bool = True
+    memory_query_focus: str = ""
 
     @property
     def is_laya_bundle(self) -> bool:
@@ -171,6 +175,8 @@ class SharedTurnIntentBundle:
             "authoritative": self.authoritative,
             "is_laya_bundle": self.is_laya_bundle,
         }
+        if self.memory_query_focus:
+            payload["memory_query_focus"] = self.memory_query_focus
         if self.intimacy_level is not None:
             payload["intimacy_level"] = self.intimacy_level
         if self.has_temporal_scope:
@@ -272,6 +278,7 @@ def _iter_bundle_candidates(
         _read_field(raw, field) is not None
         for field in (
             "memory_recall_need",
+            "memory_query_focus",
             "turn_tone",
             "emotional_tone",
             "turn_posture",
@@ -301,6 +308,7 @@ def _normalize_single_candidate(
             not candidate.has_recall_decision
             and not candidate.has_tone_or_posture
             and not candidate.has_temporal_scope
+            and not candidate.memory_query_focus
         ):
             return None
         return candidate
@@ -343,7 +351,16 @@ def _normalize_single_candidate(
         raw_focus = _read_field(candidate, "focus_query")
     temporal_focus_query = clean_text(raw_focus, 160) if isinstance(raw_focus, str) else ""
 
-    if not recall_need and not turn_tone and not turn_posture and not temporal_scope_evaluated:
+    head_list = _read_field(candidate, "evaluated_heads")
+    memory_focus = clean_text(_read_field(candidate, "memory_query_focus"), 48)
+    if not (
+        memory_focus in MEMORY_QUERY_FOCUS
+        and _read_field(candidate, "source") == "laya_bundle"
+        and (callable(getattr(candidate, "has_head", None)) or isinstance(head_list, (list, tuple, set, frozenset)))
+        and _head_is_evaluated(candidate, "memory_query_focus")
+    ):
+        memory_focus = ""
+    if not recall_need and not turn_tone and not turn_posture and not temporal_scope_evaluated and not memory_focus:
         return None
 
     raw_intimacy = _read_field(candidate, "intimacy_level")
@@ -358,6 +375,7 @@ def _normalize_single_candidate(
     raw_standalone = _read_field(candidate, "standalone_request")
     return SharedTurnIntentBundle(
         memory_recall_need=recall_need,
+        memory_query_focus=memory_focus,
         turn_tone=turn_tone,
         turn_posture=turn_posture,
         intimacy_level=intimacy,
@@ -429,7 +447,7 @@ def _head_is_evaluated(candidate: Any, head_name: str) -> bool:
         if isinstance(candidate, Mapping)
         else getattr(candidate, "evaluated_heads", None)
     )
-    if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
+    if isinstance(raw_heads, (list, tuple, set, frozenset)):
         return head_name in raw_heads
     return True
 

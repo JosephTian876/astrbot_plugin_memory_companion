@@ -158,7 +158,8 @@ class UiBackendContractTests(unittest.TestCase):
         self.assertIn('user_profile: "画像"', self.frontend_source)
 
     def test_memory_category_filter_uses_store_in_query(self) -> None:
-        store_source = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        store_paths = [ROOT / "core" / "store.py", *sorted((ROOT / "core" / "storage").glob("*.py"))]
+        store_source = "\n".join(p.read_text(encoding="utf-8") for p in store_paths if p.exists())
         self.assertIn("memory_types=memory_types", self.backend_source)
         self.assertIn("memory_types: list[str] | tuple[str, ...] | None = None", store_source)
         self.assertIn("memory_type IN ({marks})", store_source)
@@ -230,7 +231,6 @@ class UiBackendContractTests(unittest.TestCase):
 # 常量里写了这些字，证明不了运行中的端点真的按契约返回、危险操作真的被拦下。
 # 下面直接实例化 PluginPageApi，调 ui_capabilities() 与 _wrap_route() 来验行为。
 import importlib
-import inspect
 import sys
 import types
 from types import SimpleNamespace
@@ -253,16 +253,6 @@ if "quart" not in sys.modules:
 
 page_api_module = importlib.import_module("astrbot_plugin_memory_companion.page_api")
 PluginPageApi = page_api_module.PluginPageApi
-
-# 危险端点_handler 里出现任意一个标记，就认为它接了管理身份鉴权。
-ADMIN_GUARD_MARKERS = (
-    "admin_required",
-    "_require_admin",
-    "_require_dashboard_admin",
-    "_trusted_emotion_admin_context",
-    "_is_bound_dashboard_admin",
-)
-
 
 class _FakeResponse:
     """替代 quart.jsonify 的最小响应：保留 status_code，业务负载放 json。"""
@@ -401,25 +391,24 @@ class UiCapabilitiesRuntimeContractTests(unittest.IsolatedAsyncioTestCase):
             return {"scope": "private"}
         return {}
 
-    def test_dangerous_endpoints_have_admin_authentication(self) -> None:
-        """危险端点除 confirm 外还必须有管理身份鉴权；未落地前跳过而不是硬失败。"""
+    async def test_dangerous_endpoints_have_admin_authentication(self) -> None:
+        """A correct confirmation must not grant a non-admin access to any destructive route."""
         api = self._api()
-        missing: list[str] = []
-        for path, handler, _methods, _desc in api._route_specs():
-            if path not in page_api_module.UI_DANGEROUS_ENDPOINTS:
-                continue
-            try:
-                source = inspect.getsource(handler)
-            except (OSError, TypeError):
-                source = ""
-            if not any(marker in source for marker in ADMIN_GUARD_MARKERS):
-                missing.append(path)
-        if missing:
-            self.skipTest(
-                "危险端点尚未接入管理身份鉴权（等 panel/Lead 落地后这条会自动生效）："
-                + ", ".join(missing)
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        api.plugin.context = SimpleNamespace(
+            get_config=lambda: {"dashboard": {"username": "fixture-admin"}}
+        )
+        for path in sorted(page_api_module.UI_DANGEROUS_ENDPOINTS):
+            with self.subTest(path=path):
+                payload = self._confirmation_payload(path)
+                payload["confirm"], _ = api._expected_confirmation(path, payload)
+                handler = AsyncMock(return_value=_FakeResponse({"success": True}))
+                with (
+                    patch.object(page_api_module, "request", SimpleNamespace(method="POST")),
+                    patch.object(page_api_module, "jsonify", _fake_jsonify),
+                    patch.object(page_api_module, "astrbot_web_request", SimpleNamespace(username="fixture-guest")),
+                    patch.object(api, "_json", AsyncMock(return_value=payload)),
+                ):
+                    response = await api._wrap_route(path, handler)()
+                self.assertEqual(403, response.status_code)
+                self.assertEqual("admin_required", response.json["error"])
+                handler.assert_not_awaited()

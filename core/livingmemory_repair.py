@@ -20,6 +20,7 @@ Safety invariants:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
@@ -94,6 +95,33 @@ _SYNTHETIC_SESSION_PREFIXES = (
     "livingmemory:",
     "together_companion:",
 )
+
+
+def _after_claim_version(conn, row) -> str:
+    """Include every field undo restores, the original evidence and any rewritten vector hashes."""
+    digest = hashlib.sha256(json_dumps([row[k] for k in (
+        *_SNAPSHOT_COLUMNS, "id", "source_plugin", "content", "evidence", "valid_from", "valid_to",
+        "sensitivity", "salience", "durability",
+    )]).encode())
+    for embedding in conn.execute(
+        """SELECT provider_id,text_hash,updated_at,vector FROM memory_embeddings
+           WHERE memory_id=? ORDER BY provider_id""", (row["id"],),
+    ):
+        digest.update(json_dumps(list(embedding[:3])).encode())
+        digest.update(embedding["vector"] if isinstance(embedding["vector"], bytes) else str(embedding["vector"]).encode())
+    return digest.hexdigest()
+
+
+def _undo_conflicts(conn, items, expected):
+    missing, changed = max(0, expected - len(items)), 0
+    for item in items:
+        before = json_loads(item["before_json"], {})
+        current = conn.execute("SELECT * FROM memories WHERE id=?", (item["memory_id"],)).fetchone()
+        if not current:
+            missing += 1
+        elif not isinstance(before, dict) or before.get("_after_version") != _after_claim_version(conn, current):
+            changed += 1
+    return {"missing": missing, "changed": changed, "can_undo": not (missing or changed) and len(items)==expected}
 
 
 def _ensure_claim_tables_sync(conn: sqlite3.Connection) -> None:
@@ -998,8 +1026,6 @@ class LivingMemoryOrphanRepairer:
                     ]
                     if matched_embeds:
                         before_snapshot["_embedding_hashes"] = matched_embeds
-                    snapshot_inserts.append((batch_id, mid, json_dumps(before_snapshot)))
-
                     upd, diff = self._plan_claim_row(row, target, batch_id=batch_id, now=now)
                     conn.execute(
                         """
@@ -1045,6 +1071,11 @@ class LivingMemoryOrphanRepairer:
                                     (new_embed_hash, now, mid, old_embed_hash),
                                 )
                                 vectors_synced += int(emb_cur.rowcount or 0)
+                        self.store._sync_memory_person_links_in_tx_sync(refreshed)
+                    if refreshed is None:
+                        raise ValueError("待认领记录已删除。")
+                    before_snapshot["_after_version"] = _after_claim_version(conn, refreshed)
+                    snapshot_inserts.append((batch_id, mid, json_dumps(before_snapshot)))
                     claimed += 1
                     origin_kind = diff["origin_kind"]
                     before_scope = diff["before"]["scope"]
@@ -1105,18 +1136,18 @@ class LivingMemoryOrphanRepairer:
             "samples": samples,
         }
 
-    async def undo(self, batch_id: str) -> dict[str, Any]:
+    async def undo(self, batch_id: str, *, dry_run: bool = False) -> dict[str, Any]:
         """Atomically restore every memory modified by ``batch_id`` to its exact pre-claim state."""
         cleaned_batch = clean_text(batch_id, 120)
         if not cleaned_batch:
             raise ValueError("请提供要撤销的认领批次编号（batch_id）")
-        return await _run_store_sync(self.store, self._undo_sync, cleaned_batch)
+        return await _run_store_sync(self.store, self._undo_sync, cleaned_batch, dry_run)
 
     async def revert(self, batch_id: str) -> dict[str, Any]:
         """Alias of ``undo(batch_id)``."""
         return await self.undo(batch_id)
 
-    def _undo_sync(self, batch_id: str) -> dict[str, Any]:
+    def _undo_sync(self, batch_id: str, dry_run: bool = False) -> dict[str, Any]:
         now = utc_now()
         reverted = 0
         missing = 0
@@ -1126,10 +1157,6 @@ class LivingMemoryOrphanRepairer:
 
         with self.store._lock:
             conn = self.store._conn
-            was_in_tx = bool(conn.in_transaction)
-            self.store._ensure_memory_fts_sync()
-            if not was_in_tx and conn.in_transaction:
-                conn.commit()
             try:
                 batch_row = conn.execute(
                     f"SELECT * FROM {CLAIM_TABLE_BATCHES} WHERE batch_id=?",
@@ -1152,14 +1179,18 @@ class LivingMemoryOrphanRepairer:
                     f"SELECT memory_id, before_json FROM {CLAIM_TABLE_ITEMS} WHERE batch_id=?",
                     (batch_id,),
                 ).fetchall()
+                conflicts = _undo_conflicts(conn, item_rows, int(batch_row["claimed_count"]))
+                if dry_run:
+                    return {"ok": True, "batch_id": batch_id, "dry_run": True, "count": len(item_rows), **conflicts}
+                if not conflicts["can_undo"]:
+                    raise ValueError(
+                        f"有 {conflicts['changed']} 条已修改或缺少版本凭据，{conflicts['missing']} 条缺失。"
+                        "整批未撤销，已保留现有数据。"
+                    )
                 for item in item_rows:
                     mid = clean_text(item["memory_id"], 120)
                     before = json_loads(item["before_json"], {})
                     if not mid or not isinstance(before, dict):
-                        missing += 1
-                        continue
-                    existing = conn.execute("SELECT id FROM memories WHERE id=?", (mid,)).fetchone()
-                    if existing is None:
                         missing += 1
                         continue
                     params = {col: before.get(col, "") for col in _SNAPSHOT_COLUMNS}
@@ -1199,6 +1230,7 @@ class LivingMemoryOrphanRepairer:
                         self.store._upsert_memory_fts_row(refreshed)
                         if self.store._fts_enabled:
                             fts_synced += 1
+                        self.store._sync_memory_person_links_in_tx_sync(refreshed)
                     saved_embeds = before.get("_embedding_hashes")
                     if isinstance(saved_embeds, list):
                         for emb in saved_embeds:

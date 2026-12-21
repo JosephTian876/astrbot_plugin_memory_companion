@@ -463,6 +463,24 @@ class LivingMemoryBindingAndRepairTests(unittest.IsolatedAsyncioTestCase):
                 hits_cat, _ = await engine.search_with_diagnostics("团子", ctx, top_k=5)
                 self.assertTrue(any(item.memory.id == "imported_orphan_2" for item in hits_cat))
 
+                # Changed evidence must prevent the entire undo without touching siblings.
+                preview_undo = await repairer.undo(batch_id, dry_run=True)
+                self.assertTrue(preview_undo["can_undo"])
+                with store._lock:
+                    mid = "imported_orphan_2"
+                    conn = store._conn
+                    old = conn.execute("SELECT metadata FROM memories WHERE id=?", (mid,)).fetchone()[0]
+                    conn.execute("UPDATE memories SET metadata='{}' WHERE id=?", (mid,))
+                    conn.commit()
+                before_rejected = _snapshot_memories()
+                self.assertFalse((await repairer.undo(batch_id, dry_run=True))["can_undo"])
+                with self.assertRaisesRegex(ValueError, "整批未撤销"):
+                    await repairer.undo(batch_id)
+                self.assertEqual(before_rejected, _snapshot_memories())
+                with store._lock:
+                    conn.execute("UPDATE memories SET metadata=? WHERE id=?", (old,mid))
+                    conn.commit()
+
                 # 3) Undo batch_id -> exact byte-for-byte restoration!
                 undone = await repairer.undo(batch_id)
                 self.assertTrue(undone["ok"])
@@ -717,7 +735,8 @@ class LivingMemoryBindingAndRepairTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     conn.close()
                 migrator = service.migrator
-                self.assertEqual([], migrator._read_rows(empty_db, "nonexistent_table", [], 10))
+                with self.assertRaises(sqlite3.OperationalError):
+                    migrator._read_rows(empty_db, "nonexistent_table", [], 10)
                 os.unlink(empty_db)
                 self.assertFalse(empty_db.exists())
             finally:

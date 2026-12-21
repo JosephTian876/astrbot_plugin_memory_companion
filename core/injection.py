@@ -22,12 +22,9 @@ from .turn_signal import message_terms
 
 MEMORY_COMPANION_INJECTION_HEADER = "<MemoryCompanion-Context>"
 MEMORY_COMPANION_INJECTION_FOOTER = "</MemoryCompanion-Context>"
-_TOOL_SUBJECT_CJK_RE = re.compile(r"(?:插件|工具|控制台)")
-_TOOL_SUBJECT_EN_RE = re.compile(r"\b(?:plugin|tool|console)\b", re.IGNORECASE)
-_TOOL_UNAVAILABLE_CJK_RE = re.compile(r"(?:无法调用|不可用|拿不到|没法刷新)")
-_TOOL_UNAVAILABLE_EN_RE = re.compile(
-    r"\b(?:unavailable|cannot call|can't call|not available|failed to call)\b",
-    re.IGNORECASE,
+EVIDENCE_GUIDANCE = "核对发言人和同一事件，摘要时间不等于发生时间。可信度只评价记录。同名、同主题不能证明未写明的属性。证据不足且工具可用时先补查，仍不明确就说明缺口，不猜日期或细节。"
+_LEGACY_TOOL_CONFLICT_MEMORY_TYPES: frozenset[str] = frozenset(
+    {"self_action", "self_experience", "self_reflection", "conversation_summary"}
 )
 
 
@@ -317,7 +314,7 @@ class InjectionComposer:
         lines.extend(
             [
                 "当前消息优先；冲突时以当前消息和用户纠正为准。明确记录可引用，推测和低置信内容要保留不确定感。",
-                "回忆日期、原话或上次经历时，核对同一事件；摘要时间不等于发生时间。无关候选不算依据，证据不足且工具可用时先补查。仍不明确就说明缺口，不用‘好像/大概’补猜日期、月份或属性。",
+                EVIDENCE_GUIDANCE,
                 "同一窗口的近期原始事实高于旧摘要；如果准备询问一个状态，先看看它是否已经被回答。若记录显示 Bot 已针对某条消息回应，优先自然承认刚才没接住，避免再说‘没看到’。",
                 "严格保留私聊、群聊和 Bot 自我时间线边界，不泄露其它窗口内容；recent_cross_window_context 仅在当前消息语义上自然延续时使用，若当前消息已换题则忽略，群聊不得扩散私聊细节或第三方隐私。",
                 "标记为 acl_allowed 的私聊长期记忆仅代表权限拓扑放行候选，不代表必须主动提及；仅在当前发言直接询问或自然承接本人事实时使用，不扩展未注入内容。",
@@ -493,7 +490,7 @@ class InjectionComposer:
             lines.extend(
                 [
                     "当前消息优先；冲突时以当前消息和用户纠正为准。明确记录可引用，推测和低置信内容要保留不确定感。",
-                    "回忆日期、原话或上次经历时，核对同一事件；摘要时间不等于发生时间。无关候选不算依据，证据不足且工具可用时先补查。仍不明确就说明缺口，不用‘好像/大概’补猜日期、月份或属性。",
+                    EVIDENCE_GUIDANCE,
                     "同一窗口的近期原始事实高于旧摘要；如果准备询问一个状态，先看看它是否已经被回答。若记录显示 Bot 已针对某条消息回应，优先自然承认刚才没接住，避免再说‘没看到’。",
                     *cross_window_rules,
                     "“你又忘了/我早说过”等共同历史措辞只限有明确记录；群聊多人摘要中的安排只归属点名成员。",
@@ -1159,6 +1156,9 @@ class InjectionComposer:
                 time_label = self._safe_text(coarse_time, 24)
         source_label = self._safe_text(self._source_label(memory), 100)
         usage = self._expression_usage(item) if not compact else f"表达：{self._expression_label(item)}"
+        # A shared-topic lead is intentionally weaker than an answer. Keep
+        # provenance and confidence, but do not repeat internal routing labels.
+        related = self._expression_value(item) == "related"
         parts = [
             f"内容：{detail}",
             f"时间：{time_label}",
@@ -1168,7 +1168,7 @@ class InjectionComposer:
             parts.extend(
                 [
                     self._compact_ownership_hint(memory),
-                    f"分槽：{self._safe_text(slot_name, 60)}",
+                    "" if related else f"分槽：{self._safe_text(slot_name, 60)}",
                     usage,
                 ]
             )
@@ -1176,8 +1176,8 @@ class InjectionComposer:
             parts.extend(
                 [
                     self._ownership_hint(memory),
-                    f"分槽：{self._safe_text(slot_name, 60)}",
-                    f"类型：{self._safe_text(memory.memory_type, 60)}",
+                    "" if related else f"分槽：{self._safe_text(slot_name, 60)}",
+                    "" if related else f"类型：{self._safe_text(memory.memory_type, 60)}",
                     f"可信度：{self._confidence_label(memory.confidence)}",
                     self._safe_text(self._persona_hint(metadata), 220),
                     self._safe_text(self._dynamics_hint(metadata), 220),
@@ -1548,7 +1548,14 @@ class InjectionComposer:
         memory: Any,
         offered_tools: set[str],
     ) -> list[str] | None:
-        """Return matched active tool names (or [] for generic conflict) if memory claims tool unavailability."""
+        """Return matched active tool names (or [] for generic conflict) if memory claims tool unavailability.
+
+        Strictly driven by structured conflict metadata (``affected_tools``,
+        ``transient_tool_failure``, ``tool_availability_claim``) from the
+        summarizer or Health Clinic offline probe (zero keyword regexes and
+        never blindly suppresses ordinary memories that happen to mention a
+        tool word like ``schedule`` / ``weather`` / ``poke``).
+        """
         if not offered_tools:
             return None
         meta = cls._metadata_dict(memory)
@@ -1575,31 +1582,6 @@ class InjectionComposer:
             return None
         if meta.get("transient_tool_failure") is True or meta.get("tool_availability_claim") is True:
             return []
-        # Positive tool_memory usage guides are exempt from heuristic text matching.
-        memory_type = clean_text(getattr(memory, "memory_type", ""), 60).lower()
-        if memory_type == "tool_memory":
-            return None
-        content = clean_text(getattr(memory, "content", ""), 800)
-        canonical = clean_text(meta.get("canonical_summary"), 800)
-        combined = f"{content}\n{canonical}".strip() if canonical and canonical != content else content
-        if not combined:
-            return None
-        has_unavail = bool(
-            _TOOL_UNAVAILABLE_CJK_RE.search(combined) or _TOOL_UNAVAILABLE_EN_RE.search(combined)
-        )
-        if not has_unavail:
-            return None
-        combined_lower = combined.lower()
-        matched_names: list[str] = []
-        for low_name, orig_name in offered_lower_map.items():
-            if len(low_name) >= 4 and re.search(
-                rf"(?<![a-z0-9_]){re.escape(low_name)}(?![a-z0-9_])", combined_lower
-            ):
-                matched_names.append(orig_name)
-        if matched_names:
-            return sorted(dict.fromkeys(matched_names))[:4]
-        if _TOOL_SUBJECT_CJK_RE.search(combined) or _TOOL_SUBJECT_EN_RE.search(combined):
-            return []
         return None
 
     @staticmethod
@@ -1616,10 +1598,85 @@ class InjectionComposer:
         return {}
 
     @staticmethod
+    def shared_topic_ids(items: list[SearchResult], query: str) -> set[str]:
+        """Identify records whose only common match is one partial query phrase."""
+        if len(items) < 2 or not query:
+            return set()
+        texts: dict[str, str] = {}
+        for item in items:
+            memory = getattr(item, "memory", None)
+            if not memory or not memory.id:
+                continue
+            metadata = InjectionComposer._metadata_dict(memory)
+            sources = [memory.content, memory.evidence, metadata.get("canonical_summary")]
+            facts = metadata.get("key_facts")
+            if isinstance(facts, list):
+                sources.extend(fact for fact in facts if isinstance(fact, str))
+            texts[memory.id] = "\n".join(value for value in sources if isinstance(value, str))
+        return InjectionComposer.topic_only_ids(query, texts, before_reply=True)
+
+    @staticmethod
+    def topic_only_ids(query: str, texts: dict[str, str], *, before_reply: bool = False) -> set[str]:
+        """Find same-topic records lacking distinct evidence for this turn."""
+        if len(texts) < 2 or not query:
+            return set()
+        query = clean_text(query, 800).lower()
+        spans = {
+            term: range(start, start + len(term))
+            for term in message_terms(query, limit=80)
+            if (start := query.find(term)) >= 0
+        }
+        if not spans:
+            return set()
+        matches: dict[str, set[int]] = {}
+        shared: set[int] = set()
+        seen: set[int] = set()
+        for key, source in texts.items():
+            text = source.lower()
+            positions = {index for term, span in spans.items() if term in text for index in span}
+            if positions:
+                shared.update(positions & seen)
+                seen.update(positions)
+                matches[key] = positions
+        if before_reply and matches:
+            shared = set.intersection(*matches.values())
+        if len(shared) < 2:
+            return set()
+
+        # Count matched characters once. A single boundary overlap or one isolated
+        # bigram in a much longer unmatched phrase is weak evidence for attribution.
+        residual = sum(char.isalnum() and i not in shared for i, char in enumerate(query))
+        if not residual:
+            return set()
+        topic_only = set()
+        for key, positions in matches.items():
+            unique = positions - shared
+            if len(unique) < 2:
+                topic_only.add(key)
+            elif len(unique) == 2 and residual > 3 * len(unique):
+                start, end = min(unique), max(unique) + 1
+                term = query[start:end]
+                # Do not let a stray interior bigram stand in for an unknown
+                # attribute. Keep cues that begin or end a clause in either text.
+                if (
+                    start - 1 not in shared and end not in shared
+                    and re.search(r"\w" + re.escape(term) + r"\w", query)
+                    and re.search(r"\w" + re.escape(term) + r"\w", texts[key].lower())
+                ):
+                    topic_only.add(key)
+        if before_reply:
+            # A question may be broad or paraphrased. Preserve ambiguous possibilities
+            # until the confirmed response supplies the fact actually used.
+            if len(topic_only) < len(matches) or max(shared) - min(shared) + 1 != len(shared):
+                return set()
+        return topic_only
+
+    @staticmethod
     def _expression_label(item: SearchResult) -> str:
         value = InjectionComposer._expression_value(item)
         labels = {
             "mention": "明说",
+            "related": "仅证所写",
             "candidate": "条件候选",
             "tone": "语气底色",
             "uncertain": "谨慎不确定",
@@ -1635,6 +1692,8 @@ class InjectionComposer:
             return "除非用户明确问起，否则不要主动提"
         if policy == "tone_only":
             return "只影响语气，禁止复述"
+        if value == "related":
+            return "同题线索，只能依据写明的内容"
         if value == "candidate":
             if policy == "avoid_unless_asked":
                 return "仅当当前发言者的核心意图明确问起其本人相关事实时使用，否则忽略"

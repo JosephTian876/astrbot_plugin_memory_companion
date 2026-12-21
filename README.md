@@ -208,7 +208,7 @@
 - Token 可观测：独立记录阶段总结、重排、向量和维护整理的模型消耗；区分 Provider 已确认 Token、插件估算 Token 与失败调用，并可供陪伴插件 Token 页只读展示。
 - 运行预设：提供轻量、标准、陪伴三种一键配置，保留已有 Provider 选择。
 - 运维诊断：统一展示检索路径、缓存命中率、模型 Token、平均耗时和已知记忆插件共存风险。
-- 可移植数据：UTF-8 JSONL 导出和恢复记忆、身份、关系、时间线与 ACL，导入前自动备份。
+- 可移植数据使用 UTF-8 JSONL，包含记忆、身份、分量、关系、时间线和访问规则。大档案分卷保存，请把清单和同名的所有分卷放在同一目录，预览与导入时选择清单。导入前会验证整套文件并备份。旧格式缺少归属与有效期的记忆将保留待审。完整恢复图谱与向量请使用数据库快照。
 - 历史聊天导入：可通过 NapCat/aiocqhttp 直接读取指定 QQ 与时段，也可上传 TXT/LOG/Markdown 或 QQChatExporter JSON；人工确认用户与 Bot 后，按绝对时间分段提炼长期记忆、重要事件、日摘要、稳定事实和关系候选。
 
 - 主链记忆注入：在 LLM 请求前临时注入结构化记忆包。
@@ -459,7 +459,10 @@ internal       内部记录
 | `/mcomp clear_scope group <群号> [清空]` | 预览或清空某个群的记忆 |
 | `/mcomp clear_scope private <QQ> [清空]` | 预览或清空某个私聊用户的记忆 |
 | `/mcomp clear_scope group_member <群号> <QQ> [清空]` | 预览或清空某个群里某个人的相关记忆 |
-| `/mcomp timeline [数量]` | 查看最近时间线 |
+| `/mcomp timeline [数量]` | 查看本窗口本人近期消息与事件编号 |
+| `/mcomp share <群号> <事件编号>` | 在本人私聊中预览准备分享的单条片段与目标群 |
+| `/mcomp share confirm <确认码>` | 仅在本人私聊中确认。预览后两分钟内，由本人在目标群邀请继续私聊话题时使用一次，受窗口权限与近期时限约束 |
+| `/mcomp share cancel` | 在私聊取消尚未使用的分享，重启后预览和授权也会失效 |
 | `/mcomp relations [数量] [entity_id]` | 查看关系边 |
 | `/mcomp threads list` | 查看跨窗口线程 |
 | `/mcomp threads close <thread_id>` | 关闭跨窗口线程 |
@@ -697,7 +700,8 @@ SQLite 把「库文件不存在、目录不可写、被别的进程占用、文�
 
 - 面板返回 503 并显示中文原因与路径，记忆**不会被删除**；`/stats` 的 `wal.last_recovery_failure` 和「运维诊断」的警告里保留原因码（如 `database_directory_not_writable`、`database_file_missing`、`database_schema_missing`）。
 - 先检查数据目录 `data/plugin_data/astrbot_plugin_memory_companion/` 是否存在且可写，`memory_companion.db` 是否被同步盘、杀毒软件或备份任务占用；让这些工具排除该目录后再重试。
-- 库文件丢失时不要新建空文件：从备份恢复 `memory_companion.db` 再重启插件，插件不会用空库替换现有记忆。
+- 库文件丢失时先暂停写入，保全现存文件和 SQLite 的写入日志。管理面板的备份列表会显示每份快照包含哪些库。新快照会将同目录的 `req041_scoped.db` 保存为主备份文件名后加 `.scoped` 的配套文件，请连同 `manifest.json` 一并保管。仅含主库的旧快照不能还原隔离副库。
+- 在插件目录运行 `python scripts/stage_backup_restore.py --backups 备份目录 --id 主备份文件名 --destination 新目录` 可预检文件和校验值。加 `--apply` 后只还原到独立的新目录。两库均可读、账号和角色归属核对无误、待发内容已核验后，再安排停机切换，避免覆盖备份之后的新消息。
 
 ### 为什么没有注入记忆？
 

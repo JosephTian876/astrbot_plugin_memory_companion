@@ -336,6 +336,7 @@ class ResetCommandFilterAndWindowIsolationTests(unittest.IsolatedAsyncioTestCase
         self.assertTrue(event_looks_like_command(help_event, help_event.message_str))
         await service.handle_group_message(ordinary)
         await service.handle_group_message(help_event)
+        await service.flush_observation_queues()
 
         receipt = await service.capture.incoming(ordinary)
         self.assertEqual("committed", receipt["status"])
@@ -410,6 +411,7 @@ class ResetCommandFilterAndWindowIsolationTests(unittest.IsolatedAsyncioTestCase
             )
             await service.handle_group_message(grp_ev)
 
+        await service.flush_observation_queues()
         priv_rows = await service.store.recent_timeline(limit=20, scope="private", session_id=session_id)
         grp_rows = await service.store.recent_timeline(limit=20, scope="group", session_id=group_session_id)
         self.assertEqual([], priv_rows)
@@ -428,6 +430,7 @@ class ResetCommandFilterAndWindowIsolationTests(unittest.IsolatedAsyncioTestCase
             )
             await service.handle_group_message(prose_ev)
 
+        await service.flush_observation_queues()
         captured_rows = await service.store.recent_timeline(limit=20, scope="private", session_id=session_id)
         captured_texts = {row["content"] for row in captured_rows}
         self.assertIn("我想 reset 一下心态", captured_texts)

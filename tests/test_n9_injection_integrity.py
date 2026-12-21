@@ -290,6 +290,31 @@ class N9InjectionIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(undirected.suppress_long_memory)
         self.assertFalse(directed.suppress_long_memory)
 
+    def test_named_activity_round_and_clothing_location_keep_their_subject(self) -> None:
+        service = self.make_service()
+        query = "山谷读书社上一轮选了哪本书？"
+        ctx = self.private_context(message_text=query)
+        decision = service._memory_route_decision(ctx, analyze_turn_signal(query), parse_time_intent(query))
+        self.assertFalse(decision.suppress_long_memory)
+        bundle = {
+            "source": "laya_bundle", "turn_posture": "followup", "context_dependent": True,
+            "evaluated_heads": ["turn_posture", "memory_recall_need", "memory_query_focus"],
+            "memory_recall_need": "light",
+        }
+        followup = analyze_turn_signal(query, laya_turn_bundle=bundle)
+        decision = service._memory_route_decision(ctx, followup, parse_time_intent(query))
+        self.assertTrue(decision.suppress_long_memory)
+        ctx.laya_memory_query_focus = "past_episode_why"
+        bundle.update(memory_recall_need="deep", memory_query_focus=ctx.laya_memory_query_focus)
+        focused = analyze_turn_signal(query, laya_turn_bundle=bundle)
+        decision = service._memory_route_decision(ctx, focused, parse_time_intent(query))
+        self.assertFalse(decision.suppress_long_memory)
+
+        self.assertFalse(service._current_state_query_anchors("借来的外套放在哪里？"))
+        self.assertFalse(service._current_state_query_anchors("酒店的早餐券去哪里领？"))
+        self.assertTrue(service._current_state_query_anchors("你今天穿的外套是什么颜色？"))
+        self.assertTrue(service._current_state_query_anchors("你吃早餐了吗？"))
+
     async def test_pure_recent_context_followups_still_suppress_long_term_retrieval(self) -> None:
         service = self.make_service()
         seeded = self.scar_memory("long-term-should-skip", {"scar_weight": 0.2})
@@ -299,6 +324,8 @@ class N9InjectionIntegrityTests(unittest.IsolatedAsyncioTestCase):
         recent_queries = (
             "刚才我们聊了什么",
             "刚刚上一轮说了啥",
+            "上一轮你提到谁了？",
+            "我们上一轮说了什么？",
             "刚才我说了什么",
             "刚刚聊到哪了",
         )

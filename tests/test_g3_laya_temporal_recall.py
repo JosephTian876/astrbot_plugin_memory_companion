@@ -332,6 +332,12 @@ class G3ZeroVocabLayaTemporalRecallTests(unittest.IsolatedAsyncioTestCase):
             memory_type="conversation_summary",
         )
         await service.store.insert_memory(m_lunch)
+        await service.store.insert_memory(self.make_memory(
+            "mem-unrelated-coat",
+            "今天穿的外套是浅绿色。",
+            datetime(2026, 12, 7, 12, 25, tzinfo=TZ_SHANGHAI),
+            memory_type="conversation_summary",
+        ))
 
         with patch("astrbot_plugin_memory_companion.core.time_intent._now", return_value=NOW_AFTERNOON), patch(
             "astrbot_plugin_memory_companion.core.time_intent.local_tz", return_value=TZ_SHANGHAI
@@ -341,10 +347,57 @@ class G3ZeroVocabLayaTemporalRecallTests(unittest.IsolatedAsyncioTestCase):
             await service.inject_memories(ctx, req, event=_laya_event("today_noon"))
 
         self.assertIn("mem-lunch", req.memory_companion_injection_state["injected_memory_ids"])
+        self.assertNotIn("mem-unrelated-coat", req.memory_companion_injection_state["injected_memory_ids"])
 
     # ------------------------------------------------------------------
     # T5: recent_moments via Laya bypasses recent_context suppression
     # ------------------------------------------------------------------
+    async def test_recent_turn_skips_remote_lookup_and_omits_only_current_message(self) -> None:
+        from unittest.mock import AsyncMock
+        service = self.make_service({"recall_gate": {"mode": "auto"}})
+        ctx = self.private_ctx("刚才聊到哪了")
+        ctx.message_id = "m2"
+        for mid in ("m1", "m2"):
+            await service.store.add_timeline_event(
+                event_type="user_message", session_id=ctx.session_id, scope=ctx.scope,
+                subject_id=ctx.user_id, object_id=ctx.bot_id, content="刚才聊到哪了",
+                occurred_at=_iso_utc(datetime(2026, 12, 7, 15, 5, tzinfo=TZ_SHANGHAI)),
+                metadata={"owner_bot_id": ctx.bot_id, "platform": "qq", "message_id": mid},
+            )
+        service.search_context_slots = AsyncMock(return_value=([], [], {}))
+        req = SimpleNamespace(prompt=ctx.message_text, contexts=[], extra_user_content_parts=[])
+        with patch("astrbot_plugin_memory_companion.core.time_intent._now", return_value=NOW_AFTERNOON):
+            await service.inject_memories(ctx, req, event=_laya_event("recent_moments", recall_need="none"))
+        service.search_context_slots.assert_not_awaited()
+        ids = req.memory_companion_injection_state["injected_memory_ids"]
+        self.assertEqual(1, len([mid for mid in ids if mid.startswith("timeline_")]))
+
+    async def test_real_reaction_signal_does_not_request_a_time_classifier(self) -> None:
+        from unittest.mock import AsyncMock
+        service = self.make_service()
+        ctx = self.private_ctx("哈哈哈")
+        req = SimpleNamespace(prompt=ctx.message_text, contexts=[], extra_user_content_parts=[])
+        service._resolve_turn_time_intent = AsyncMock(return_value=TimeIntent())
+        await service.inject_memories(ctx, req, event=_laya_event("none", recall_need="none"))
+        service._resolve_turn_time_intent.assert_not_awaited()
+        ctx.message_text = "那个呢？"
+        await service.inject_memories(ctx, req, event=_laya_event("none", recall_need="light"))
+        service._resolve_turn_time_intent.assert_awaited_once()
+
+    def test_state_validity_and_point_events_have_distinct_windows(self):
+        engine = RetrievalEngine(None, None)
+        old = self.make_memory("m", "旧偏好", datetime(2026, 10, 1, tzinfo=TZ_SHANGHAI),
+                               valid_from="2026-10-01T00:00:00Z", valid_to="2026-12-31T00:00:00Z")
+        intent = TimeIntent(active=True, start_at="2026-12-07T00:00:00Z", end_at="2026-12-08T00:00:00Z")
+        self.assertFalse(engine._memory_overlaps_time_window(old, intent))
+        intent.purpose = "state"
+        self.assertTrue(engine._memory_overlaps_time_window(old, intent))
+        intent.purpose = "event"
+        old.metadata = {"time_range_start": "2026-12-06T23:59:58Z"}
+        self.assertFalse(engine._memory_overlaps_time_window(old, intent))
+        old.metadata["time_range_end"] = "2026-12-07T01:00:00Z"
+        self.assertTrue(engine._memory_overlaps_time_window(old, intent))
+
     async def test_t05_recent_moments_via_laya_recalls_fresh_timeline(self) -> None:
         service = self.make_service()
         await service.store.add_timeline_event(

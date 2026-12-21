@@ -177,6 +177,36 @@ class SummarizerReferenceIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(MemorySummarizer.fact_supported_by_rows("小王喜欢香菜。", negative_rows))
         self.assertFalse(MemorySummarizer.fact_supported_by_rows("小王不喜欢香菜。", positive_rows))
 
+    def test_short_references_round_trip_without_changing_actors_or_quotes(self):
+        from astrbot_plugin_memory_companion.core.summary_evidence import event_aliases, restore_event_refs
+        count = restored = 0
+        for start in range(0, 913, 40):
+            rows = [{"id": f"tl_{i:016x}"} for i in range(start, min(start + 40, 913))]
+            aliases = event_aliases(rows)
+            self.assertEqual(len(rows), len(set(aliases.values())))
+            self.assertTrue(all(len(a) <= 3 for a in aliases.values()))
+            count += len(rows)
+            for original, alias in aliases.items():
+                payload = {"summary_refs": [alias], "key_facts": [{"evidence": [{"ref": alias, "quote": alias}]}],
+                           "subject": alias, "memory_id": alias}
+                checked = restore_event_refs(payload, aliases)
+                self.assertEqual([original], checked["summary_refs"])
+                self.assertEqual({"ref": original, "quote": alias}, checked["key_facts"][0]["evidence"][0])
+                self.assertEqual(alias, checked["subject"])
+                self.assertEqual(alias, checked["memory_id"])
+                restored += 2
+                if int(original[3:], 16) < 64:
+                    self.assertEqual(original, restore_event_refs({"event_id": alias}, aliases)["event_id"])
+                    restored += 1
+        self.assertEqual((913, 1890), (count, restored))
+
+    def test_separate_days_and_long_breaks_keep_every_source_in_order(self):
+        rows = [{"id": f"r{i}", "occurred_at": stamp} for i, stamp in enumerate((
+            "2026-09-08T23:55:00+08:00", "2026-09-08T16:05:00Z", "2026-09-09T01:00:00+08:00",
+            "2026-09-09T05:00:00+08:00", "2026-09-20T11:00:00+08:00",
+        ))]
+        self.assertEqual([["r0"], ["r1", "r2"], ["r3"], ["r4"]], MemorySummarizer.event_segments(rows))
+
     def test_unsupported_fact_is_dropped_without_failing_the_summary(self) -> None:
         summarizer = MemorySummarizer()
         normalized = summarizer._normalize_payload(
@@ -201,8 +231,10 @@ class SummarizerReferenceIntegrityTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(["小王喝了无糖拿铁"], normalized["key_facts"])
         self.assertEqual([], normalized["_validation_errors"])
-        self.assertEqual("low", summarizer.summary_quality(normalized))
-        self.assertIn("已剔除", normalized["_quality_warnings"][0])
+        self.assertEqual("normal", summarizer.summary_quality(normalized))
+        self.assertEqual([], normalized["_quality_warnings"])
+        self.assertEqual("facts_removed", normalized["_cleanup_notices"][0]["code"])
+        self.assertIn("已剔除", normalized["_validation_warnings"][0])
 
     async def test_summary_refs_are_normalized_like_key_fact_refs(self) -> None:
         """§6.8-4: summary_refs must be normalized with the same helper as key_facts refs.

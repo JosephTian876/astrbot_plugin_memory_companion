@@ -155,3 +155,29 @@ async def test_enable_source_query_v2_exposes_range_batch_consistently(service, 
     _, diag_on = diagnose_source_query_parameters({"action": "bad"}, range_batch_enabled=True)
     assert "range_batch" not in diag_off
     assert "range_batch" in diag_on
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unbound", "disabled", "denied"])
+async def test_reused_native_projection_loses_stale_batch_capability(service, ctx, reason):
+    opts = service.config.raw.setdefault("memory_tools", {})
+    opts.update(enable_source_query_v2=True, enable_query_notes=False)
+    tools, _ = _build_sources_toolset()
+    req = SimpleNamespace(func_tool=tools, system_prompt="")
+    service._apply_static_recall_contract(req, ctx, event=SimpleNamespace())
+    original = req.func_tool.get_tool("memory_companion_sources")
+    assert "range_batch" in original.description
+    if reason == "unbound":
+        original.handler = lambda event, action="": None
+    elif reason == "disabled":
+        opts["enable_source_query_v2"] = False
+    else:
+        opts["enable_reconstruction_tool"] = False
+    event = SimpleNamespace()
+    service._apply_static_recall_contract(req, ctx, event=event)
+    updated = req.func_tool.get_tool("memory_companion_sources")
+    assert "range_batch" not in updated.description
+    assert "range_batch" not in updated.parameters["properties"]["action"]["enum"]
+    assert "range_batch" not in req.system_prompt
+    assert not source_range_batch_offered(service, ctx, event)
+    assert "range_batch" in original.parameters["properties"]["action"]["enum"]

@@ -89,6 +89,7 @@ def member_predicate(member, persona, reader):
             AND NOT EXISTS (SELECT 1 FROM json_each({refs}) ref
                 LEFT JOIN timeline t ON t.id=ref.value
                 WHERE ref.type!='text' OR t.id IS NULL OR t.scope!='private' OR t.session_id!=m.session_id
+                OR t.checkpoint_discarded_at!='' OR t.bot_id NOT IN ('',?)
                 OR COALESCE(json_extract({tm},'$.owner_bot_id'),'')!=?
                 OR COALESCE(json_extract({tm},'$.bot_id'),?) NOT IN ('', ?)
                 OR COALESCE(json_extract({tm},'$.persona_id'),'')!=?
@@ -96,7 +97,7 @@ def member_predicate(member, persona, reader):
                 OR t.event_type NOT IN ('user_message','bot_response')
                 OR NOT ((t.event_type='user_message' AND t.subject_id=? AND t.object_id=?)
                     OR (t.event_type='bot_response' AND t.subject_id=? AND t.object_id=?))) )"""
-        args.extend([owner, persona, owner, owner, owner, persona, peer, peer, owner, peer])
+        args.extend([owner, persona, owner, owner, owner, owner, persona, peer, peer, owner, peer])
         direct = f"({direct} OR {proof})"
     clause = f"""({route_match}
         AND NOT EXISTS (SELECT 1 FROM memory_acl_rules acl WHERE acl.enabled=1

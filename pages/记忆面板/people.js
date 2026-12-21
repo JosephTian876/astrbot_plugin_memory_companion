@@ -515,9 +515,12 @@ function applyCustomCss(rawCss) {
 
 async function loadPreferences() {
   try {
+    const boot = getThemeBoot();
+    const initialTheme = boot?.readTheme?.();
+    const initialPalette = boot?.readPalette?.();
     const prefs = await request("GET", "ui-preferences");
     if (!prefs || typeof prefs !== "object") return;
-    if (typeof prefs.palette === "string") {
+    if (typeof prefs.palette === "string" && initialPalette === boot?.readPalette?.()) {
       applyPalette(prefs.palette);
     }
     if (typeof prefs.density === "string") {
@@ -532,12 +535,11 @@ async function loadPreferences() {
     if (typeof prefs.readiness_bar_dismissed === "boolean") {
       state.readinessBarDismissed = prefs.readiness_bar_dismissed;
     }
-    if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
+    if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false &&
+        !state.manualThemeToggled && initialTheme === boot?.readTheme?.()) {
       const want = prefs.dark_mode ? "dark" : "light";
       state.explicitTheme = want;
-      if (!state.manualThemeToggled) {
-        applyTheme(want, { persist: false, syncStorage: true });
-      }
+      applyTheme(want, { persist: false, syncStorage: true });
     }
   } catch (_) {}
 }
@@ -740,7 +742,7 @@ async function secureWriteBody(path, body, forceRefresh) {
   const payload = Object.assign({}, body || {});
   const token = await ensureCsrfToken(Boolean(forceRefresh));
   if (token) payload.csrf_token = token;
-  if (WRITE_CONFIRM_ROUTES.has(route)) {
+  if (WRITE_CONFIRM_ROUTES.has(route) && !(route === "person/erase" && payload.impact_version && payload.confirm)) {
     const nonce = await requestNonce(route, payload, token, forceRefresh);
     if (csrfTokenCache.token) payload.csrf_token = csrfTokenCache.token;
     if (nonce) payload.confirm = nonce;
@@ -968,11 +970,7 @@ function personCardHtml(item) {
     (Array.isArray(item.platforms) ? item.platforms.length : 0) > 1 ||
     (Array.isArray(item.bot_ids) ? item.bot_ids.length : 0) > 1;
   const platform = spansRows ? "" : item.platform || "";
-  const botId = spansRows
-    ? ""
-    : state.botId === BOT_FILTER_EMPTY && !item.bot_id
-      ? BOT_FILTER_EMPTY
-      : item.bot_id || "";
+  const botId = isBotFiltered() ? state.botId : spansRows ? "" : item.bot_id || "";
   const cardAtlasUrl = atlasPersonHref(item.user_id, botId);
   return `<div class="card" role="button" tabindex="0" data-user="${esc(item.user_id)}" data-platform="${esc(platform)}" data-bot="${esc(botId)}">
     <div class="card-head">
@@ -1437,13 +1435,20 @@ function renderGrid() {
 }
 
 let drawerRequestSeq = 0;
+let drawerOpener = null;
 
 function closeDrawer() {
+  const owner = state.selected?.user_id;
   drawerRequestSeq += 1;
   drawer.hidden = true;
   scrim.hidden = true;
   state.selected = null;
   state.selectedScope = { platform: "", bot_id: "" };
+  if (drawerOpener) {
+    const fallback = Array.from(grid.querySelectorAll(".card")).find((card) => card.dataset.user === owner);
+    (drawerOpener.isConnected ? drawerOpener : fallback || search)?.focus?.({ preventScroll: true });
+    drawerOpener = null;
+  }
 }
 
 async function openPerson(userId, platform, botId, options) {
@@ -1451,13 +1456,15 @@ async function openPerson(userId, platform, botId, options) {
   const nextPlatform = platform || "";
   const nextBotId = botId || "";
   const prevScope = state.selectedScope || {};
+  const nextKey = opts.key || "";
   const sameOpenPerson =
+    (prevScope.key || "") === nextKey &&
     !drawer.hidden &&
     state.selected &&
     String(state.selected.user_id || "") === String(userId || "") &&
     (prevScope.platform || "") === nextPlatform &&
     (prevScope.bot_id || "") === nextBotId;
-  const silent = Boolean(opts.silent) || sameOpenPerson;
+  const silent = Boolean(sameOpenPerson);
   const preserveScroll = Boolean(opts.preserveScroll || silent);
   const prevScrollTop = preserveScroll ? (drawer.scrollTop || 0) : 0;
   const activeEl = silent && typeof document !== "undefined" ? document.activeElement : null;
@@ -1470,6 +1477,7 @@ async function openPerson(userId, platform, botId, options) {
 
   const reqSeq = drawerRequestSeq + 1;
   drawerRequestSeq = reqSeq;
+  if (drawer.hidden) drawerOpener = document.activeElement;
   drawer.hidden = false;
   scrim.hidden = false;
   if (!silent) {
@@ -1477,14 +1485,19 @@ async function openPerson(userId, platform, botId, options) {
     drawerBody.innerHTML = `<p class="loading">正在翻开她的记忆…</p>`;
     drawer.scrollTop = 0;
   }
-  // 记住这次是从哪个范围点开的：合并卡点开时是空的，表示「这个人」，
-  // 后续改分量、擦除都该按人算，而不是按详情回填的某个平台。
-  state.selectedScope = { platform: nextPlatform, bot_id: nextBotId };
+  if (!sameOpenPerson) state.selected = null;
+  const origin = { platform: nextPlatform, bot_id: nextBotId, key: nextKey };
   try {
-    const data = await request("GET", "person", { user_id: userId, platform: nextPlatform, bot_id: nextBotId });
+    const data = await request("GET", "person", {
+      user_id: userId, platform: nextPlatform, bot_id: nextBotId, scope_key: nextKey,
+      limit: opts.limit || 80,
+    });
     if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
     state.selected = data;
+    state.selectedScope = origin;
     renderDrawer(data);
+    if (!silent) (el("personScopeSelect") || el("close"))?.focus?.({ preventScroll: true });
+    if (opts.draft && opts.draftKey === data.selected_scope?.key) restorePersonDraft(opts.draft);
     if (silent && prevEraseDraft) {
       const nextErase = el("eraseConfirmInput");
       if (nextErase) nextErase.value = prevEraseDraft;
@@ -1509,8 +1522,33 @@ async function openPerson(userId, platform, botId, options) {
 }
 
 function personScope() {
-  const scope = state.selectedScope || {};
-  return { platform: scope.platform || "", bot_id: scope.bot_id || "" };
+  const target = state.selected?.selected_scope;
+  if (!target) return state.selectedScope || {};
+  return {
+    platform: target.platform, bot_id: target.bot_id || BOT_FILTER_EMPTY,
+    scope_key: target.key, revision: state.selected.revision,
+  };
+}
+
+function scopeTitle(target) {
+  return [
+    target.platform || "未标注平台", target.bot_id ? `机器人 ${target.bot_id}` : "未归属历史",
+    target.persona_id ? `角色 ${target.persona_id}` : "未标注角色",
+    target.scope === "group" ? `群 ${target.group_id || "未标注"}` : target.scope === "private" ? "私聊" : "旧记录",
+  ].join(" · ");
+}
+
+function scopeSelector(data) {
+  const targets = data.targets || [];
+  const active = data.selected_scope;
+  if (!targets.length) return '<p class="tip">无法确认账号范围，当前仅供查看。</p>';
+  if (targets.length === 1) return `<p class="scope-active">${esc(scopeTitle(targets[0]))}</p>`;
+  const choices = targets.map((t) => `<option value="${esc(t.key)}"${active?.key === t.key ? " selected" : ""}>${esc(scopeTitle(t))}</option>`);
+  return `<div class="scope-picker">
+    <label for="personScopeSelect">查看与编辑范围</label>
+    <select id="personScopeSelect"><option value="">全部来源 · 仅查看</option>${choices.join("")}</select>
+    ${active ? `<p class="tip scope-name">${esc(scopeTitle(active))}</p>` : '<p class="tip">这是合并概览。选定具体账号和角色后才可修改。</p>'}
+  </div>`;
 }
 
 function weightText(weight) {
@@ -1584,14 +1622,15 @@ function drawerMemoryItemHtml(item) {
         : ""
     }`
     : `<div class="text">${esc(item.content)}</div>`;
-  const forgetTitle = sharedGroup
-    ? "仅解除此人与该群聊记录的关联，不影响群里其他人"
-    : "把这条记忆放轻，不再主动想起";
+  const controls = !state.selected?.selected_scope || !item.version ? "" : sharedGroup
+    ? `<button type="button" data-forget="${esc(item.id)}" data-shared-group="1">解除关联</button>`
+    : `<button type="button" data-forget="${esc(item.id)}" data-shared-group="0"${item.durability === "short" ? " disabled" : ""}>少提起</button>
+       <button type="button" data-archive="${esc(item.id)}">暂时归档</button>`;
   return `<li class="mem-item${sharedGroup ? " mem-item--group" : ""}" data-mem-scope="${sharedGroup ? "group" : "direct"}">
     ${memoryOriginBadgesHtml(item)}
     ${bodyHtml}
     <div class="line"><span>${esc(tier)}</span><span>·</span><span>${esc(memoryTypeLabel(item.memory_type))}</span><span>·</span><span>${esc(item.occurred_at || "")}</span>
-      <button type="button" data-forget="${esc(item.id)}" data-shared-group="${sharedGroup ? "1" : "0"}" title="${esc(forgetTitle)}">让她忘掉这条</button>
+      ${controls}
     </div>
   </li>`;
 }
@@ -1639,6 +1678,12 @@ function renderDrawer(data) {
       </div>`
     : "";
   const memoryItems = renderDrawerMemoryList(data);
+  const enabled = Boolean(data.selected_scope && data.revision);
+  const undoRows = (data.undo || []).map((item) => {
+    const title = { archive: "归档", unlink: "解除关联", soften: "少提起" }[item.action] || "调整";
+    return `<li><span>${esc(title)} · ${esc(item.created_at?.slice(0, 19).replace("T", " "))} UTC</span>
+      <button type="button" data-undo="${esc(item.id)}">撤销</button></li>`;
+  });
   const atlasUrl = atlasPersonHref(data.user_id, personScope().bot_id || "");
   drawerBody.innerHTML = `
     <div class="person-head">
@@ -1646,13 +1691,15 @@ function renderDrawer(data) {
       <div><h2>${esc(name)}</h2><div class="sub">${esc(data.user_id)}${data.platform ? ` · ${esc(data.platform)}` : ""}</div></div>
     </div>
     <div class="chips">${chips.join("")}<a class="atlas-link" id="openAtlasPersonLink" data-atlas-link="1" data-atlas-person="${esc(data.user_id)}" data-atlas-bot="${esc(personScope().bot_id || "")}" href="${esc(atlasUrl)}" title="在记忆星图中查看 TA 的关系脉络">在记忆星图中查看脉络 ↗</a></div>
+    ${scopeSelector(data)}
+    <fieldset class="person-edit" ${enabled ? "" : "disabled hidden"}>
     <div class="block">
-      <h3>她心里的分量</h3>
+      <h3>她心里的分量 · ${weight.source === "user" ? "手动" : "自动"}</h3>
       <div class="weight-row">
-        <input id="weightInput" type="range" min="0" max="100" step="1" value="${Math.max(0, Math.min(100, Number(weight.weight) || 0))}" />
+        <input id="weightInput" aria-label="分量" type="range" min="0" max="100" step="1" value="${Math.max(0, Math.min(100, Number(weight.weight) || 0))}" />
         <span id="weightValue" class="weight-value">${Number(weight.weight) || 0} · ${esc(weightText(weight.weight))}</span>
       </div>
-      <p class="tip">这是她私下掂量的，不会挂在嘴边。你觉得不对，就直接改，她会记住你的判断。</p>
+      <p class="tip">分量适用于这个机器人和角色下的同一账号。称呼、关系和备注只改当前范围。</p>
     </div>
     <div class="block">
       <h3>她怎么称呼这个人</h3>
@@ -1666,29 +1713,50 @@ function renderDrawer(data) {
         <button id="resetWeightBtn" class="quiet" type="button">分量交还给她自己算</button>
       </div>
     </div>
+    </fieldset>
     <div class="block">
       <h3>她记得这个人的事（${totalCount} 条）</h3>
       ${filterBarHtml}
       <ul id="drawerMemoryList" class="detail-list">${memoryItems}</ul>
-      <p class="tip">${groupCount > 0
-        ? "私聊/断言点击「让她忘掉这条」会把这条放轻（不再主动想起）；群聊记录则会仅解绑 TA 的关联，绝不影响其他群友。"
-        : "「让她忘掉这条」只是把这条放轻（不再主动想起），原文还在记忆库里，随时能翻回来。"}</p>
+      <div class="actions" id="memoryPager" ${memories.length < totalCount ? "" : "hidden"}>
+        <button type="button" id="loadPersonMore">继续加载（${memories.length} / ${totalCount}）</button>
+      </div>
+      <p class="tip">少提起会转为短期，仍有可能想起。暂时归档会停止召回这条记忆。解除关联只影响这个人的档案。</p>
+      ${undoRows.length ? `<details class="undo-list"><summary>可以撤销的操作（${undoRows.length}）</summary><ul>${undoRows.join("")}</ul></details>` : ""}
     </div>
-    <div class="block danger">
-      <h3>擦掉这个人</h3>
-      <p class="tip">会把她对 ${esc(name)} 的分量、称呼、关系、备注和相关记忆一起删掉，删了找不回来（共享群聊摘要仅解除与 TA 的关联，不影响其他群友）。要是只想让她少提，用上面「让她忘掉这条」就够了。</p>
+    <div class="block danger" ${enabled ? "" : "hidden"}>
+      <h3>擦除当前范围</h3>
+      <p class="tip">仅清理记忆插件内已确认归属的记录，保留共享内容和历史备份。先预览影响范围，确认后无法撤销。</p>
       <div class="form">
         <div class="row"><label for="eraseConfirmInput">确认词</label><input id="eraseConfirmInput" type="text" placeholder="输入：擦掉" autocomplete="off" /></div>
       </div>
       <div class="actions">
-        <button id="erasePersonBtn" class="danger" type="button">擦掉这个人的一切</button>
+        <button id="erasePersonBtn" class="danger" type="button">预览擦除范围</button>
       </div>
       <p id="eraseHint" class="tip" hidden></p>
     </div>
   `;
+  const picker = el("personScopeSelect");
+  if (picker && typeof document.createElement === "function") {
+    const line = drawerBody.querySelector?.(".scope-name");
+    if (line && data.selected_scope) {
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext?.("2d");
+      if (context) {
+        context.font = getComputedStyle(picker).font;
+        line.hidden = context.measureText(scopeTitle(data.selected_scope)).width < picker.clientWidth - 36;
+      }
+    }
+  }
+  if (picker) picker.addEventListener("change", () => {
+    if (state.selected !== data) return;
+    const origin = state.selectedScope;
+    openPerson(data.user_id, origin.platform, origin.bot_id, { key: picker.value });
+  });
   const weightInput = el("weightInput");
   const weightValue = el("weightValue");
   weightInput.addEventListener("input", () => {
+    weightInput.dataset.changed = "1";
     weightValue.textContent = `${weightInput.value} · ${weightText(weightInput.value)}`;
   });
   el("saveBtn").addEventListener("click", savePerson);
@@ -1698,10 +1766,42 @@ function renderDrawer(data) {
     if (event && (event.isComposing || event.keyCode === 229)) return;
     if (event.key === "Enter") erasePerson();
   });
+  drawerBody.querySelectorAll("[data-undo]").forEach((button) => {
+    button.addEventListener("click", () => changeMemory(data, button.dataset.undo, "undo"));
+  });
+  const more = el("loadPersonMore");
+  if (more) more.addEventListener("click", async () => {
+    if (more.disabled || state.selected !== data) return;
+    const origin = state.selectedScope;
+    more.disabled = true;
+    try {
+      const next = await request("GET", "person", {
+        user_id: data.user_id, platform: origin.platform, bot_id: origin.bot_id, scope_key: origin.key,
+        offset: data.memories.length,
+      });
+      if (state.selected !== data || state.selectedScope !== origin) return;
+      if (next.revision !== data.revision || next.total !== totalCount || !next.memories?.length ||
+          next.memories.some((item) => data.memories.some((old) => old.id === item.id))) {
+        throw new Error("记忆清单有变化，请重新打开人物卡。");
+      }
+      data.memories.push(...next.memories);
+      el("drawerMemoryList").innerHTML = renderDrawerMemoryList(data);
+      bindForgetButtons();
+      el("memoryPager").hidden = data.memories.length >= totalCount;
+      more.textContent = `继续加载（${data.memories.length} / ${totalCount}）`;
+    } catch (error) {
+      if (state.selected === data) toast(error.message || String(error));
+    } finally {
+      more.disabled = false;
+    }
+  });
   function bindForgetButtons() {
+    drawerBody.querySelectorAll("[data-archive]").forEach((button) => {
+      button.addEventListener("click", () => changeMemory(data, button.dataset.archive, "archive"));
+    });
     drawerBody.querySelectorAll("[data-forget]").forEach((button) => {
       button.addEventListener("click", () =>
-        forgetMemory(button.dataset.forget, button.dataset.sharedGroup === "1")
+        changeMemory(data, button.dataset.forget, button.dataset.sharedGroup === "1" ? "unlink" : "soften")
       );
     });
   }
@@ -1725,51 +1825,81 @@ function renderDrawer(data) {
   });
 }
 
+const personWrites = new WeakSet();
+
+function personDraft(data) {
+  const edited = {};
+  const slider = el("weightInput");
+  const value = Number(slider.value);
+  if (slider.dataset.changed === "1" || value !== Number(data.weight?.weight || 0)) {
+    edited.weight = value;
+  }
+  for (const [field, inputId] of [["address", "addressInput"], ["label", "relationInput"], ["note", "noteInput"]]) {
+    const text = el(inputId).value.trim();
+    if (text !== (data.profile?.[`relation_${field}`] || "")) edited[field] = text;
+  }
+  return edited;
+}
+
+async function refreshPerson(data, draft) {
+  state.allItems = [];
+  state.personIndex = null;
+  if (state.selected !== data) return;
+  const origin = state.selectedScope;
+  const loading = openPerson(data.user_id, origin.platform, origin.bot_id, {
+    key: origin.key, preserveScroll: true, limit: Math.max(80, data.memories?.length || 0),
+    draft, draftKey: data.selected_scope?.key,
+  });
+  await Promise.all([load({ silent: true }), loading]);
+}
+
+function restorePersonDraft(draft) {
+  const ids = {address:"addressInput", label:"relationInput", note:"noteInput", weight:"weightInput"};
+  for (const [key, value] of Object.entries(draft)) {
+    const field = el(ids[key]);
+    if (!field) continue;
+    field.value = String(value);
+    if (key === "weight") {
+      field.dataset.changed = "1";
+      el("weightValue").textContent = `${value} · ${weightText(value)}`;
+    }
+  }
+}
+
 async function savePerson() {
   const data = state.selected;
-  if (!data) return;
-  const weight = Number(el("weightInput").value);
-  const scope = personScope();
-  const payload = {
-    user_id: data.user_id,
-    platform: scope.platform,
-    bot_id: scope.bot_id,
-    weight,
-    // 危险路由的确认口令：后端按 CONFIRM:<route> 校验。
-    confirm: "CONFIRM:/person/weight",
-  };
-  const profile = data.profile || {};
-  for (const [field, inputId] of [["address", "addressInput"], ["label", "relationInput"], ["note", "noteInput"]]) {
-    const value = el(inputId).value.trim();
-    if (value !== (profile[`relation_${field}`] || "")) payload[field] = value;
-  }
+  if (!data?.selected_scope || personWrites.has(data)) return;
+  const edited = personDraft(data);
+  if (!Object.keys(edited).length) return toast("没有改动");
+  personWrites.add(data);
   try {
-    await request("POST", "person/weight", null, payload);
+    await request("POST", "person/weight", null, { user_id: data.user_id, ...personScope(), ...edited });
+    if (state.selected !== data) return;
     toast("记住了");
-    if (state.query) { state.allItems = []; state.personIndex = null; }
-    await Promise.all([
-      load({ silent: true }),
-      openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
-    ]);
+    await refreshPerson(data);
   } catch (error) {
-    toast(`没存上：${error.message || error}`);
+    if (state.selected === data) toast(`没存上：${error.message || error}`);
+  } finally {
+    personWrites.delete(data);
   }
 }
 
 async function resetWeight() {
   const data = state.selected;
-  if (!data) return;
-  const scope = personScope();
+  if (!data?.selected_scope || personWrites.has(data)) return;
+  const draft = personDraft(data);
+  delete draft.weight;
+  personWrites.add(data);
   try {
-    await request("POST", "person/weight", null, { user_id: data.user_id, platform: scope.platform, bot_id: scope.bot_id, weight: null, confirm: "CONFIRM:/person/weight" });
-    toast("分量交回给她自己算");
-    if (state.query) { state.allItems = []; state.personIndex = null; }
-    await Promise.all([
-      load({ silent: true }),
-      openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
-    ]);
+    const result = await request("POST", "person/weight", null, { user_id: data.user_id, ...personScope(), weight: null });
+    if (state.selected !== data) return;
+    if (result.weight?.source !== "auto") throw new Error("未收到恢复自动的回执，请刷新核实。");
+    toast(`分量已恢复自动 · ${result.weight.weight}`);
+    await refreshPerson(data, draft);
   } catch (error) {
-    toast(`没改成功：${error.message || error}`);
+    if (state.selected === data) toast(`没改成功：${error.message || error}`);
+  } finally {
+    personWrites.delete(data);
   }
 }
 
@@ -1783,7 +1913,8 @@ function confirmPersonAction(title, message, confirmLabel, danger = false) {
   action.className = danger ? "danger" : "primary";
   dialog.returnValue = "";
   dialog.showModal();
-  el("personConfirmCancel").focus();
+  el("personConfirmMessage").scrollTop = 0;
+  el("personConfirmCancel").focus({ preventScroll: true });
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
   });
@@ -1791,88 +1922,81 @@ function confirmPersonAction(title, message, confirmLabel, danger = false) {
 
 async function erasePerson() {
   const data = state.selected;
-  if (!data) return;
+  if (!data?.selected_scope || personWrites.has(data)) return;
   const hint = el("eraseHint");
-  // 第一步：输入确认词；第二步：再确认一次。两道都过了才真的删。
-  const typed = (el("eraseConfirmInput").value || "").trim();
-  if (typed !== "擦掉") {
-    hint.hidden = false;
-    hint.textContent = "还差一步：在确认词里输入「擦掉」，才会真的删。";
+  hint.hidden = false;
+  if ((el("eraseConfirmInput").value || "").trim() !== "擦掉") {
+    hint.textContent = "先在确认词里输入「擦掉」，再预览。";
     el("eraseConfirmInput").focus();
     return;
   }
-  const name = data.display_name || data.user_id;
-  const scope = personScope();
-  const confirmed = await confirmPersonAction(
-    "擦掉这个人的一切",
-    `擦掉「${name}」后，分量、称呼和记得的事都无法恢复。`,
-    "擦掉",
-    true,
-  );
-  if (state.selected !== data) return;
-  hint.hidden = false;
-  if (!confirmed) {
-    hint.textContent = "好，那就先不擦。";
-    return;
-  }
-  hint.textContent = "正在擦，别关面板…";
+  const payload = { user_id: data.user_id, ...personScope() };
+  personWrites.add(data);
+  hint.textContent = "正在核对关联和原文…";
   try {
+    const preview = await request("POST", "ui/confirm-nonce", null, { route: "/person/erase", payload });
+    if (state.selected !== data) return;
+    const impact = preview.impact;
+    if (!preview.confirm || !impact?.version) throw new Error("无法核对擦除范围，请刷新。");
+    const confirmed = await confirmPersonAction(
+      `擦除「${data.display_name || data.user_id}」的所选记录？`,
+      [
+        scopeTitle(data.selected_scope),
+        `删除 ${impact.memories} 条记忆、${impact.timeline} 条原文、${impact.images} 项图片记录和 ${impact.logs} 条注入记录。`,
+        `仅解除 ${impact.unlink} 条关联，保留 ${impact.shared_sources} 条共享或处理中原文。另有 ${impact.uncertain} 项归属不明，先保留。`,
+        `清除本范围称呼、关系和备注。${impact.keep_profile ? "保留共用身份档案。" : "删除专属身份档案。"}${impact.keep_weight ? "保留共用分量。" : "清除当前分量。"}`,
+        `历史备份不变。本次擦除不可撤销，${Number(preview.expires_in) || 120} 秒后需重新预览。`,
+      ].join("\n"),
+      "确认擦除", true,
+    );
+    if (state.selected !== data) return;
+    if (!confirmed) {
+      hint.textContent = "已取消，记录未改变。";
+      return;
+    }
+    hint.textContent = "正在擦除…";
     await request("POST", "person/erase", null, {
-      user_id: data.user_id,
-      platform: scope.platform,
-      bot_id: scope.bot_id,
-      confirm: `ERASE:${data.user_id}`,
+      ...payload, confirm: preview.confirm, impact_version: impact.version,
     });
-    toast(`已经把「${name}」擦掉了`);
+    if (state.selected !== data) return;
+    toast("已擦除所选范围内的记录");
     state.allItems = [];
     state.personIndex = null;
     closeDrawer();
     await load();
   } catch (error) {
-    hint.textContent = `没擦成：${error.message || error}`;
-    toast("没擦成，她还记得这个人");
+    if (state.selected === data) hint.textContent = `擦除未确认，请刷新核对。${error.message || error}`;
+  } finally {
+    personWrites.delete(data);
   }
 }
 
-async function forgetMemory(memoryId, isSharedGroup) {
-  if (!memoryId) return;
-  const data = state.selected;
-  const scope = personScope();
-  if (isSharedGroup && data && data.user_id) {
-    const confirmed = await confirmPersonAction(
-      "从 TA 的档案解绑这条群聊记录",
-      "只会解除这条群聊摘要与 TA 的关联，不会影响群里其他成员看到的记忆，也不会再被自动重新关联。",
-      "解除关联",
-    );
-    if (!confirmed || state.selected !== data) return;
-    try {
-      await request("POST", "person/unlink", null, {
-        user_id: data.user_id,
-        memory_id: memoryId,
-        bot_id: scope.bot_id,
-      });
-      toast("已从 TA 的档案中解绑（不影响群里其他人）");
-      await Promise.all([
-        load({ silent: true }),
-        openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
-      ]);
-    } catch (error) {
-      toast(`没解绑成：${error.message || error}`);
-    }
-    return;
-  }
-  const confirmed = await confirmPersonAction(
-    "放轻记忆",
-    "她以后不会再主动想起这条，仍可在控制台查看原文。",
-    "放轻记忆",
-  );
-  if (!confirmed || state.selected !== data) return;
+async function changeMemory(data, memoryId, action) {
+  if (!memoryId || !data?.selected_scope || state.selected !== data || personWrites.has(data)) return;
+  const rows = action === "undo" ? data.undo : data.memories;
+  const item = rows?.find((row) => row.id === memoryId);
+  if (!item?.version) return;
+  const [title, note, done] = {
+    unlink: ["解除关联", "只从此人档案中解除关联，保留记录本身和其他人的关联。", "已解除关联"],
+    soften: ["少提起", "改为短期记忆，遇到相关问题时仍可能想起。", "已改为短期"],
+    archive: ["暂时归档", "停止召回这条记忆。保留记录和原文，可在人物卡撤销。", "已暂时归档"],
+    undo: ["撤销上次操作", "按原来的状态恢复。记录若已变化，将保留新版本。", "已撤销"],
+  }[action];
+  personWrites.add(data);
   try {
-    await request("POST", "memory/update", null, { id: memoryId, durability: "short" });
-    toast("这条放轻了");
-    if (data) await openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true });
+    const confirmed = await confirmPersonAction(title, note, title);
+    if (!confirmed || state.selected !== data) return;
+    const draft = personDraft(data);
+    await request("POST", "person/unlink", null, {
+      ...personScope(), user_id: data.user_id, memory_id: memoryId, version: item.version, action,
+    });
+    if (state.selected !== data) return;
+    toast(done);
+    await refreshPerson(data, draft);
   } catch (error) {
-    toast(`没改成：${error.message || error}`);
+    if (state.selected === data) toast(`未完成：${error.message || error}`);
+  } finally {
+    personWrites.delete(data);
   }
 }
 
@@ -2016,8 +2140,6 @@ const configSearch = {
   federatedQuery: "",
   federatedError: "",
   federated: { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false },
-  serverCatalog: null,
-  serverCatalogPromise: null,
   renderPending: false,
   closeTimer: 0,
   lastPointerX: null,
@@ -2145,7 +2267,7 @@ function buildPeopleConfigCatalog(schemaData) {
         kind: "person",
         userId: person.user_id,
         platform: spansRows ? "" : person.platform || "",
-        botId: spansRows ? "" : person.bot_id || "",
+        botId: isBotFiltered() ? state.botId : spansRows ? "" : person.bot_id || "",
         title: person.display_name || person.user_id,
         group: "她记得的人",
         desc: [person.address ? `叫她「${person.address}」` : "", person.relation_label || "", person.relation_note || ""].filter(Boolean).join(" · "),
@@ -2159,6 +2281,7 @@ function buildPeopleConfigCatalog(schemaData) {
   if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
     const unified = engine.buildUnifiedSearchCatalog({
       schema,
+      promptTemplates: schemaData?.prompt_templates,
       perfParamAliases: getPeoplePerfParamAliases(),
       fieldPriority: ({ isPerf }) => (isPerf ? 16 : 6),
       perfFieldGroup: () => "性能调优 · 高级微调",
@@ -2317,7 +2440,7 @@ function runPeopleConfigSearch(rawQuery, options) {
   if (ctx.prefix === ">") {
     hits = hits.filter((h) => h.item && (h.item.kind === "action" || h.item.kind === "view" || h.item.kind === "page"));
   } else if (ctx.prefix === "?") {
-    hits = hits.filter((h) => h.item && (h.item.kind === "field" || h.item.kind === "module"));
+    hits = hits.filter((h) => h.item && (h.item.kind === "field" || h.item.kind === "module" || h.item.atlasDefaultKey || h.item.inlineControl || /^(appearance|prompt_overrides)\./.test(h.item.key || "")));
   } else if (scope === "config") {
     hits = hits.filter((h) => h.item && h.item.kind !== "person");
   } else if (scope === "person") {
@@ -2346,7 +2469,8 @@ function schedulePeopleFederatedSearch(rawQuery) {
   const ctx = resolvePeopleSearchContext(rawQuery);
   clearTimeout(configSearch.federatedTimer);
   configSearch.federatedTimer = 0;
-  if (!ctx.term || ctx.scope === "config" || ctx.prefix === ">" || ctx.prefix === "?") {
+  if (!ctx.term || ctx.scope === "config" || ctx.prefix === ">" || ctx.prefix === "?" ||
+      (ctx.scope === "all" && window.MemorySearchEngine?.isConfigPath?.(ctx.term))) {
     resetPeopleFederatedSearchState();
     return;
   }
@@ -2481,23 +2605,16 @@ function highlightPeopleSearchText(text, matchedTerms) {
 }
 
 async function ensurePeopleConfigSchemaLoaded() {
-  if (!configSearch.serverCatalog && !configSearch.serverCatalogPromise) {
-    configSearch.serverCatalogPromise = request("GET", "ui-search-catalog")
-      .then((cat) => {
-        if (cat && typeof cat === "object") configSearch.serverCatalog = cat;
-        return cat;
-      })
-      .catch(() => null)
-      .finally(() => {
-        configSearch.serverCatalogPromise = null;
-      });
-  }
   if (configSearch.schema && configSearch.schema.schema) return configSearch.schema;
   if (!configSearch.fetchPromise) {
     configSearch.loading = true;
     configSearch.error = "";
     renderPeopleConfigSearchResults();
-    configSearch.fetchPromise = request("GET", "config/schema")
+    const engine = window.MemorySearchEngine;
+    const read = (route) => request("GET", route);
+    configSearch.fetchPromise = (engine && engine.loadSearchSchema
+      ? engine.loadSearchSchema(read)
+      : read("config/schema"))
       .then((result) => {
         configSearch.schema = result;
         configSearch.error = "";
@@ -2757,6 +2874,18 @@ function ensurePeopleConfigSearchModal() {
         syncPeopleConfigSearchSelection(modal, true);
       } else if (key === "Enter") {
         flushPeopleConfigRender();
+        const pending = configSearch.fetchPromise;
+        if (pending && !configSearch.hits.length) {
+          event.preventDefault();
+          const submitted = input.value;
+          pending.then((schema) => {
+            if (!schema || !configSearch.open || submitted !== input.value) return;
+            flushPeopleConfigRender();
+            const hits = configSearch.hits;
+            if (hits.length && hits[0].item.kind === "field") activatePeopleConfigSearchHit(hits[0]);
+          });
+          return;
+        }
         const hit = configSearch.hits[configSearch.selectedIndex];
         if (hit) {
           event.preventDefault();
@@ -3220,7 +3349,7 @@ function activatePeopleConfigSearchHit(hit, options) {
   const opts = options && typeof options === "object" ? options : {};
   const engine = getSearchEngine();
   if (engine && typeof engine.recordRecentSearch === "function") {
-    engine.recordRecentSearch({ query: configSearch.query, title: item.title || item.key || "", key: item.key || "" });
+    engine.recordRecentSearch({ query: item.kind === "field" ? item.key : item.title, title: item.title || item.key || "", key: item.key || "" });
   }
   closePeopleConfigSearch({ restoreFocus: false, immediate: true });
   if ((item.kind === "person" || item.kind === "person_hit") && item.userId) {
@@ -3340,6 +3469,15 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     openPeopleConfigSearch();
     return;
+  }
+  if (key === "Tab" && !drawer.hidden && !configSearch.open && !isPeopleTopLayerL0ModalOpen()) {
+    const choices = Array.from(drawer.querySelectorAll("button, input, select, a[href], summary"))
+      .filter((control) => !control.matches(":disabled") && control.getClientRects().length);
+    const first = choices[0], last = choices[choices.length - 1];
+    if (first && (event.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
   }
   if (key === "Escape" && !isPeopleImeEvent(event, false) && !isPeopleTopLayerL0ModalOpen()) {
     closeDrawer();

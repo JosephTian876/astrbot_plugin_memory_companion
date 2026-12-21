@@ -467,3 +467,79 @@ def test_relation_support_indices_grounding_gate():
     assert kept[0]["subject"] == "u_a"
     assert kept[0]["relation_support_indices"] == [0]
     assert any("relation_support_indices" in w for w in warnings)
+
+
+def test_relation_keeps_original_fact_positions_after_filtering():
+    summarizer = MemorySummarizer()
+    rows = [{"id": "m1", "subject_id": "alpha", "scope": "group", "event_type": "user_message",
+             "content": "阿明是我的大学室友"},
+            {"id": "m2", "subject_id": "beta", "scope": "group", "event_type": "user_message",
+             "content": "阿明是我的大学室友"}]
+    relation = {"subject": "alpha", "predicate": "relation", "value": "阿明是大学室友",
+                "refs": ["m1"], "polarity": "positive", "durability": "stable"}
+    facts = [{"fact": "我住在山上", "refs": ["m1"]},
+             {"fact": "阿明是我的大学室友", "refs": ["m1"], "subject_ids": ["alpha"]}]
+
+    def normalize(**fields):
+        return summarizer._normalize_payload({
+            "summary": "阿明是我大学时候一起住过的室友", "summary_refs": ["m1"],
+            "key_facts": facts, "assertions": [{**relation, **fields}],
+        }, rows)["assertions"]
+
+    [verified] = normalize(relation_support_indices=[1])
+    assert verified["relation_support_indices"] == [0]
+    assert verified["original_support_indices"] == [1]
+    assert normalize()
+    for invalid in ([0], [True], [1.4], [99], [], "1"):
+        assert not normalize(relation_support_indices=invalid)
+    assert not normalize(refs=["m2"], relation_support_indices=[1])
+    assert not normalize(subject="beta", relation_support_indices=[1])
+    facts.append(facts[1])
+    assert normalize(relation_support_indices=[2])[0]["relation_support_indices"] == [0]
+    facts.clear()
+    assert not normalize(relation_support_indices=[0])
+    assert not normalize()
+
+
+@pytest.mark.asyncio
+async def test_graph_replacement_rebuilds_slots_and_respects_actor_and_exclusion(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core.graph_ppr import PPRDiffusionResult, PPRMemoryHit
+    from core.models import SearchResult
+
+    store = MemoryStore(tmp_path / "slots.db")
+    store.initialize()
+    try:
+        ctx = SessionContext(session_id="qq:GroupMessage:g", group_id="g", scope="group", user_id="a",
+                             bot_id="b", platform="qq", persona_id="p")
+        def record(mid, actor, text):
+            return MemoryRecord(id=mid, memory_type="fact", scope="group", session_id=ctx.session_id,
+                                group_id="g", platform="qq", owner_bot_id="b", metadata={"persona_id":"p"},
+                                visibility="group_public", subject=EntityRef(kind="user", id=actor), content=text)
+        primary = record("first", "a", "旧书")
+        replaced = record("second", "a", "街景")
+        graph = record("graph", "other", "东城书屋")
+        await store.insert_memory(graph)
+        engine = RetrievalEngine(store, VisibilityPolicy(), knowledge_graph_enabled=True,
+                                 graph_ppr_enabled=True, graph_ppr_max_slots=1)
+        async def rank(*args, **kwargs):
+            engine._last_ppr_seed_labels = ["旧书", "东城书屋"]
+            engine._last_ppr_result = PPRDiffusionResult(memory_hits=[PPRMemoryHit("graph", 0.8, 1, ["东城书屋"])])
+            return [SearchResult(primary, .9, ""), SearchResult(replaced, .7, "")], []
+        monkeypatch.setattr(engine, "_rank_candidates", rank)
+        for targeted, expected in ((False, ["first", "graph"]), (True, ["first", "second"])):
+            selected, _, slots = await engine.search_by_slots(
+                "旧书", ctx, slot_limits={"current_window": 2}, total_limit=2,
+                target_filter=SimpleNamespace(matches_memory=lambda m: m.subject.id == "a") if targeted else None,
+            )
+            assert [x.memory.id for x in selected] == expected
+            assert [x.memory.id for group in slots.values() for x in group] == expected
+        graph.memory_type = "proactive_message"
+        engine.proactive_message_score_penalty = 0.0
+        await store.insert_memory(graph)
+        selected, _ = await engine.search_with_diagnostics("旧书", ctx, top_k=2)
+        assert [item.memory.id for item in selected] == ["first", "second"]
+        engine.last_evt_gate = {"allow": False}
+        assert not await engine._apply_posterior_graph_fill("寒暄", ctx, [], top_k=2)
+    finally:
+        store.close()

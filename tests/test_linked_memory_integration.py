@@ -119,6 +119,33 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(summary["ok"])
             self.assertEqual(len(recall["items"]), summary["counts"]["total"])
 
+    async def test_summary_lease_cannot_be_spent_on_body_or_after_revocation(self):
+        self.configure()
+        summary = self.issue("a", "summary")
+        result = await self.registry.invoke(self.entry, "read", summary)
+        self.assertFalse(result.get("items"))
+        self.links.unlink(self.contexts["a"], expected_revision=self.links.read()["revision"],
+            operation_key="unlink", operator_id="admin", at=self.now)
+        revoked = await self.registry.invoke(self.entry, "summary", summary)
+        self.assertEqual("denied", revoked["status"])
+        self.assertNotIn("counts", revoked)
+
+    async def test_summary_distinguishes_an_empty_set_from_failure(self):
+        from unittest.mock import AsyncMock, patch
+        request = self.issue("a", "summary")
+        with patch.object(self.store,"read_authorized_linked_memories",None):
+            unsupported = await self.registry.invoke(self.entry,"summary",request)
+        self.assertEqual("unsupported",unsupported["status"])
+        with patch.object(self.store,"read_authorized_linked_memories",AsyncMock(side_effect=TimeoutError("private"))):
+            error = await self.registry.invoke(self.entry,"summary",request)
+        self.assertEqual("unavailable",error["status"])
+        self.assertNotIn("private",str(error))
+        self.assertNotIn("counts",error)
+        await self.store.delete_memory("memory-a")
+        empty = await self.registry.invoke(self.entry,"summary",request)
+        self.assertEqual("ready",empty["state"])
+        self.assertEqual(0, empty["counts"]["total"])
+
     async def test_unlink_invalidates_old_lease_and_new_reads_are_local_only(self):
         self.configure(); old = self.issue()
         self.links.unlink(self.contexts["a"], expected_revision=self.links.read()["revision"],

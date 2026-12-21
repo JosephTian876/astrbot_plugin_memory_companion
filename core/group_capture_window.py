@@ -112,6 +112,7 @@ class BufferedGroupMessage:
     message_text: str
     observed_at: str
     recorded_monotonic: float
+    persona_id: str = ""
 
 
 @dataclass(slots=True)
@@ -148,15 +149,15 @@ class GroupCaptureWindow:
         self.tail_max_messages = max(0, int(tail_max_messages))
         self.max_sessions = max(1, int(max_sessions))
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._pre_buffers: OrderedDict[tuple[str, str], deque[BufferedGroupMessage]] = OrderedDict()
-        self._tail_windows: OrderedDict[tuple[str, str], _TailWindowState] = OrderedDict()
+        self._pre_buffers: OrderedDict[tuple[str, str, str], deque[BufferedGroupMessage]] = OrderedDict()
+        self._tail_windows: OrderedDict[tuple[str, str, str], _TailWindowState] = OrderedDict()
 
     def _now(self) -> float:
         return float(self._clock())
 
     def _prune_expired(self, now: float) -> None:
         pre_cutoff = now - self.pre_ttl_seconds
-        empty_sessions: list[tuple[str, str]] = []
+        empty_sessions: list[tuple[str, str, str]] = []
         for sid, buf in self._pre_buffers.items():
             while buf and buf[0].recorded_monotonic < pre_cutoff:
                 buf.popleft()
@@ -186,10 +187,11 @@ class GroupCaptureWindow:
         message_id: str,
         message_text: str,
         observed_at: str,
+        persona_id: str = "",
     ) -> bool:
         """Buffer a silent group message in memory without touching SQLite."""
         sid = clean_text(session_id, 200)
-        key = (sid, clean_text(bot_id, 120))
+        key = (sid, clean_text(bot_id, 120), clean_text(persona_id, 96))
         text = clean_text(message_text, 2000)
         if not sid or not text:
             return False
@@ -220,6 +222,7 @@ class GroupCaptureWindow:
                 message_text=text,
                 observed_at=clean_text(observed_at, 64),
                 recorded_monotonic=now,
+                persona_id=key[2],
             )
         )
         self._pre_buffers.move_to_end(key)
@@ -232,6 +235,7 @@ class GroupCaptureWindow:
         session_id: str,
         *,
         bot_id: str = "",
+        persona_id: str = "",
         exclude_message_id: str = "",
         exclude_user_id: str = "",
         exclude_text: str = "",
@@ -244,7 +248,7 @@ class GroupCaptureWindow:
         now = self._now()
         self._prune_expired(now)
 
-        key = (sid, clean_text(bot_id, 120))
+        key = (sid, clean_text(bot_id, 120), clean_text(persona_id, 96))
         buf = self._pre_buffers.pop(key, None)
         drained: list[BufferedGroupMessage] = []
         if buf:
@@ -284,12 +288,12 @@ class GroupCaptureWindow:
 
         return drained
 
-    def extend_tail_window(self, session_id: str, *, bot_id: str = "") -> None:
+    def extend_tail_window(self, session_id: str, *, bot_id: str = "", persona_id: str = "") -> None:
         """Refresh tail window expiry when Bot delivers a group reply."""
         sid = clean_text(session_id, 200)
         if not sid or self.tail_max_messages <= 0:
             return
-        key = (sid, clean_text(bot_id, 120))
+        key = (sid, clean_text(bot_id, 120), clean_text(persona_id, 96))
         now = self._now()
         self._prune_expired(now)
         existing = self._tail_windows.get(key)
@@ -306,12 +310,12 @@ class GroupCaptureWindow:
         while len(self._tail_windows) > self.max_sessions:
             self._tail_windows.popitem(last=False)
 
-    def is_tail_active(self, session_id: str, *, bot_id: str = "") -> bool:
+    def is_tail_active(self, session_id: str, *, bot_id: str = "", persona_id: str = "") -> bool:
         """Return True if the session currently has an unexpired tail slot."""
         sid = clean_text(session_id, 200)
         if not sid:
             return False
-        key = (sid, clean_text(bot_id, 120))
+        key = (sid, clean_text(bot_id, 120), clean_text(persona_id, 96))
         now = self._now()
         state = self._tail_windows.get(key)
         if state is None:
@@ -321,12 +325,12 @@ class GroupCaptureWindow:
             return False
         return True
 
-    def consume_tail_slot(self, session_id: str, *, bot_id: str = "") -> bool:
+    def consume_tail_slot(self, session_id: str, *, bot_id: str = "", persona_id: str = "") -> bool:
         """Consume one trailing-window capture slot if active."""
         sid = clean_text(session_id, 200)
         if not sid:
             return False
-        key = (sid, clean_text(bot_id, 120))
+        key = (sid, clean_text(bot_id, 120), clean_text(persona_id, 96))
         now = self._now()
         state = self._tail_windows.get(key)
         if state is None:

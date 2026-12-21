@@ -245,6 +245,7 @@ test("people.js consumes density and sanitized custom CSS from /ui-preferences w
       getElementById: (id) => styleNodes.get(id) || null,
       createElement: () => ({ id: "", textContent: "" }),
     },
+    getThemeBoot: () => null,
     applyPalette: (p) => { state.palette = p; },
     applyTheme: (t) => { state.theme = t; },
     request: async () => ({
@@ -258,6 +259,8 @@ test("people.js consumes density and sanitized custom CSS from /ui-preferences w
   vm.runInNewContext(PEOPLE_JS.slice(start, end) + "\nthis.loadPreferences = loadPreferences;", ctx);
   await ctx.loadPreferences();
 
+  assert.equal(state.theme, "light");
+  assert.equal(state.palette, "qingming");
   assert.equal(state.density, "compact");
   assert.equal(root.dataset.density, "compact");
   assert.equal(styleNodes.has("mcCustomUserCss"), true);

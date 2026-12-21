@@ -3,6 +3,14 @@ from __future__ import annotations
 from typing import Any
 
 
+# Both names appeared with defaults in legacy schemas. A generated default must
+# not mask an actual override. An explicit change synchronizes the two spellings.
+DECAY_COMPAT_DEFAULTS = {
+    "memory_decay_scan_limit": 2000,
+    "memory_decay_include_bot_self": False,
+}
+
+
 class ConfigView:
     ALIASES = {
         # retrieval → retrieval_advanced
@@ -29,6 +37,18 @@ class ConfigView:
         "retrieval_advanced.vector_storage_precision": (
             "retrieval_advanced.vector_precision",
             "retrieval.vector_precision",
+        ),
+        "retrieval.multi_turn_window_enabled": (
+            "retrieval_advanced.multi_turn_window_enabled",
+            "multi_turn_window_enabled",
+        ),
+        "retrieval.csls_hubness_enabled": (
+            "retrieval_advanced.csls_hubness_enabled",
+            "csls_hubness_enabled",
+        ),
+        "retrieval.fuzzy_correction_enabled": (
+            "memory_tools.fuzzy_correction_enabled",
+            "fuzzy_correction_enabled",
         ),
         # conversation_memory → conversation_memory_advanced
         "conversation_memory.recent_events_for_followup": ("conversation_memory_advanced.recent_events_for_followup",),
@@ -114,6 +134,14 @@ class ConfigView:
         "memory_summary.structured_output_mode": ("structured_output_mode",),
         "memory_summary.thinking_mode": ("thinking_mode",),
         "memory_capture.write_gate_engine": ("write_gate_engine",),
+        "memory_capture.write_gate_async_timeout_seconds": (
+            "capture.write_gate_async_timeout_seconds",
+            "write_gate_async_timeout_seconds",
+        ),
+        "capture.write_gate_async_timeout_seconds": (
+            "memory_capture.write_gate_async_timeout_seconds",
+            "write_gate_async_timeout_seconds",
+        ),
         # 2.6.0 新增的渐进淡出四个键：service 仍按老前缀读，靠别名接到新 schema 域，
         # 否则面板上的控件是假的（L2 同类问题）。
         "maintenance.memory_decay_gradual_enabled": ("maintenance_decay.memory_decay_gradual_enabled",),
@@ -128,6 +156,13 @@ class ConfigView:
         self.raw = raw if isinstance(raw, dict) else raw or {}
 
     def get(self, dotted: str, default: Any = None) -> Any:
+        module, _, field = dotted.partition(".")
+        if field in DECAY_COMPAT_DEFAULTS and module in ("maintenance", "maintenance_decay"):
+            old = self._get_exact(f"maintenance.{field}")
+            current = self._get_exact(f"maintenance_decay.{field}")
+            if current is not None and (old is None or old == DECAY_COMPAT_DEFAULTS[field]):
+                return current
+            return old if old is not None else default
         marker = object()
         value = self._get_exact(dotted, marker)
         if value is not marker:
@@ -181,3 +216,28 @@ class ConfigView:
             return default
         text = str(value).strip()
         return text if text else default
+
+
+def configuration_search_fields(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    """Project static field metadata for a sibling plugin without reading live config."""
+    fields: list[dict[str, Any]] = []
+
+    def visit(items: dict[str, Any], prefix: str = "", group: str = "") -> None:
+        for key, meta in items.items():
+            if not isinstance(meta, dict) or meta.get("invisible") or meta.get("alias_for"):
+                continue
+            path = f"{prefix}.{key}" if prefix else key
+            label = meta.get("description") or key
+            if meta.get("type") == "object" and isinstance(meta.get("items"), dict):
+                visit(meta["items"], path, f"{group} / {label}" if group else label)
+                continue
+            aliases = meta.get("search_aliases")
+            fields.append({
+                "path": path,
+                "label": label,
+                "group": group,
+                "aliases": [a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) else [],
+            })
+
+    visit(schema)
+    return fields

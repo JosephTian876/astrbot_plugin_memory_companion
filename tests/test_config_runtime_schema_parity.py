@@ -41,9 +41,8 @@ INTERNAL_RUNTIME_CONFIG_KEYS: dict[str, str] = {
         "/ private_fallback_provider_id / group_fallback_provider_id."
     ),
     "memory_tools.enable_source_discovery": (
-        "Tri-state None|bool runtime override in core/query_session.py that defaults "
-        "to following source_semantic.enabled; declaring a bool schema entry with "
-        "default=false would override and break source_semantic.enabled."
+        "Legacy optional boolean read only in automatic mode. The active control "
+        "memory_tools.source_discovery_mode exposes all three states."
     ),
 }
 
@@ -125,6 +124,53 @@ class RuntimeConfigSchemaParityTests(unittest.TestCase):
             + "\n".join(details),
         )
 
+    def test_cross_plugin_catalog_only_contains_declared_names_and_aliases(self) -> None:
+        from astrbot_plugin_memory_companion.core.config import configuration_search_fields
+        from astrbot_plugin_memory_companion.main import MemoryCompanionPlugin
+
+        catalog = MemoryCompanionPlugin.get_configuration_search_catalog()
+        self.assertEqual(catalog["version"], 1)
+        self.assertEqual(catalog["plugin"], "astrbot_plugin_memory_companion")
+        fields = {field["path"]: field for field in catalog["fields"]}
+        visible = {key for key, meta in self.schema_leaves.items() if not meta.get("invisible")}
+        self.assertEqual(set(fields), visible)
+        self.assertEqual(len(fields), len(catalog["fields"]))
+        for path, field in fields.items():
+            self.assertEqual({"path", "label", "group", "aliases"}, set(field))
+            self.assertEqual(self.schema_leaves[path]["description"], field["label"])
+            self.assertRegex(field["label"], _CJK_RE)
+        for legacy, alternatives in ConfigView.ALIASES.items():
+            for path in (legacy, *alternatives):
+                if path in fields:
+                    continue
+                hits = [f for f in fields.values() if path in f["aliases"] or path == f["path"].split(".")[-1]]
+                self.assertEqual(1, len(hits), path)
+        sentinel = {"type": "string", "description": "地址", "value": "secret", "default": "secret"}
+        rows = configuration_search_fields({"m": {"type": "object", "items": {
+            "nested": {"type": "object", "items": {"url": sentinel}}
+        }}})
+        self.assertEqual(rows, [{"path": "m.nested.url", "label": "地址", "group": "m / nested", "aliases": []}])
+
+    def test_decay_legacy_overrides_are_not_masked_by_generated_defaults(self) -> None:
+        key = "memory_decay_scan_limit"
+        for old, new, expected in [(50, 2000, 50), (2000, 80, 80), (50, 80, 50), (2000, 2000, 2000)]:
+            cfg = ConfigView({"maintenance": {key: old}, "maintenance_decay": {key: new}})
+            for group in ("maintenance", "maintenance_decay"):
+                self.assertEqual(cfg.int(f"{group}.{key}", 0), expected)
+
+    def test_source_discovery_mode_preserves_tristate_inheritance(self) -> None:
+        from types import SimpleNamespace
+        from astrbot_plugin_memory_companion.core.query_session import _source_discovery_config_enabled
+
+        for index in (True, False):
+            for override in (True, False, None):
+                tools = {"enable_source_discovery": override}
+                service = SimpleNamespace(config=ConfigView({"memory_tools": tools, "source_semantic": {"enabled": index}}))
+                inherited = index if override is None else override
+                for mode, expected in (("auto", inherited), ("enabled", True), ("disabled", False)):
+                    tools["source_discovery_mode"] = mode
+                    self.assertIs(_source_discovery_config_enabled(service), expected)
+
     def test_internal_allowlist_entries_are_justified_and_non_stale(self) -> None:
         for key, rationale in INTERNAL_RUNTIME_CONFIG_KEYS.items():
             with self.subTest(key=key):
@@ -164,6 +210,7 @@ class RuntimeConfigSchemaParityTests(unittest.TestCase):
             "retrieval.temporal_llm_provider_id": "",
             "retrieval_advanced.embedding_failure_cooldown_threshold": 2,
             "retrieval_advanced.embedding_failure_cooldown_seconds": 30.0,
+            "retrieval_advanced.short_message_embedding_cache_ttl_seconds": 600.0,
             "conversation_memory.observe_inline_timeout_seconds": 0.04,
         }
         for full_key, expected_default in expected_defaults.items():

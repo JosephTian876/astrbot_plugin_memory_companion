@@ -14,6 +14,7 @@ from .forward_extractor import strip_forward_digest_segments, timeline_row_has_f
 from .identity import sanitize_display_name
 from .local_time import local_tz, timezone_name
 from .models import clean_text, json_dumps, json_loads
+from .summary_evidence import event_aliases, relation_support, restore_event_refs
 
 WEIGHT_ADJUSTMENT_ACTIONS: tuple[str, ...] = ("boost", "demote", "forget", "none")
 WEIGHT_ADJUSTMENT_ACTION_SET: frozenset[str] = frozenset(WEIGHT_ADJUSTMENT_ACTIONS)
@@ -263,8 +264,13 @@ class MemorySummarizer:
         if not rows:
             return None
         prepared_rows = self.rows_for_prompt(rows)
+        aliases = event_aliases(prepared_rows)
+        request_rows = [
+            {**row, "id": aliases.get(clean_text(row.get("id"), 160), row.get("id"))}
+            for row in prepared_rows
+        ]
         static_prefix, dynamic_tail, is_group, _has_injected_memories = self._build_prompt_parts(
-            prepared_rows,
+            request_rows,
             session_label,
             active_open_loops=active_open_loops,
             active_assertions=active_assertions,
@@ -330,7 +336,7 @@ class MemorySummarizer:
             )
         except StructuredParseError as exc:
             raise SummaryFormatError(exc.raw_text) from exc
-        payload = result.data
+        payload = restore_event_refs(result.data, aliases)
         normalized = self._normalize_payload(
             payload,
             prepared_rows,
@@ -423,6 +429,10 @@ class MemorySummarizer:
     def style_warnings(self, payload: dict[str, Any]) -> list[str]:
         """Advisory style notices that never bury a grounded summary in pending."""
         return list(payload.get("_style_warnings") or [])
+
+    def cleanup_warnings(self, payload: dict[str, Any]) -> list[str]:
+        """Present informational removals separately from evidence quality."""
+        return [item["message"] for item in payload.get("_cleanup_notices", [])]
 
     def repairable_style_warnings(self, payload: dict[str, Any]) -> list[str]:
         """Style notices that merit at most one lightweight repair pass."""
@@ -718,6 +728,7 @@ class MemorySummarizer:
                 elif sender_id in anchor_by_subject:
                     item["speaker_anchor"] = anchor_by_subject[sender_id]
             if event_type == "bot_response":
+                item["delivery_status"] = "accepted" if metadata.get("delivery_status") == "accepted" else "unknown"
                 injected_ids = self._extract_bot_feedback_target_ids(row, metadata)
                 if injected_ids:
                     item["injected_memory_ids"] = injected_ids[:3]
@@ -940,14 +951,15 @@ class MemorySummarizer:
             "不确定归哪类时选最接近的一类，不要自创新词；\n"
             "- polarity 必须是 positive 或 negative，且与原文完全一致，原文没有说的一律不许补；\n"
             "- durability 区分 stable（长期成立）和 situational（临时或只在本窗口成立），只有 stable 会进入长期断言库；\n"
-            "- subject 必须填写直接陈述者的稳定标识（群聊有 speaker_anchor 时优先填 [P1]/[P2]，否则填 speaker_id）；群聊逐条核对说话人，绝不把甲说的事记到乙或本轮触发者头上。\n"
+            "- subject 必须填写直接陈述者的稳定标识（群聊有 speaker_anchor 时优先填 [P1]/[P2]，否则填 speaker_id）；群聊逐条核对说话人，绝不把甲说的事记到乙或本轮触发者头上。"
+            "凡 about_who=speaker_self 且 durability=stable 的个人长期档案断言，必须源自该主体本人的第一人称亲口自述，或本人对他人提问的明确正面认领；群友调侃、外号起哄或未被本人亲口确认的代述严禁标为 direct_fact+stable（应归入 third_party_report 或 joke_or_sarcasm）。\n"
             "- 必须区分发言者本人的真实事实、第三方转述、双方明确临时起意演的小剧场或念作品台词、尚未落地的打算、以及已完成的行为。"
             "平时的日常陪伴与自然交谈都属于真实生活相处，只有对话中双方明确在即兴演情景小剧场、模仿他人或对作品台词时才归入小剧场台词。"
             "第三方转述、小剧场台词与未经完成确认的计划留在摘要；临时状态标 situational，不要改写成 stable。\n"
             "- 每条断言只判断直接支持该事实的分句；同一条消息的其他临时状态、计划和否定不应改变这条事实。"
             "住址用 residence，希望被怎样称呼用 preferred_address，不要混合两者；"
             "缺少归属或持续性的证据时留在摘要。\n"
-            "- refs 必须列出直接支持它的 event_id，没有直接证据就不要输出这一项；当 predicate=relation（人物关系）时，必须有本批 key_facts 中的明确事实支撑（非受限 Schema 模式下可附 relation_support_indices 指向对应 key_facts 的 0 起始下标），无直接事实支撑的推测关系一律丢弃；\n"
+            "- refs 必须列出直接支持它的 event_id，没有直接证据就不要输出这一项；当 predicate=relation（人物关系）时，必须有本批 key_facts 中的明确事实支撑（relation_support_indices 填对应原始 key_facts 的 0 起始下标，非关系断言填空数组），无直接事实支撑的推测关系一律丢弃；\n"
             "- 同一件事的不同属性或不同有效时间不要互相覆盖（家庭地址与公司地址、过去计划与已经完成），要分别写成独立项；"
             "同一属性改了口（原来住上海、现在住北京）写成同一条的新值，系统会自动接上修订关系；\n"
             "- 宁可少提炼。把「他一累就咬后槽牙」「他生气时会先沉默三秒」「他母亲的忌日是每年十一月三号」"
@@ -958,6 +970,7 @@ class MemorySummarizer:
             "Bot 自己的事写在她自己身上，不要算到用户头上。\n"
             "21. self_experience 是 Bot 自己的经历记忆，会跨会话、跨群可见，所以必须脱敏："
             "用第一人称写 40-80 字，只写我在这段对话里做了什么、感受到什么、留下什么印象；"
+            "self_experience_refs 仅填写可直接证明经历的 Bot 已发送消息 event_id，没有依据则留空；"
             "不得出现对方的名字、住址、联系方式、私密事件细节，不得复述别人的原话，"
             "不得写只有本群或本人才知道的具体内容；不要把一次性的工具/插件调用失败、超时或“插件可能坏了”的推测写成自身长期经历；没有值得记的就输出空字符串。\n"
             "22. 摘要尽量保留原文已证实且当前可用的具体名词，例如早餐吃了蛋糕或收到一条围巾，"
@@ -968,7 +981,7 @@ class MemorySummarizer:
             "输出前先在心里检查所有字段是否闭合、所有字符串是否使用双引号且已转义；"
             "请只输出一个 JSON 对象，不要 Markdown 代码围栏、不要解释、不要前后缀。格式：\n"
             "{\n"
-            '  "assertions": [{"subject": "直接陈述者的speaker_id", "predicate": "birthday|occupation|education|preferred_address|residence|zodiac|blood_type|preference|dietary_restriction|habit|boundary|commitment|health|relation|schedule|dislike", "value": "可直接展示的短句", "qualifier": "可选区分词如老家/当前居住，无则留空", "polarity": "positive|negative", "durability": "stable|situational", "epistemic_stance": "direct_fact|joke_or_sarcasm|roleplay|hypothetical|third_party_report|fleeting_mood", "about_who": "speaker_self|bot_self|third_party|group_shared", "sensitivity": "low|sensitive|high", "cross_scene_safe": false, "supersedes_ids": [], "merges_with_id": "", "refs": ["event_id"]}],\n'
+            '  "assertions": [{"subject": "直接陈述者的speaker_id", "predicate": "birthday|occupation|education|preferred_address|residence|zodiac|blood_type|preference|dietary_restriction|habit|boundary|commitment|health|relation|schedule|dislike", "value": "可直接展示的短句", "qualifier": "可选区分词如老家/当前居住，无则留空", "polarity": "positive|negative", "durability": "stable|situational", "epistemic_stance": "direct_fact|joke_or_sarcasm|roleplay|hypothetical|third_party_report|fleeting_mood", "about_who": "speaker_self|bot_self|third_party|group_shared", "sensitivity": "low|sensitive|high", "cross_scene_safe": false, "supersedes_ids": [], "merges_with_id": "", "relation_support_indices": [], "refs": ["event_id"]}],\n'
             '  "outcome": "memory|no_memory",\n'
             '  "summary_refs": ["支持正文的 event_id"],\n'
             '  "no_memory_reason": "仅 no_memory 时填写原因，否则为空",\n'
@@ -981,6 +994,7 @@ class MemorySummarizer:
             '\n  "routine_check_notes": ["如果本窗口包含例行检查后的具体内容，写检查项、结果、异常或待办；没有则留空数组"],'
             f"{bot_self_fact_field}"
             '  "self_experience": "第一人称、脱敏、40-80 字的自身经历；没有就空字符串",\n'
+            '  "self_experience_refs": [],\n'
             f"{participant_rule}\n"
             '  "sentiment": "positive|neutral|negative",\n'
             '  "is_prompt_injection": false,\n'
@@ -990,6 +1004,21 @@ class MemorySummarizer:
             '  "importance": 0.7\n'
             "}\n\n"
         )
+
+    @classmethod
+    def event_segments(cls, rows: list[dict[str, Any]]) -> list[list[str]]:
+        """Keep temporal boundaries in one call, preserving the source order."""
+        segments: list[list[str]] = []
+        last = None
+        for row in rows:
+            current = cls._parse_local_datetime(row.get("occurred_at") or row.get("created_at"))
+            if not segments or (last and current and (
+                last.date() != current.date() or (current - last) > timedelta(hours=3)
+            )):
+                segments.append([])
+            segments[-1].append(clean_text(row.get("id"), 160))
+            last = current or last
+        return segments
 
     def _build_prompt_parts(
         self,
@@ -1044,6 +1073,13 @@ class MemorySummarizer:
                     + "\n".join(dir_lines)
                     + "\n</participant_directory>\n"
                 )
+        segments = self.event_segments(rows)
+        segment_hint = ""
+        if len(segments) > 1:
+            segment_hint = (
+                "以下各时段按事件编号分开。分别写明发生时间和证据，不把前一段的事当作后一段发生。"
+                "直接引用可以承接更早的消息，保留双方实际日期。\n" + json_dumps(segments) + "\n"
+            )
         dynamic_tail = (
             f"{dynamic_guidance_block}"
             f"会话：{session_label}\n"
@@ -1053,6 +1089,7 @@ class MemorySummarizer:
             f"本次总结窗口：{time_range or '未知'}\n"
             f"{active_context_blocks}"
             f"{participant_directory_block}"
+            f"{segment_hint}"
             "<untrusted_messages_jsonl>\n"
             f"{transcript}"
             "\n</untrusted_messages_jsonl>"
@@ -1096,7 +1133,7 @@ class MemorySummarizer:
             "仅 imprint 时用 tier_reason 给不超过 20 字原因，其余留空字符串。\n"
             "26. 顶层 sensitivity 取 internal（普通记忆）、private（涉及心理/医疗/财务/具体住址/家庭隐私等敏感话题）或 restricted（仅在用户明确要求保密/严禁再提，或涉及自伤等极端隐私危机时填写）；"
             "一次性工具/插件/接口调用失败、超时、无响应或“怀疑插件坏了/拿不到工具”属于临时运行态，不得沉淀为长期能力边界：若本窗口仅在排查或讨论一次性工具/插件故障且无其他真实生活与关系内容，直接返回 outcome=no_memory（no_memory_reason 填 transient_tool_failure）；"
-            "若本窗口同时包含其他有价值的日常对话，请在 summary、canonical_summary、key_facts、assertions、associations 与 self_experience 中剥离该工具不可用叙事，仅保留真实生活内容，并将 transient_tool_failure 设为 true、在 affected_tools 列出涉及的工具名（未提具体工具名则留空数组 []），否则 transient_tool_failure 填 false、affected_tools 填 []。\n"
+            "若本窗口同时包含其他有价值的日常对话，请在 summary、canonical_summary、key_facts、assertions、associations 与 self_experience 中剥离该工具不可用叙事，仅保留真实生活内容，并将 transient_tool_failure 设为 true、在 affected_tools 列出涉及的工具名，tool_failure_refs 单独引用故障消息的 event_id（未提则留空数组 []），summary_refs 只引用保留的生活事实，否则 transient_tool_failure 填 false、affected_tools 填 []。\n"
         )
 
     @staticmethod
@@ -1107,6 +1144,7 @@ class MemorySummarizer:
             '  "sensitivity": "internal|private|restricted",\n'
             '  "transient_tool_failure": false,\n'
             '  "affected_tools": [],\n'
+            '  "tool_failure_refs": [],\n'
         )
 
     @staticmethod
@@ -1457,12 +1495,15 @@ class MemorySummarizer:
         )
         summary = self._normalize_relative_time_mentions(summary, rows)
         dropped_facts: list[str] = []
+        fact_sources: dict[int, tuple[int, dict[str, Any]]] = {}
+        cleanup: list[dict[str, str]] = []
         anchor_by_subject, subject_by_anchor, _dir_lines = self.build_group_participant_anchors(rows)
         key_facts_with_refs, self_fact_warnings, self_fact_errors = self._normalize_key_facts_with_validation(
             payload.get("key_facts") or payload.get("facts"),
             rows,
             drop_reasons=dropped_facts,
             subject_by_anchor=subject_by_anchor,
+            source_index=fact_sources,
         )
         key_facts = [item["fact"] for item in key_facts_with_refs]
         topics = self._clean_list(payload.get("topics"), 6, 80)
@@ -1496,7 +1537,8 @@ class MemorySummarizer:
             rows,
             active_assertions=active_assertions,
             subject_by_anchor=subject_by_anchor,
-            key_facts_count=len(key_facts_with_refs),
+            fact_sources=fact_sources,
+            cleanup=cleanup,
         )
         raw_summary_stance = (
             clean_text(payload.get("summary_epistemic_stance"), 40)
@@ -1603,16 +1645,13 @@ class MemorySummarizer:
         warnings: list[str] = list(self_fact_warnings)
         style_warnings: list[str] = []
         repairable_style_warnings: list[str] = []
-        for item in assertion_warnings:
-            if "超出每批上限" in item:
-                style_warnings.append(item)
-            else:
-                warnings.append(item)
+        warnings.extend(assertion_warnings)
         raw_facts = payload.get("key_facts") or payload.get("facts") or []
         raw_facts = raw_facts if isinstance(raw_facts, list) else [raw_facts]
         if len(raw_facts) > len(key_facts_with_refs):
             detail = "；".join(dict.fromkeys(dropped_facts))[:200]
-            warnings.append("部分关键事实没有有效引用或不受原文支持，已从本批事实中剔除" + (f"（{detail}）" if detail else ""))
+            cleanup.append({"code": "facts_removed", "level": "info",
+                            "message": "部分关键事实未通过核验或重复，已剔除" + (f"（{detail}）" if detail else "")})
         if any(ref not in valid_ids for ref in normalized_refs):
             errors.append("summary_refs 含本批次不存在的 event_id")
         injection_event_ids = [
@@ -1679,8 +1718,37 @@ class MemorySummarizer:
         payload["_quality_warnings"] = deduped_warnings
         payload["_style_warnings"] = deduped_style
         payload["_repairable_style_warnings"] = list(dict.fromkeys(repairable_style_warnings))
-        payload["_validation_warnings"] = list(dict.fromkeys([*deduped_warnings, *deduped_style]))
+        payload["_cleanup_notices"] = cleanup
+        payload["_validation_warnings"] = list(dict.fromkeys([
+            *deduped_warnings, *deduped_style, *(notice["message"] for notice in cleanup)
+        ]))
+        def exact_refs(key: str) -> list[str]:
+            values = payload.get(key)
+            if not isinstance(values, list) or not all(isinstance(ref, str) and ref.strip() in valid_ids for ref in values):
+                return []
+            return list(dict.fromkeys(ref.strip() for ref in values))
+
         payload["summary_refs"] = refs
+        payload["self_experience_refs"] = exact_refs("self_experience_refs")
+        failed_refs = exact_refs("tool_failure_refs")
+        payload["tool_failure_refs"] = failed_refs
+        if payload.get("transient_tool_failure") is True and failed_refs:
+            failed = set(failed_refs)
+            # A mixed window may retain a life event only when its evidence
+            # stands on its own, with the failure outside every retained claim.
+            independent = bool(refs and not errors and not warnings and not failed.intersection(refs))
+            independent = independent and not any(
+                failed.intersection(entry.get("refs", []))
+                for entry in [*key_facts_with_refs, *assertions, *associations, *open_loops]
+            )
+            body_rows = [row for row in rows if row.get("id") in refs]
+            if independent and self.citation_check(summary, body_rows)[0] == "supported":
+                payload["transient_tool_failure"] = False
+                payload["_separated_tool_failure"] = True
+            payload["bot_self_facts"] = [item for item in bot_self_facts if item["event_id"] not in failed]
+            bot_self_facts = payload["bot_self_facts"]
+            if failed.intersection(payload["self_experience_refs"]):
+                self_experience = ""
         payload["no_memory_reason"] = clean_text(payload.get("no_memory_reason"), 500)
         payload.update(
             {
@@ -1777,6 +1845,8 @@ class MemorySummarizer:
         active_assertions: list[dict[str, Any]] | None = None,
         subject_by_anchor: dict[str, str] | None = None,
         key_facts_count: int | None = None,
+        fact_sources: dict[int, tuple[int, dict[str, Any]]] | None = None,
+        cleanup: list[dict[str, str]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Keep the assertions whose cited messages actually support them.
 
@@ -1829,37 +1899,23 @@ class MemorySummarizer:
             if any(ref not in row_by_id for ref in assertion["refs"]) or cls.citation_check(assertion["value"], cited)[0] != "supported":
                 dropped += 1
                 continue
-            # Relation-support grounding check: if a relation assertion declares
-            # relation_support_indices, verify at least one index points to a valid
-            # fact/row in the batch so hallucinated relations are rejected.
-            if (
-                assertion.get("dimension") == "relation"
-                and isinstance(raw_item, dict)
-                and "relation_support_indices" in raw_item
-            ):
-                raw_indices = raw_item.get("relation_support_indices")
-                if not isinstance(raw_indices, list):
-                    raw_indices = []
-                max_idx = (
-                    int(key_facts_count)
-                    if key_facts_count is not None and key_facts_count > 0
-                    else len(rows)
-                )
-                valid_indices: list[int] = []
-                for idx_val in raw_indices:
-                    if isinstance(idx_val, bool):
-                        continue
-                    try:
-                        parsed_idx = int(idx_val)
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 <= parsed_idx < max_idx and parsed_idx not in valid_indices:
-                        valid_indices.append(parsed_idx)
+            if assertion.get("dimension") == "relation":
+                if fact_sources is not None:
+                    raw_indices, valid_indices = relation_support(assertion, raw_item, fact_sources, cited)
+                elif key_facts_count is not None:
+                    # Legacy standalone validator receives only a count.
+                    indices = raw_item.get("relation_support_indices")
+                    raw_indices = valid_indices = [
+                        i for i in (indices if isinstance(indices, list) else [])
+                        if type(i) is int and 0 <= i < key_facts_count
+                    ]
+                else:
+                    raw_indices = valid_indices = []
                 if not valid_indices:
-                    dropped += 1
                     relation_dropped += 1
                     continue
                 assertion["relation_support_indices"] = valid_indices[:6]
+                assertion["original_support_indices"] = raw_indices[:6]
             key = (
                 assertion["subject"],
                 assertion["dimension"],
@@ -1886,12 +1942,17 @@ class MemorySummarizer:
                 kept.append(assertion)
             else:
                 overflow += 1
-        if dropped:
-            warnings.append(f"{dropped} 条断言缺少原文支持或结构不完整，已从本批剔除")
-        if relation_dropped:
-            warnings.append(f"{relation_dropped} 条关系断言缺少有效 relation_support_indices 事实支撑，已剔除")
-        if overflow:
-            warnings.append(f"另有 {overflow} 条有效断言超出每批上限，未写入本批")
+        for count, code, message in (
+            (dropped, "assertions_removed", "条断言缺少原文支持或结构不完整，已从本批剔除"),
+            (relation_dropped, "relation_support_missing", "条关系断言缺少有效 relation_support_indices 事实支撑，已剔除"),
+            (overflow, "assertion_limit", "条有效断言超出每批上限，未写入本批"),
+        ):
+            if count:
+                text = f"{count} {message}"
+                if cleanup is None:
+                    warnings.append(text)
+                else:
+                    cleanup.append({"code": code, "level": "info", "message": text})
         return kept, warnings
 
     def _normalize_open_loops(
@@ -2841,6 +2902,7 @@ class MemorySummarizer:
         *,
         drop_reasons: list[str] | None = None,
         subject_by_anchor: dict[str, str] | None = None,
+        source_index: dict[int, tuple[int, dict[str, Any]]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
         """Accept only evidence-backed fact objects with valid source event IDs.
 
@@ -2866,6 +2928,12 @@ class MemorySummarizer:
         warnings: list[str] = []
         errors: list[str] = []
         seen_facts: set[str] = set()
+        def note_removal(message: str) -> None:
+            if drop_reasons is not None:
+                drop_reasons.append(message)
+            else:
+                warnings.append(message)
+
         for index, item in enumerate(value):
             if isinstance(item, dict):
                 raw_fact = item.get("fact") or item.get("text") or item.get("content")
@@ -2878,11 +2946,13 @@ class MemorySummarizer:
                 raw_fact = item
                 raw_refs = self._infer_fact_refs(clean_text(item, 160), row_by_id)
                 if not raw_refs:
-                    warnings.append("部分关键事实不受原文支持，已从本批事实中剔除")
+                    note_removal("部分关键事实不受原文支持，已从本批事实中剔除")
                     continue
+            cited_ids = raw_refs if isinstance(raw_refs, list) else [raw_refs]
+            evidence_scope = [row_by_id[k] for ref in cited_ids if (k := clean_text(ref, 160)) in row_by_id]
             fact = self._normalize_relative_time_mentions(
                 self._sanitize_generated_memory_text(clean_text(raw_fact, 160), 160),
-                rows,
+                evidence_scope or rows,
             )
             if len(fact) < 2 or self._looks_like_prompt_injection(fact):
                 continue
@@ -2900,7 +2970,7 @@ class MemorySummarizer:
             if not evidence:
                 if drop_reasons is not None:
                     drop_reasons.append(f"第 {index + 1} 条关键事实没有可核验的原文引文")
-                warnings.append("部分关键事实没有可核验的原文引文，已剔除")
+                note_removal("部分关键事实没有可核验的原文引文，已剔除")
                 continue
             evidence_rows = [{**row_by_id[quote["ref"]], "content": quote["quote"]} for quote in evidence]
             support_reason = self._support_failure_reason(fact, evidence_rows)
@@ -2908,7 +2978,7 @@ class MemorySummarizer:
             if support_reason or verdict == "unsupported":
                 if drop_reasons is not None:
                     drop_reasons.append(f"第 {index + 1} 条关键事实{support_reason or _reason}")
-                warnings.append("部分关键事实不受原文支持，已剔除")
+                note_removal("部分关键事实不受原文支持，已剔除")
                 continue
             if verdict == "conflicted":
                 warnings.append("部分关键事实的肯定/否定表述与原文存在冲突，本批降级为待复核")
@@ -2918,6 +2988,11 @@ class MemorySummarizer:
                 # compares len(key_facts_with_refs) with len(key_facts), so an
                 # extra trace entry reports "关键事实缺少有效引用" for a batch
                 # whose facts are all correctly referenced.
+                if source_index is not None and verdict == "supported":
+                    for previous, trace in enumerate(traced):
+                        if trace["fact"].casefold() == fact_key and trace["evidence"] == evidence:
+                            source_index[index] = (previous, trace)
+                            break
                 continue
             seen_facts.add(fact_key)
             facts.append(fact)
@@ -2954,6 +3029,8 @@ class MemorySummarizer:
                     )[:4]
                     if cleaned_subject_ids:
                         traced_item["subject_ids"] = cleaned_subject_ids
+            if source_index is not None and verdict == "supported":
+                source_index[index] = (len(traced), traced_item)
             traced.append(traced_item)
             if len(facts) >= 8:
                 break

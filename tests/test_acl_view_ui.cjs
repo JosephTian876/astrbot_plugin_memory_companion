@@ -280,6 +280,33 @@ test("matrix mode renders connectivity checker, 6-state effective cells, and pag
   const page2 = aclView.render(data, makeHost());
   assert.ok(page2.includes("第 2 / 2 页（共 20 个窗口）"));
   assert.ok(page2.includes("测试群聊15"));
+  aclView.uiState.matrixReaderPage = 0;
+  const crossed = aclView.render(data, makeHost());
+  assert.ok(crossed.includes('data-mx-reader="follow"'));
+  assert.equal((crossed.match(/class="acl-mx-cell" type="button"/g) || []).length, 8 * 12);
+  assert.equal((crossed.match(/data-eff="self"/g) || []).length, 0);
+  aclView.uiState.matrixReaderPage = null;
+});
+
+test("compact server defaults apply to cross-page cells without inventing deny rules", () => {
+  const data = makeSyntheticFixture();
+  data.windows = Array.from({length: 212}, (_, i) => ({
+    scope:"group", id:"x"+i, memory_count:220-i, is_system:false, display_name:"群"+i,window_category:"group"
+  }));
+  data.rules=[]; data.effective_pairs=[];
+  data.diagnostics.route_defaults={
+    classes:Object.fromEntries(data.windows.map(w=>["group:"+w.id,0])),
+    verdicts:{"0>0":{owner_scope:"group", reader_scope:"group",effective_state:"implicit_allow",
+                      effective_allowed:true,reason_zh:"依据服务端默认策略"}},
+  };
+  aclView.uiState.mode="matrix";
+  aclView.uiState.matrixPage=17;
+  aclView.uiState.matrixReaderPage=0;
+  const view=aclView.render(data, makeHost());
+  assert.ok(view.includes('data-owner-key="group:x211" data-reader-key="group:x0"'));
+  assert.ok(view.includes('data-reason="依据服务端默认策略"'));
+  aclView.uiState.matrixPage=0;
+  aclView.uiState.matrixReaderPage=null;
 });
 
 test("all 5 scenario presets build accurate batch plans while preserving tri-state null overrides", () => {

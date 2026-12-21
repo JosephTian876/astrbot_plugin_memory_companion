@@ -2157,7 +2157,7 @@ class HistoricalChatImporter:
             ):
                 raise ValueError("所选私聊上下文不存在，或用户、Bot 与会话不一致")
         else:
-            session_id = await self.store.preferred_private_session_id(user_id, bot_id)
+            session_id = await self.store.preferred_private_session_id(user_id, bot_id, platform=platform)
             if session_id and ":" in session_id:
                 platform = clean_text(session_id.split(":", 1)[0], 40) or platform
         if not session_id:
@@ -2254,6 +2254,9 @@ class HistoricalChatImporter:
                         "raw_speaker": item["speaker"],
                         "message_id": item["message_id"],
                         "source": "historical_chat_import",
+                        "owner_bot_id": bot_id,
+                        "participant_user_id": user_id,
+                        "platform": platform,
                         "source_kind": clean_text(item.get("source_kind"), 40)
                         or clean_text(manifest.get("source_kind"), 40)
                         or "text_file",
@@ -2313,6 +2316,7 @@ class HistoricalChatImporter:
                     "new_timeline_count": len(newly_inserted_ids),
                     "reused_timeline_count": len(timeline_ids) - len(newly_inserted_ids),
                     "summarized_source_message_count": len(messages_to_summarize),
+                    "session_confirmed": True,
                     "segment_count": len(db_segments),
                     "subject_person_id": subject_person_id,
                 }
@@ -3474,11 +3478,14 @@ class HistoricalChatImporter:
         if int(checkpoint.get("version") or 0) >= self.IDENTITY_LINKS_VERSION:
             return batch
         user_id = clean_text(batch.get("user_id"), 120)
-        canonical_session = await self.store.preferred_private_session_id(
-            user_id,
-            clean_text(batch.get("bot_id"), 120),
-        )
-        canonical_session = canonical_session or clean_text(batch.get("session_id"), 200)
+        canonical_session = clean_text(batch.get("session_id"), 200)
+        if not stats.get("session_confirmed"):
+            # Only old imports may need the historical qq/default alias repair.
+            platform = clean_text(batch.get("platform"), 40) or canonical_session.partition(":")[0]
+            if platform:
+                canonical_session = await self.store.preferred_private_session_id(
+                    user_id, clean_text(batch.get("bot_id"), 120), platform=platform,
+                ) or canonical_session
         records = await self.store.list_chat_import_memories(clean_text(batch.get("id"), 120))
         entity_links: dict[str, dict[str, dict[str, str]]] = {}
         for record in records:

@@ -754,6 +754,9 @@ class CompanionMemoryLinkage:
     async def _authorized_records(self, request, *, limit, query: str = ""):
         """Resolve opaque host authority; never trust member IDs supplied in JSON."""
         authorize, config, scope = self._authorize_scope(request)
+        purpose = "summary" if limit <= 0 else "recall"
+        if request.get("purpose", purpose) != purpose:
+            raise ValueError("memory_read_authorization_required")
         store = getattr(self._service, "store", None)
         reader = getattr(store, "read_authorized_linked_memories", None)
         if not callable(reader):
@@ -1235,7 +1238,19 @@ class CompanionMemoryLinkage:
             return {"state": "ready", "ok": True, "counts": counts}
         except Exception as exc:
             logger.debug("[MemoryCompanion] scoped summary unavailable: %s", type(exc).__name__)
-            return {"state": "unavailable", "ok": False, "reason": "memory_read_authorization_unavailable"}
+            code = getattr(exc, "code", "") or (str(exc) if isinstance(exc, ValueError) else "")
+            if code in {"scoped_memory_reader_unavailable", "scoped_memory_authorization_required"}:
+                status, reason = "unsupported", "summary_contract_unavailable"
+            elif code in {
+                "memory_read_authorization_required", "memory_read_authorization_changed", "memory_registry_changed",
+                "account_link_memory_access_denied", "account_link_memory_scope_changed", "permission_revoked",
+                "bridge_disabled", "invalid authorized memory scope", "incomplete native private route",
+                "verified native login required",
+            } or isinstance(exc, PermissionError):
+                status, reason = "denied", "memory_read_authorization_unavailable"
+            else:
+                status, reason = "unavailable", "summary_read_failed"
+            return {"state": "unavailable", "ok": False, "status": status, "reason": reason}
 
 
 _SAFE_DENIAL_REASONS = frozenset({

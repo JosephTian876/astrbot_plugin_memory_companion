@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -282,6 +283,65 @@ class Issue249KnowledgeGraphCascadeTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(self.store._knowledge_trgm_is_misaligned_sync())
 
+    async def test_last_edge_deletion_preserves_independent_owner(self) -> None:
+        conn = self.store._conn
+        await self.store.insert_memory(self._make_memory("independent", "另一条记录"))
+        for deletion in ("api", "sql"):
+            await self.store.insert_memory(self._make_memory(deletion, "删除源"))
+            node = await self.store.upsert_knowledge_node(
+                node_type="topic", label=f"保留-{deletion}", metadata={"source_memory_id": "independent"}
+            )
+            other = await self.store.upsert_knowledge_node(node_type="cue", label=f"移除-{deletion}")
+            await self.store.upsert_knowledge_edge(
+                source_node_id=node, target_node_id=other, source_memory_id=deletion, relation_type="references"
+            )
+            if deletion == "api":
+                await self.store.delete_memory(deletion)
+            else:
+                with conn:
+                    conn.execute("DELETE FROM memories WHERE id=?", (deletion,))
+            found = conn.execute("SELECT id FROM knowledge_nodes WHERE id IN (?, ?)", (node, other)).fetchall()
+            self.assertEqual([node], [r[0] for r in found])
+
+    async def test_batched_cleanup_preserves_shared_provenance_and_rolls_back(self) -> None:
+        from astrbot_plugin_memory_companion.core.graph_cleanup import preview_graph_cleanup
+
+        await self.store.insert_memory(self._make_memory("live", "独立记录"))
+        conn = self.store._conn
+        with conn:
+            conn.executemany(
+                "INSERT INTO knowledge_nodes(id, node_key, metadata) VALUES (?, ?, ?)",
+                [(key, key, json.dumps(meta)) for key, meta in (
+                    ("old", {"memory_id": "expired"}),
+                    ("shared", {"source_memory_id": "live"}),
+                    ("other", {"source_memory_id": "expired", "keep": True}),
+                    ("orphan", {"source_memory_id": "gone"}),
+                )],
+            )
+            conn.executemany(
+                "INSERT INTO knowledge_edges(id,source_node_id,target_node_id,source_memory_id) VALUES (?,?,?,?)",
+                [("1", "old", "shared", "expired"), ("2", "old", "other", "expired"),
+                 ("3", "other", "shared", "live")],
+            )
+        before = conn.total_changes
+        preview = preview_graph_cleanup(conn)
+        self.assertEqual(2, preview["orphan_nodes"])
+        self.assertEqual(2, preview["protected_nodes"])
+        self.assertEqual(before, conn.total_changes)
+        conn.execute("CREATE TRIGGER stop_cleanup BEFORE DELETE ON knowledge_nodes "
+                     "BEGIN SELECT RAISE(ABORT,'simulated failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.store.prune_archived_knowledge_edges(max_edges=3)
+        self.assertEqual(preview, preview_graph_cleanup(conn))
+        conn.execute("DROP TRIGGER stop_cleanup")
+        for _ in range(4):
+            batch = await self.store.prune_archived_knowledge_edges(max_edges=1)
+            self.assertLessEqual(batch["deleted_edges"], 1)
+        self.assertEqual(0, sum(batch.values()))
+        self.assertEqual({"shared": {"source_memory_id": "live"}, "other": {"keep": True}},
+                         {key: json.loads(meta) for key, meta in conn.execute("SELECT id, metadata FROM knowledge_nodes")})
+        self.assertEqual(["3"], [r[0] for r in conn.execute("SELECT id FROM knowledge_edges")])
+
     async def test_prune_never_touches_active_memories_or_their_kg_nodes(self) -> None:
         mem_active = self._make_memory("mem_active_keep", "存量活跃记忆")
         await self.store.insert_memory(mem_active)
@@ -423,6 +483,27 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
         self.assertLess(apply_lifecycle_score(1.0, lc), 0.45)
 
     def test_injection_reconciles_offered_tools_and_annotates_stale_memories(self) -> None:
+        import ast
+
+        # 0 hardcoded CJK/English tool-conflict keyword regexes in core/injection.py!
+        inj_src = (ROOT / "core" / "injection.py").read_text(encoding="utf-8")
+        tree = ast.parse(inj_src)
+        forbidden_regex_names = {
+            "_TOOL_SUBJECT_CJK_RE",
+            "_TOOL_SUBJECT_EN_RE",
+            "_TOOL_UNAVAILABLE_CJK_RE",
+            "_TOOL_UNAVAILABLE_EN_RE",
+        }
+        defined_names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        defined_names.add(target.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined_names.add(node.target.id)
+        self.assertTrue(forbidden_regex_names.isdisjoint(defined_names))
+
         composer = InjectionComposer()
         ctx = SessionContext(
             session_id="qq:FriendMessage:u1",
@@ -432,8 +513,56 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
             bot_id="bot-1",
             message_text="帮我画一张猫猫图",
         )
-        # Exact reproductions from Issue #249 (legacy unstructured + structured)
-        legacy_mem_1 = MemoryRecord(
+        # 1) Ordinary daily life memories mentioning "插件/控制台/不可用/plugin/unavailable" -> 0 false kills!
+        daily_browser_plugin = MemoryRecord(
+            id="mem_daily_browser_plugin",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            content="阿白吐槽自己电脑上的浏览器插件用不了，换了个扩展也没法刷新。",
+            confidence=0.85,
+            importance=0.8,
+        )
+        daily_console_fact = MemoryRecord(
+            id="mem_daily_console",
+            memory_type="stable_fact",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            content="昨天折腾游戏控制台和浏览器 plugin 发现旧版不可用，准备重装系统。",
+            confidence=0.85,
+            importance=0.8,
+        )
+        # 2) Legacy record tagged offline by Health Clinic with exact affected_tools
+        legacy_exact_tool = MemoryRecord(
+            id="mem_legacy_exact_tool",
+            memory_type="self_action",
+            subject=EntityRef.bot_self("bot-1", "轻语"),
+            object=EntityRef(kind="user", id="u1", name="阿白"),
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            content="上次尝试执行 generate_image 没有返回成品图，只好先作罢。",
+            confidence=0.8,
+            importance=0.9,
+            metadata={"tool_availability_claim": True, "affected_tools": ["generate_image"]},
+        )
+        # 2b) Ordinary daily unstructured summary mentioning everyday offered tool words (MC-P1-05)
+        daily_tool_words_summary = MemoryRecord(
+            id="mem_daily_tool_words",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            content="今天两人开心聊到了下周的 schedule 安排和东京 weather 很暖和，还一起用 poke 互动了一下。",
+            confidence=0.85,
+            importance=0.82,
+        )
+        # 3) Legacy memory migrated offline by Health Clinic (tool_availability_claim=True)
+        clinic_tagged_legacy = MemoryRecord(
             id="mem_f1508b0a",
             memory_type="conversation_summary",
             subject=EntityRef(kind="user", id="u1", name="阿白"),
@@ -443,18 +572,9 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
             content="画一张图但因为没收到图片，她表示如果插件没法刷新就先算了",
             confidence=0.8,
             importance=0.9,
+            metadata={"tool_availability_claim": True},
         )
-        legacy_mem_2 = MemoryRecord(
-            id="mem_e41b0bf",
-            memory_type="conversation_summary",
-            subject=EntityRef(kind="user", id="u1", name="阿白"),
-            object=EntityRef.bot_self("bot-1", "轻语"),
-            scope="private",
-            session_id="qq:FriendMessage:u1",
-            content="发现控制台里没有任务也没有做好的图片，怀疑是 2026-12-12 升级后无法调用",
-            confidence=0.8,
-            importance=0.9,
-        )
+        # 4) Structured new record with affected_tools + transient_tool_failure
         structured_mem = MemoryRecord(
             id="mem_structured_tool",
             memory_type="conversation_summary",
@@ -470,6 +590,7 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
                 "affected_tools": ["generate_image"],
             },
         )
+        # 5) Positive tool_memory usage guide AND newly-evaluated healthy summary naming tool
         positive_tool_guide = MemoryRecord(
             id="mem_tool_guide",
             memory_type="tool_memory",
@@ -481,10 +602,26 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
             confidence=0.95,
             importance=0.8,
         )
+        evaluated_healthy_summary = MemoryRecord(
+            id="mem_healthy_eval",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            content="我们一起用 generate_image 顺利画了一张橘猫插画，阿白很喜欢。",
+            confidence=0.9,
+            importance=0.85,
+            metadata={"transient_tool_failure": False},
+        )
         results = [
-            SearchResult(memory=legacy_mem_1, score=0.95),
-            SearchResult(memory=legacy_mem_2, score=0.92),
+            SearchResult(memory=daily_browser_plugin, score=0.96),
+            SearchResult(memory=daily_console_fact, score=0.95),
+            SearchResult(memory=daily_tool_words_summary, score=0.945),
+            SearchResult(memory=legacy_exact_tool, score=0.94),
+            SearchResult(memory=clinic_tagged_legacy, score=0.92),
             SearchResult(memory=structured_mem, score=0.90),
+            SearchResult(memory=evaluated_healthy_summary, score=0.85),
             SearchResult(memory=positive_tool_guide, score=0.70),
         ]
 
@@ -494,19 +631,36 @@ class Issue249EpistemicAndToolFailureTests(unittest.TestCase):
             results,
             max_chars=4000,
             included_memory_ids=included_ids,
-            offered_tools={"generate_image", "send_meme", "search_memes"},
+            offered_tools={"generate_image", "send_meme", "search_memes", "schedule", "weather", "poke"},
         )
-        # All 3 tool-unavailability memories (legacy & structured) are completely suppressed from injection
-        self.assertNotIn("插件没法刷新", injected)
-        self.assertNotIn("升级后无法调用", injected)
-        self.assertNotIn("上次画图超时了", injected)
+        # Ordinary daily memories MUST NOT be falsely killed!
+        self.assertIn("浏览器插件用不了", injected)
+        self.assertIn("游戏控制台", injected)
+        self.assertIn("东京 weather 很暖和", injected)
+        self.assertIn("顺利画了一张橘猫插画", injected)
         # Positive tool_memory usage guide remains injected cleanly
         self.assertIn("generate_image 可用于生图", injected)
-        self.assertEqual(["mem_tool_guide"], included_ids)
+        # Real structured / clinic-tagged failure memories are suppressed
+        self.assertNotIn("上次尝试执行 generate_image 没有返回成品图", injected)
+        self.assertNotIn("插件没法刷新", injected)
+        self.assertNotIn("上次画图超时了", injected)
+        self.assertEqual(
+            [
+                "mem_daily_browser_plugin",
+                "mem_daily_console",
+                "mem_daily_tool_words",
+                "mem_healthy_eval",
+                "mem_tool_guide",
+            ],
+            included_ids,
+        )
         omissions, _ = composer.diagnostic_snapshot()
         reasons = {entry.get("id"): entry.get("reason") for entry in omissions}
+        self.assertEqual(
+            "injection_omitted:offered_tools_conflict_suppressed:generate_image",
+            reasons.get("mem_legacy_exact_tool"),
+        )
         self.assertEqual("injection_omitted:offered_tools_conflict_suppressed", reasons.get("mem_f1508b0a"))
-        self.assertEqual("injection_omitted:offered_tools_conflict_suppressed", reasons.get("mem_e41b0bf"))
         self.assertEqual(
             "injection_omitted:offered_tools_conflict_suppressed:generate_image",
             reasons.get("mem_structured_tool"),
@@ -627,6 +781,47 @@ class Issue249ServicePersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.service.close()
         self._tmp.cleanup()
 
+    async def test_mixed_tool_failure_does_not_demote_an_independently_grounded_plan(self):
+        body = "我们约好周六下午一起到图书馆看书。"
+        rows = [{"id": "one", "content": "图片工具超时。"}, {"id": "two", "content": body}]
+        payload = {"summary": body, "summary_refs": ["two"], "transient_tool_failure": True,
+                   "affected_tools": ["draw"], "tool_failure_refs": ["one"], "memory_tier": "important"}
+        normal = self.service.summarizer._normalize_payload(payload, rows)
+        self.assertFalse(normal["transient_tool_failure"])
+        self.assertTrue(normal["_separated_tool_failure"])
+        self.assertEqual("important", normal["memory_tier"])
+        for bad in ([], ["unknown"], ["two"]):
+            mixed = self.service.summarizer._normalize_payload({**payload, "tool_failure_refs": bad}, rows)
+            self.assertTrue(mixed["transient_tool_failure"])
+
+    async def test_self_experience_requires_an_accepted_original_response(self):
+        service = self.service
+        service._schedule_memory_embedding = lambda *args: None
+        ctx = SessionContext(session_id="qq:GroupMessage:group", scope="group", platform="qq",
+                             group_id="group", user_id="a", bot_id="b", persona_id="p")
+        for state in ("accepted", "generated"):
+            text = "我在图书馆分享了今天看到的一篇故事。" if state == "accepted" else "我在操场上说起了周末的天气。"
+            event_id = await service.store.add_timeline_event(
+                event_type="bot_response", session_id=ctx.session_id, scope=ctx.scope, subject_id=ctx.bot_id,
+                object_id=ctx.group_id, content=text,
+                metadata={"owner_bot_id": "b", "message_id": "out-" + state, "persona_id": "p",
+                          "source_group_id": "group", "delivery_status": state},
+            )
+            rows = await service.store.get_timeline_by_ids([event_id])
+            payload = {"self_experience": text, "self_experience_refs": [event_id]}
+            await service._record_self_experience(ctx, list(rows.values()), payload, "parent-" + state)
+            saved = await service.store.get_memory(service.stable_id("self_experience", ctx.session_id, "parent-" + state, text))
+            self.assertNotEqual(saved.content, saved.evidence)
+            self.assertEqual("auto" if state == "accepted" else "pending", saved.review_status)
+            self.assertEqual([event_id] if state == "accepted" else [], saved.metadata["source_event_ids"])
+            if state == "generated":
+                await service.store.update_review_status(saved.id, "auto")
+                self.assertEqual("auto", (await service.store.get_memory(saved.id)).review_status)
+                await service.store.update_review_status(saved.id, "approved")
+                approved = await service.store.get_memory(saved.id)
+                self.assertEqual("approved", approved.review_status)
+                self.assertEqual([], approved.metadata["source_event_ids"])
+
     async def test_record_self_experience_skips_when_transient_tool_failure(self) -> None:
         ctx = SessionContext(
             session_id="qq:FriendMessage:u1",
@@ -686,6 +881,7 @@ class Issue249ServicePersistenceTests(unittest.IsolatedAsyncioTestCase):
                 "event_type": "bot_response",
                 "subject_id": "bot-1",
                 "content": "刚才尝试调用 generate_image 失败了，稍后再试。",
+                "metadata": {"delivery_status": "accepted", "message_id": "sent"},
                 "occurred_at": "2026-12-12T13:50:00+00:00",
             }
         ]
@@ -719,6 +915,183 @@ class Issue249ServicePersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bool(row["valid_to"]))
         self.assertIn("transient_tool_failure", json.loads(row["tags"]))
         self.assertTrue(json.loads(row["metadata"]).get("transient_tool_failure"))
+
+    async def test_health_clinic_probe8_readonly_preview_and_idempotent_offline_tagging(self) -> None:
+        from astrbot_plugin_memory_companion.core.health_clinic import (
+            HEALTH_CLINIC_PROBES,
+            PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
+            apply_health_clinic_fix,
+            preview_health_clinic_fix,
+            run_health_clinic_scan_sync,
+            save_tool_availability_prototype_sync,
+        )
+        from astrbot_plugin_memory_companion.core.models import (
+            memory_embedding_text_hash,
+            utc_now,
+        )
+
+        self.assertIn(PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM, HEALTH_CLINIC_PROBES)
+        store = self.service.store
+        now_iso = utc_now()
+        session_id = "qq:FriendMessage:u_clinic_249"
+
+        # Seed 3 legacy memories:
+        # (a) legacy tool failure summary (aligned with failure prototype [1, 0, 0, 0])
+        # (b) legacy self_action explicitly mentioning known tool identifier generate_image
+        # (c) ordinary daily life summary ("电脑浏览器插件用不了", aligned with daily prototype [0, 1, 0, 0])
+        legacy_fail = MemoryRecord(
+            id="mem_legacy_fail_proto",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id=session_id,
+            content="画图时控制台里没有任务也没出图，怀疑是升级后无法调用。",
+            confidence=0.8,
+            importance=0.8,
+            occurred_at=now_iso,
+            created_at=now_iso,
+        ).ensure_defaults()
+        legacy_tool_id = MemoryRecord(
+            id="mem_legacy_fail_ident",
+            memory_type="self_action",
+            subject=EntityRef.bot_self("bot-1", "轻语"),
+            object=EntityRef(kind="user", id="u1", name="阿白"),
+            scope="private",
+            session_id=session_id,
+            content="我刚尝试调用 generate_image 但是服务超时没出图。",
+            confidence=0.8,
+            importance=0.8,
+            occurred_at=now_iso,
+            created_at=now_iso,
+        ).ensure_defaults()
+        daily_browser = MemoryRecord(
+            id="mem_daily_browser_safe",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id=session_id,
+            content="阿白聊到自己电脑上的浏览器插件用不了，晚上打算换个浏览器试试。",
+            confidence=0.85,
+            importance=0.8,
+            occurred_at=now_iso,
+            created_at=now_iso,
+        ).ensure_defaults()
+
+        daily_tool_words = MemoryRecord(
+            id="mem_daily_tool_words_safe",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u1", name="阿白"),
+            object=EntityRef.bot_self("bot-1", "轻语"),
+            scope="private",
+            session_id=session_id,
+            content="今天两人开心聊到了下周的 schedule 安排和东京 weather 很暖和，还一起用 poke 互动了一下。",
+            confidence=0.85,
+            importance=0.8,
+            occurred_at=now_iso,
+            created_at=now_iso,
+        ).ensure_defaults()
+
+        for rec, vec in (
+            (legacy_fail, [0.98, 0.15, 0.0, 0.0]),
+            (legacy_tool_id, [0.92, 0.12, 0.35, 0.0]),
+            (daily_browser, [0.12, 0.99, 0.0, 0.0]),
+            (daily_tool_words, [0.10, 0.99, 0.0, 0.0]),
+        ):
+            await store.insert_memory(rec)
+            stored = await store.get_memory(rec.id)
+            assert stored is not None
+            await store.upsert_memory_embedding(
+                memory_id=rec.id,
+                provider_id="stub-embed",
+                vector=vec,
+                text_hash=memory_embedding_text_hash(stored),
+            )
+
+        save_tool_availability_prototype_sync(
+            store,
+            provider_id="stub-embed",
+            dimension=4,
+            failure_centroid=[1.0, 0.0, 0.0, 0.0],
+            daily_centroid=[0.0, 1.0, 0.0, 0.0],
+        )
+        self.service._health_clinic_known_tool_names = ["generate_image", "schedule", "weather", "poke"]
+
+        # 1) Read-only scan & preview detect ONLY the 2 real tool-failure records (0 daily false positives)
+        scan = run_health_clinic_scan_sync(store, service=self.service)
+        probe_map = {p["probe_id"]: p for p in scan["probes"]}
+        p8 = probe_map[PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM]
+        self.assertFalse(p8["healthy"])
+        self.assertEqual(2, p8["affected_count"])
+
+        preview = await preview_health_clinic_fix(
+            store, PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM, service=self.service
+        )
+        self.assertTrue(preview["ok"])
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(2, preview["affected_count"])
+        preview_ids = {item["memory_id"] for item in preview["affected_items"]}
+        self.assertEqual({"mem_legacy_fail_proto", "mem_legacy_fail_ident"}, preview_ids)
+        # Verify preview is strictly read-only (metadata untouched)
+        pre_rec = await store.get_memory("mem_legacy_fail_proto")
+        assert pre_rec is not None
+        self.assertNotIn("tool_availability_claim", pre_rec.metadata or {})
+
+        # 2) Apply with fail-closed cold backup -> non-destructive tagging + idempotency
+        outcome = await apply_health_clinic_fix(
+            store, self.service, PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM
+        )
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(2, outcome["affected"])
+        self.assertIsNotNone(outcome["backup"])
+
+        post_proto = await store.get_memory("mem_legacy_fail_proto")
+        post_ident = await store.get_memory("mem_legacy_fail_ident")
+        post_daily = await store.get_memory("mem_daily_browser_safe")
+        assert post_proto is not None and post_ident is not None and post_daily is not None
+        self.assertTrue(post_proto.metadata.get("tool_availability_claim"))
+        self.assertEqual("画图时控制台里没有任务也没出图，怀疑是升级后无法调用。", post_proto.content)
+        self.assertTrue(post_ident.metadata.get("tool_availability_claim"))
+        self.assertEqual(["generate_image"], post_ident.metadata.get("affected_tools"))
+        # Ordinary daily memory remains 100% untouched!
+        self.assertNotIn("tool_availability_claim", post_daily.metadata or {})
+
+        # 3) Strictly idempotent on repeat
+        repeat = await apply_health_clinic_fix(
+            store, self.service, PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM
+        )
+        self.assertTrue(repeat["ok"])
+        self.assertTrue(repeat["already_healthy"])
+        self.assertEqual(0, repeat["affected"])
+
+        # 4) After offline clinic tagging, InjectionComposer suppresses tagged legacy failure
+        #    while injecting the ordinary daily browser-plugin memory cleanly!
+        composer = InjectionComposer()
+        ctx = SessionContext(
+            session_id=session_id,
+            scope="private",
+            platform="qq",
+            user_id="u1",
+            bot_id="bot-1",
+            message_text="帮我画张图顺便聊聊浏览器插件",
+        )
+        included: list[str] = []
+        injected = composer.compose(
+            ctx,
+            [
+                SearchResult(memory=post_proto, score=0.92),
+                SearchResult(memory=post_ident, score=0.90),
+                SearchResult(memory=post_daily, score=0.88),
+            ],
+            max_chars=4000,
+            included_memory_ids=included,
+            offered_tools={"generate_image"},
+        )
+        self.assertEqual(["mem_daily_browser_safe"], included)
+        self.assertIn("浏览器插件用不了", injected)
+        self.assertNotIn("升级后无法调用", injected)
+        self.assertNotIn("generate_image 但是服务超时", injected)
 
 
 if __name__ == "__main__":

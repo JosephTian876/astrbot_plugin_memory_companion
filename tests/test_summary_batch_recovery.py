@@ -49,9 +49,18 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         ctx = ctx or self.ctx
         return await self.service.store.add_timeline_event(
             event_type='user_message', session_id=ctx.session_id, scope=ctx.scope,
-            subject_id=ctx.user_id, object_id=ctx.bot_id, content=content, metadata={'sender_name': '小王'},
+            subject_id=ctx.user_id, object_id=ctx.bot_id, content=content, metadata={'sender_name': '小王', 'persona_id': ctx.persona_id},
             occurred_at='2026-09-15T01:00:00+00:00',
         )
+
+    def assert_prompt_sources(self, prompt, *event_ids):
+        from astrbot_plugin_memory_companion.core.summary_evidence import event_aliases
+        names = event_aliases([{"id": key} for key in event_ids])
+        rows = prompt.split("<untrusted_messages_jsonl>\n", 1)[1].split("\n</untrusted_messages_jsonl>", 1)[0]
+        self.assertCountEqual([names.get(key, key) for key in event_ids],
+                              [json.loads(line)["event_id"] for line in rows.splitlines()])
+        for original in names:
+            self.assertNotIn(original, rows)
 
     def payload(self, event_id):
         return {'outcome': 'memory', 'summary': '我和小王聊了无糖拿铁，觉得味道不错。',
@@ -86,6 +95,20 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         return await self.service.store.get_summary_batch(batch_id)
 
+    async def test_source_identity_change_while_summarizing_cannot_consume_the_event(self):
+        from astrbot_plugin_memory_companion.core.summary_batches import SummarySessionRevisionMismatchError
+        ctx = self.ctx
+        event_id = await self.event()
+        store = self.service.store
+        window = await store.unsummarized_timeline_window(session_id=ctx.session_id)
+        batch = await store.create_summary_batch(ctx.session_id, ctx.scope, window["rows"])
+        with store._conn:
+            store._conn.execute("UPDATE timeline SET metadata=json_set(metadata,'$.persona_id','changed') WHERE id=?", (event_id,))
+        with self.assertRaises(SummarySessionRevisionMismatchError):
+            await store.finish_summary_batch(batch, [event_id], no_memory=True, source_rows=window["rows"])
+        self.assertEqual("retry_pending", self.batches()[0]["state"])
+        self.assertEqual(1, len(await store.summary_batch_rows(batch)))
+
     async def test_new_summary_batch_persists_current_persona_id(self):
         ctx = SessionContext(
             session_id=self.ctx.session_id, scope='private', platform='qq',
@@ -99,6 +122,18 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         batch = self.batches()[0]
         self.assertEqual('persona-1', json.loads(batch['metadata'])['persona_id'])
+
+    async def test_current_persona_never_claims_a_missing_or_different_event_persona(self):
+        ctx = SessionContext(session_id=self.ctx.session_id, scope='private', platform='qq',
+                             user_id='u1', bot_id='b1', persona_id='active')
+        old_id = await self.event()
+        other = SessionContext(session_id=ctx.session_id, scope=ctx.scope, platform='qq',
+                               user_id='u1', bot_id='b1', persona_id='other')
+        await self.event(ctx=other)
+        self.use(Provider([self.payload(old_id)]))
+        self.assertFalse(await self.service.maybe_summarize_session(ctx, force=True))
+        self.assertEqual([], self.batches())
+        self.assertEqual(2, self.service.store._conn.execute("SELECT COUNT(*) FROM timeline WHERE summarized_at=''").fetchone()[0])
 
     async def test_recovery_quarantines_missing_persona_and_keeps_event_owned(self):
         self.config['memory_summary'].update({
@@ -587,7 +622,7 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         p = Provider([self.payload(new), self.payload(old)])
         self.use(p)
         self.assertTrue(await self.service.maybe_summarize_session(self.ctx))
-        self.assertIn(new, p.calls[0]['prompt'])
+        self.assert_prompt_sources(p.calls[0]['prompt'], new)
         self.assertNotIn(old, p.calls[0]['prompt'])
         self.assertTrue(await self.service.maybe_summarize_session(self.ctx))
         self.assertIn('纠正', p.calls[1]['prompt'])
@@ -1120,8 +1155,7 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(.01)
         self.assertEqual(1, len(provider.calls))
-        self.assertIn(first, provider.calls[0]['prompt'])
-        self.assertIn(cron_event, provider.calls[0]['prompt'])
+        self.assert_prompt_sources(provider.calls[0]['prompt'], first, cron_event)
         batch = self.batches()[0]
         self.assertEqual('completed', batch['state'])
         self.assertEqual('b1', json.loads(batch['metadata'])['owner_bot_id'])
@@ -1209,13 +1243,13 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.service.maybe_summarize_session(self.ctx)
         newer = await self.event()
         await self.service.maybe_summarize_session(self.ctx)
-        self.assertIn(fresh, provider.calls[0]['prompt'])
-        self.assertIn(old, provider.calls[1]['prompt'])
+        self.assert_prompt_sources(provider.calls[0]['prompt'], fresh)
+        self.assert_prompt_sources(provider.calls[1]['prompt'], old)
         self.assertNotIn(newer, provider.calls[1]['prompt'])
         self.assertEqual('completed', (await self.service.store.get_summary_batch(old_batch))['state'])
         provider.responses.append(self.payload(newer))
         await self.service.maybe_summarize_session(self.ctx)
-        self.assertIn(newer, provider.calls[2]['prompt'])
+        self.assert_prompt_sources(provider.calls[2]['prompt'], newer)
 
     async def test_budget_and_busy_slot_do_not_assign_new_originals(self):
         first = await self.event()

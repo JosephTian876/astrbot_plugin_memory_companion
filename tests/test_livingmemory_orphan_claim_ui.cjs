@@ -175,6 +175,9 @@ test("LivingMemory orphan claim UI: preview -> claim -> undo closed loop, anti-d
     apiTry: async (_fn, fallback) => fallback,
     apiGet: async (url, opts) => {
       apiCalls.push({ method: "GET", url, hasSignal: Boolean(opts && opts.signal) });
+      if (url === "/maintenance/livingmemory-orphans/status?undo_batch_id=lmclaim_testbatch01") {
+        return {batch_id:"lmclaim_testbatch01", can_undo:true, count:3, missing:0, changed:0};
+      }
       if (url === "/maintenance/livingmemory-orphans/status") {
         return {
           ok: true,

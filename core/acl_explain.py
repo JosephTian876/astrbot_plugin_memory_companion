@@ -13,7 +13,7 @@ directly without duplicating implicit-rule logic in frontend JavaScript.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .models import clean_text
@@ -207,7 +207,44 @@ def _scope_zh(scope: str) -> str:
     return "群聊" if scope == "group" else "私聊"
 
 
+def audience_block(owner, reader, speaker: str, actors: set[str], *, allowed: bool, sensitive: bool = False) -> str:
+    """Window rules grant a route. These conditions govern this particular audience."""
+    if not owner or not reader or reader[0]!="group" or owner==reader:
+        return ""
+    if sensitive:
+        return "cross_window_sensitive"
+    if owner[0]=="private" and allowed and owner[1]!=speaker:
+        return "group_private_memory_actor_not_current_sender"
+    if owner[0]=="group" and not allowed and (not speaker or actors!={speaker}):
+        return "other_group_audience"
+    return ""
+
+
 def evaluate_window_access(
+    owner_scope: str, owner_id: str, reader_scope: str, reader_id: str, ctx: AclEvaluationContext,
+    *, speaker_id: str | None = None, actor_id: str = "", restricted: bool = False,
+) -> WindowAccessVerdict:
+    route = _evaluate_window_route(owner_scope, owner_id, reader_scope, reader_id, ctx)
+    if not route.effective_allowed or reader_scope!="group" or (reader_scope,reader_id)==(owner_scope,owner_id):
+        return route
+    explicit = route.reason_code=="acl_allowed"
+    condition = ("只有本人发言时才可使用其已授权的普通私聊资料。" if owner_scope=="private"
+                 else "未授权时仅限当前发言人自己的公开资料。跨群使用群聊摘要需明确授权。" if not explicit
+                 else "仍需核对机器人、角色、敏感等级和有效期。")
+    if speaker_id is None:
+        return replace(route,conditional_note=condition,reason_zh=route.reason_zh+"。"+condition)
+    blocked = audience_block((owner_scope,owner_id),(reader_scope,reader_id),speaker_id,
+                             {actor_id} if actor_id else set(),allowed=explicit,sensitive=restricted)
+    if not blocked:
+        return route
+    if restricted:
+        condition="受限内容不能转述到其他窗口。"
+    step = AccessDecisionStep(5,"第 5 层 · 当前发言人与接收范围",False,True,blocked,condition)
+    return replace(route,effective_allowed=False,effective_state="implicit_deny",reason_code=blocked,
+                   reason_zh=condition,conditional_note=condition,steps=(*route.steps,step))
+
+
+def _evaluate_window_route(
     owner_scope: str,
     owner_id: str,
     reader_scope: str,
@@ -740,9 +777,9 @@ def build_effective_matrix_and_diagnostics(
 
     # Choose pairs to include in effective_pairs:
     # - Small/typical installations (<=30 windows): full all-pairs matrix
-    # - Large installations: all real-window pairs + all explicit-rule pairs
+    # - Large installations: exact policy classes and explicit overrides
     pair_keys: set[tuple[str, str, str, str]] = set()
-    target_set = win_list if len(win_list) <= full_matrix_limit else real_windows
+    target_set = win_list if len(win_list) <= full_matrix_limit else []
     for owner in target_set:
         os_ = clean_text(owner.get("scope"), 40)
         oid = clean_text(owner.get("id"), 160)
@@ -804,6 +841,14 @@ def build_effective_matrix_and_diagnostics(
                 "reason_code": verdict.reason_code,
                 "reason_zh": verdict.reason_zh,
             })
+
+    if len(win_list) > full_matrix_limit:
+        from .acl_matrix import compact_matrix
+        return effective_pairs, {
+            "real_window_count":len(real_windows), "system_window_count":len(win_list)-len(real_windows),
+            "redundant_rule_ids":redundant_rule_ids, "redundant_rules":redundant_rules,
+            "orphan_rule_ids":orphan_rule_ids, **compact_matrix(win_list,ctx,verdict_by_pair),
+        }
 
     # Diagnostics 2: real-window effective pair stats
     real_keys = {(clean_text(w.get("scope"), 40), clean_text(w.get("id"), 160)) for w in real_windows}

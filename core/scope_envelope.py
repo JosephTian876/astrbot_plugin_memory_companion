@@ -14,6 +14,7 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any
 
 
@@ -295,6 +296,177 @@ def extract_explicit_owner_bot_id(record: Any) -> str:
     return col_owner or meta_owner
 
 
+@lru_cache(maxsize=2048)
+def _cached_record_scope_envelope(
+    owner_bot_id_raw: Any,
+    scope_raw: Any,
+    platform_raw: Any,
+    group_id_raw: Any,
+    session_id_raw: Any,
+    visibility_raw: Any,
+    subj_kind_raw: Any,
+    subj_id_raw: Any,
+    obj_kind_raw: Any,
+    obj_id_raw: Any,
+    meta_owner_bot_id: Any,
+    meta_bot_id: Any,
+    meta_persona_id: Any,
+    meta_scope: Any,
+    meta_platform: Any,
+    meta_platform_family: Any,
+    meta_group_id: Any,
+    meta_session_id: Any,
+    meta_strict_session_only: Any,
+    meta_visibility: Any,
+    meta_visibility_ceiling: Any,
+) -> tuple[ScopeEnvelope, frozenset[str]]:
+    raw_platform = (
+        _clean_token(platform_raw, 80)
+        or _clean_token(meta_platform, 80)
+        or _clean_token(meta_platform_family, 80)
+    )
+    raw_platform_cf = raw_platform.casefold()
+    platform_family = normalize_platform_family(raw_platform) if raw_platform else ""
+
+    def _norm_bot(raw: Any) -> str:
+        bot_id = _clean_token(raw, 160)
+        if not bot_id:
+            return ""
+        lowered = bot_id.casefold()
+        if lowered in _PLACEHOLDER_BOT_IDS:
+            return ""
+        if raw_platform_cf and lowered == raw_platform_cf:
+            return ""
+        if platform_family and lowered == platform_family:
+            return ""
+        return bot_id
+
+    strict_ids: set[str] = set()
+    for raw in (owner_bot_id_raw, meta_owner_bot_id):
+        cleaned = _norm_bot(raw)
+        if cleaned:
+            strict_ids.add(cleaned)
+    if _clean_token(subj_kind_raw, 32).casefold() == "bot":
+        cleaned = _norm_bot(subj_id_raw)
+        if cleaned:
+            strict_ids.add(cleaned)
+    if _clean_token(obj_kind_raw, 32).casefold() == "bot":
+        cleaned = _norm_bot(obj_id_raw)
+        if cleaned:
+            strict_ids.add(cleaned)
+    full_ids = set(strict_ids)
+    cleaned_meta_bot = _norm_bot(meta_bot_id)
+    if cleaned_meta_bot:
+        full_ids.add(cleaned_meta_bot)
+
+    strict_bot_ids = frozenset(strict_ids)
+    bot_conflict = len(full_ids) > 1
+    owner_bot_id = next(iter(full_ids)) if len(full_ids) == 1 else ""
+
+    persona_id = normalize_persona_id(meta_persona_id)
+    direct_scope = normalize_scope(scope_raw)
+    meta_scope_norm = normalize_scope(meta_scope)
+    scope_conflict = bool(
+        direct_scope and meta_scope_norm and direct_scope != meta_scope_norm
+    )
+    scope = "" if scope_conflict else (direct_scope or meta_scope_norm)
+    has_conflict = bool(bot_conflict or scope_conflict)
+
+    group_id = _clean_token(group_id_raw, 160) or _clean_token(meta_group_id, 160)
+    session_id = _clean_token(session_id_raw, 200) or _clean_token(meta_session_id, 200)
+    user_id = (
+        _clean_token(subj_id_raw, 120)
+        if _clean_token(subj_kind_raw, 32).casefold() == "user"
+        else ""
+    )
+    strict_flag = bool(meta_strict_session_only)
+    if has_conflict:
+        ceiling = ""
+    else:
+        raw_vis = (
+            _clean_token(visibility_raw, 32)
+            or _clean_token(meta_visibility, 32)
+            or _clean_token(meta_visibility_ceiling, 32)
+        )
+        ceiling = normalize_visibility(raw_vis)
+
+    env = ScopeEnvelope._from_normalized(
+        owner_bot_id=owner_bot_id,
+        persona_id=persona_id,
+        scope=scope,
+        platform_family=platform_family,
+        group_id=group_id,
+        session_id=session_id,
+        strict_session_only=strict_flag,
+        visibility_ceiling=ceiling,
+        has_attribution_conflict=has_conflict,
+        platform=raw_platform,
+        user_id=user_id,
+    )
+    return env, strict_bot_ids
+
+
+def _extract_bot_ids_pair(
+    record: Any,
+    metadata: Mapping[str, Any],
+    raw_platform: str,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(strict_bot_ids, full_bot_ids)`` in one pass over ``record``.
+
+    ``strict_bot_ids`` excludes generic ``metadata["bot_id"]`` / ``record.bot_id``
+    (matching ``extract_specific_bot_ids(record, include_metadata_bot_id=False)``),
+    while ``full_bot_ids`` includes them (matching ``include_metadata_bot_id=True``).
+    """
+    raw_platform_cf = raw_platform.casefold()
+    platform_family = normalize_platform_family(raw_platform) if raw_platform else ""
+
+    def _norm_bot(raw: Any) -> str:
+        bot_id = _clean_token(raw, 160)
+        if not bot_id:
+            return ""
+        lowered = bot_id.casefold()
+        if lowered in _PLACEHOLDER_BOT_IDS:
+            return ""
+        if raw_platform_cf and lowered == raw_platform_cf:
+            return ""
+        if platform_family and lowered == platform_family:
+            return ""
+        return bot_id
+
+    strict_ids: set[str] = set()
+    for raw in (
+        _read_field(record, "owner_bot_id", ""),
+        metadata.get("owner_bot_id"),
+    ):
+        cleaned = _norm_bot(raw)
+        if cleaned:
+            strict_ids.add(cleaned)
+
+    for attr_name in ("subject", "object"):
+        entity = _read_field(record, attr_name, None)
+        if entity is not None and _clean_token(getattr(entity, "kind", ""), 32).casefold() == "bot":
+            cleaned = _norm_bot(getattr(entity, "id", ""))
+            if cleaned:
+                strict_ids.add(cleaned)
+
+    for kind_key, id_key in (("subject_kind", "subject_id"), ("object_kind", "object_id")):
+        if _clean_token(_read_field(record, kind_key, ""), 32).casefold() == "bot":
+            cleaned = _norm_bot(_read_field(record, id_key, ""))
+            if cleaned:
+                strict_ids.add(cleaned)
+
+    full_ids = set(strict_ids)
+    for raw in (
+        metadata.get("bot_id"),
+        _read_field(record, "bot_id", ""),
+    ):
+        cleaned = _norm_bot(raw)
+        if cleaned:
+            full_ids.add(cleaned)
+
+    return frozenset(strict_ids), frozenset(full_ids)
+
+
 def extract_specific_bot_ids(
     record: Any,
     *,
@@ -309,29 +481,8 @@ def extract_specific_bot_ids(
         return frozenset()
     metadata = _extract_metadata(record)
     raw_platform = _extract_raw_platform(record, metadata)
-    candidates: list[Any] = [
-        _read_field(record, "owner_bot_id", ""),
-        metadata.get("owner_bot_id"),
-    ]
-    if include_metadata_bot_id:
-        candidates.append(metadata.get("bot_id"))
-        candidates.append(_read_field(record, "bot_id", ""))
-
-    for attr_name in ("subject", "object"):
-        entity = _read_field(record, attr_name, None)
-        if entity is not None and _clean_token(getattr(entity, "kind", ""), 32).casefold() == "bot":
-            candidates.append(getattr(entity, "id", ""))
-
-    for kind_key, id_key in (("subject_kind", "subject_id"), ("object_kind", "object_id")):
-        if _clean_token(_read_field(record, kind_key, ""), 32).casefold() == "bot":
-            candidates.append(_read_field(record, id_key, ""))
-
-    bot_ids: set[str] = set()
-    for raw in candidates:
-        cleaned = normalize_owner_bot_id(raw, platform=raw_platform)
-        if cleaned:
-            bot_ids.add(cleaned)
-    return frozenset(bot_ids)
+    strict_ids, full_ids = _extract_bot_ids_pair(record, metadata, raw_platform)
+    return full_ids if include_metadata_bot_id else strict_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +542,37 @@ class ScopeEnvelope:
         )
         object.__setattr__(self, "platform", raw_platform)
         object.__setattr__(self, "user_id", _clean_token(self.user_id, 120))
+
+    @classmethod
+    def _from_normalized(
+        cls,
+        *,
+        owner_bot_id: str,
+        persona_id: str,
+        scope: str,
+        platform_family: str,
+        group_id: str,
+        session_id: str,
+        strict_session_only: bool,
+        visibility_ceiling: str,
+        has_attribution_conflict: bool,
+        platform: str,
+        user_id: str,
+    ) -> ScopeEnvelope:
+        """Construct a frozen envelope from already-normalized fields without re-running __post_init__."""
+        inst = object.__new__(cls)
+        object.__setattr__(inst, "owner_bot_id", owner_bot_id)
+        object.__setattr__(inst, "persona_id", persona_id)
+        object.__setattr__(inst, "scope", scope)
+        object.__setattr__(inst, "platform_family", platform_family)
+        object.__setattr__(inst, "group_id", group_id)
+        object.__setattr__(inst, "session_id", session_id)
+        object.__setattr__(inst, "strict_session_only", strict_session_only)
+        object.__setattr__(inst, "visibility_ceiling", visibility_ceiling)
+        object.__setattr__(inst, "has_attribution_conflict", has_attribution_conflict)
+        object.__setattr__(inst, "platform", platform)
+        object.__setattr__(inst, "user_id", user_id)
+        return inst
 
     @property
     def visibility(self) -> str:
@@ -531,13 +713,13 @@ class ScopeEnvelope:
                 ceiling = "group_public"
             else:
                 ceiling = "internal"
-        return cls(
+        return cls._from_normalized(
             owner_bot_id=resolved_bot,
-            persona_id=_read_field(ctx, "persona_id", ""),
+            persona_id=normalize_persona_id(_read_field(ctx, "persona_id", "")),
             scope=scope,
-            platform_family=raw_platform,
+            platform_family=normalize_platform_family(raw_platform),
             group_id=group_id,
-            session_id=_read_field(ctx, "session_id", ""),
+            session_id=_clean_token(_read_field(ctx, "session_id", ""), 200),
             strict_session_only=bool(_read_field(ctx, "strict_session_only", False)),
             visibility_ceiling=ceiling,
             has_attribution_conflict=has_conflict,
@@ -546,47 +728,98 @@ class ScopeEnvelope:
         )
 
     @classmethod
-    def from_record(
+    def from_record_with_bots(
         cls,
         record: Any,
         *,
         visibility_ceiling: str | None = None,
         strict_session_only: bool | None = None,
-    ) -> ScopeEnvelope:
-        """Build a normalized ScopeEnvelope from a ``MemoryRecord``, dict, or DB row.
-
-        Conflicting bot, persona, or scope attributions fail closed rather than
-        picking an arbitrary side.
-        """
+    ) -> tuple[ScopeEnvelope, frozenset[str]]:
+        """Build ``(ScopeEnvelope, strict_specific_bot_ids)`` in a single pass over ``record``."""
         if record is None:
-            return cls(visibility_ceiling="internal")
+            return cls(visibility_ceiling="internal"), frozenset()
+        rec_cls = type(record)
+        if (
+            visibility_ceiling is None
+            and strict_session_only is None
+            and rec_cls.__name__ == "MemoryRecord"
+            and rec_cls.__module__.endswith(".models")
+            and not hasattr(record, "__dict__")
+        ):
+            meta = record.metadata
+            subj = record.subject
+            obj = record.object
+            try:
+                if not meta or not isinstance(meta, dict):
+                    return _cached_record_scope_envelope(
+                        record.owner_bot_id,
+                        record.scope,
+                        record.platform,
+                        record.group_id,
+                        record.session_id,
+                        record.visibility,
+                        subj.kind if subj is not None else "",
+                        subj.id if subj is not None else "",
+                        obj.kind if obj is not None else "",
+                        obj.id if obj is not None else "",
+                        None, None, None, None, None, None, None, None, False, None, None,
+                    )
+                return _cached_record_scope_envelope(
+                    record.owner_bot_id,
+                    record.scope,
+                    record.platform,
+                    record.group_id,
+                    record.session_id,
+                    record.visibility,
+                    subj.kind if subj is not None else "",
+                    subj.id if subj is not None else "",
+                    obj.kind if obj is not None else "",
+                    obj.id if obj is not None else "",
+                    meta.get("owner_bot_id"),
+                    meta.get("bot_id"),
+                    meta.get("persona_id"),
+                    meta.get("scope"),
+                    meta.get("platform"),
+                    meta.get("platform_family"),
+                    meta.get("group_id"),
+                    meta.get("session_id"),
+                    meta.get("strict_session_only", False),
+                    meta.get("visibility"),
+                    meta.get("visibility_ceiling"),
+                )
+            except TypeError:
+                pass
         if isinstance(record, cls):
+            strict_ids = frozenset({record.owner_bot_id}) if record.owner_bot_id else frozenset()
             if visibility_ceiling is None and strict_session_only is None:
-                return record
-            return cls(
-                owner_bot_id=record.owner_bot_id,
-                persona_id=record.persona_id,
-                scope=record.scope,
-                platform_family=record.platform_family,
-                group_id=record.group_id,
-                session_id=record.session_id,
-                strict_session_only=(
-                    record.strict_session_only
-                    if strict_session_only is None
-                    else bool(strict_session_only)
+                return record, strict_ids
+            return (
+                cls._from_normalized(
+                    owner_bot_id=record.owner_bot_id,
+                    persona_id=record.persona_id,
+                    scope=record.scope,
+                    platform_family=record.platform_family,
+                    group_id=record.group_id,
+                    session_id=record.session_id,
+                    strict_session_only=(
+                        record.strict_session_only
+                        if strict_session_only is None
+                        else bool(strict_session_only)
+                    ),
+                    visibility_ceiling=(
+                        record.visibility_ceiling
+                        if visibility_ceiling is None
+                        else normalize_visibility(visibility_ceiling)
+                    ),
+                    has_attribution_conflict=record.has_attribution_conflict,
+                    platform=record.platform,
+                    user_id=record.user_id,
                 ),
-                visibility_ceiling=(
-                    record.visibility_ceiling
-                    if visibility_ceiling is None
-                    else visibility_ceiling
-                ),
-                has_attribution_conflict=record.has_attribution_conflict,
-                platform=record.platform,
-                user_id=record.user_id,
+                strict_ids,
             )
         metadata = _extract_metadata(record)
         raw_platform = _extract_raw_platform(record, metadata)
-        bot_ids = extract_specific_bot_ids(record, include_metadata_bot_id=True)
+        strict_bot_ids, bot_ids = _extract_bot_ids_pair(record, metadata, raw_platform)
         bot_conflict = len(bot_ids) > 1
         owner_bot_id = next(iter(bot_ids)) if len(bot_ids) == 1 else ""
 
@@ -645,11 +878,11 @@ class ScopeEnvelope:
             )
             ceiling = normalize_visibility(raw_vis)
 
-        return cls(
+        env = cls._from_normalized(
             owner_bot_id=owner_bot_id,
             persona_id=persona_id,
             scope=scope,
-            platform_family=raw_platform,
+            platform_family=normalize_platform_family(raw_platform),
             group_id=group_id,
             session_id=session_id,
             strict_session_only=strict_flag,
@@ -658,6 +891,27 @@ class ScopeEnvelope:
             platform=raw_platform,
             user_id=user_id,
         )
+        return env, strict_bot_ids
+
+    @classmethod
+    def from_record(
+        cls,
+        record: Any,
+        *,
+        visibility_ceiling: str | None = None,
+        strict_session_only: bool | None = None,
+    ) -> ScopeEnvelope:
+        """Build a normalized ScopeEnvelope from a ``MemoryRecord``, dict, or DB row.
+
+        Conflicting bot, persona, or scope attributions fail closed rather than
+        picking an arbitrary side.
+        """
+        env, _strict_bots = cls.from_record_with_bots(
+            record,
+            visibility_ceiling=visibility_ceiling,
+            strict_session_only=strict_session_only,
+        )
+        return env
 
     @classmethod
     def from_row(cls, row: Any) -> ScopeEnvelope:

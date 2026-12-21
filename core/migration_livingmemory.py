@@ -236,7 +236,7 @@ def _parse_single_session_string(raw_session: str) -> tuple[str, str, str]:
         return "group", clean_text(rest, 120), ""
 
     prefix_platform = clean_text(normalized.split(":", 1)[0], 80) if ":" in normalized else ""
-    for marker in (":groupmessage:", ":group:"):
+    for marker in (":groupmessage:", ":group:", ":channelmessage:", ":channel:"):
         index = lowered.rfind(marker)
         if index >= 0:
             tail = normalized[index + len(marker) :].strip(":")
@@ -321,7 +321,7 @@ def parse_livingmemory_session(
         saw_global = True
 
     if scope == "unknown":
-        meta_group = clean_text(meta.get("group_id") or row_group_id, 120)
+        meta_group = clean_text(meta.get("group_id") or row_group_id or meta.get("channel_id"), 120)
         meta_user = clean_text(
             meta.get("user_id") or meta.get("sender_id") or row_user_id,
             120,
@@ -330,7 +330,7 @@ def parse_livingmemory_session(
             meta_group = ""
         if meta_user.casefold() in _PLACEHOLDER_IDS:
             meta_user = ""
-        if meta_scope == "group" and meta_group:
+        if meta_scope in _GROUP_SCOPE_ALIASES and meta_group:
             scope, target = "group", meta_group
         elif meta_scope in {"private", "private_pair"} and meta_user:
             scope, target = "private", meta_user
@@ -715,90 +715,17 @@ class LivingMemoryMigrator:
         if source.get("error"):
             raise sqlite3.DatabaseError(f"LivingMemory 数据库损坏或无法读取: {source['error']}")
 
-        path = Path(source["path"])
-        batch_id = await self.store.add_import_batch(
-            source_plugin="livingmemory",
-            source_path=str(path),
-            mode="import_bound" if resolved_binding is not None else "import",
-            stats={
-                "tables": source.get("tables", []),
-                "binding_target": resolved_binding.to_dict() if resolved_binding is not None else None,
-            },
-        )
-        imported = 0
-        skipped = 0
-        bound_orphans = 0
-        unbound_orphans = 0
-        preserved_scoped = 0
-        importable_tables: list[dict[str, Any]] = []
-        skipped_tables: list[dict[str, Any]] = []
+        from threading import Event
+        from .livingmemory_progress import import_pages
 
-        for table in source.get("tables", []):
-            if not table.get("importable"):
-                skipped_tables.append(
-                    {
-                        "name": table.get("name"),
-                        "count": table.get("count", 0),
-                        "note": table.get("note") or "not_importable",
-                    }
-                )
-                continue
-            before_table = imported
-            remaining = max(0, limit - imported) if limit > 0 else int(table.get("count") or 0)
-            rows = await asyncio.to_thread(
-                self._read_rows, path, table["name"], table["columns"], remaining
+        cancelled = Event()
+        try:
+            return await self.store._run_sync(
+                import_pages, self, source, resolved_binding, default_review_status, limit, cancelled
             )
-            for row in rows:
-                record, bind_state = self._row_to_record_with_state(
-                    row,
-                    table["columns"],
-                    table["name"],
-                    batch_id,
-                    default_review_status,
-                    binding_target=resolved_binding,
-                )
-                if not record:
-                    skipped += 1
-                    continue
-                await self.store.insert_memory(record)
-                imported += 1
-                if bind_state == "bound_orphan":
-                    bound_orphans += 1
-                elif bind_state == "unbound_orphan":
-                    unbound_orphans += 1
-                else:
-                    preserved_scoped += 1
-                if limit > 0 and imported >= limit:
-                    break
-            importable_tables.append(
-                {
-                    "name": table.get("name"),
-                    "count": table.get("count", 0),
-                    "imported": imported - before_table,
-                }
-            )
-            if limit > 0 and imported >= limit:
-                break
-
-        index_result = await self.store.rebuild_memory_indexes()
-        self._invalidate_store_caches("livingmemory_import")
-        return {
-            "imported": imported,
-            "skipped": skipped,
-            "bound_orphans": bound_orphans,
-            "unbound_orphans": unbound_orphans,
-            "preserved_scoped": preserved_scoped,
-            "binding_target": resolved_binding.to_dict() if resolved_binding is not None else None,
-            "batch_id": batch_id,
-            "source_path": str(path),
-            "strategy": "只导入 documents 完整摘要，跳过 graph_entries/memory_atoms/messages 等派生碎片。",
-            "default_review_status": default_review_status,
-            "import_limit": limit,
-            "importable_tables": importable_tables,
-            "skipped_tables": skipped_tables,
-            "fts_enabled": bool(index_result.get("fts_enabled")),
-            "fts_rebuilt": int(index_result.get("fts_rebuilt") or 0),
-        }
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     def _invalidate_store_caches(self, reason: str) -> None:
         invalidate_store_caches(self.store, reason=reason)
@@ -873,16 +800,23 @@ class LivingMemoryMigrator:
             matched = self._pick_exact(columns, (col,))
             if matched:
                 select_cols.add(matched)
-        for extra in ("metadata", "scope", "group_id", "user_id"):
+        for extra in ("metadata", "scope", "group_id", "user_id", "channel_id", "status", "persona_id", "owner_bot_id"):
             matched = self._pick_exact(columns, (extra,))
             if matched:
                 select_cols.add(matched)
         col_sql = ", ".join(self._quote(c) for c in sorted(select_cols))
         cur = conn.execute(f"SELECT {col_sql} FROM {self._quote(table)}")
+        states = {"active":0,"archived":0,"deleted":0,"quarantined":0,"legacy":0}
         for row in cur:
             if not clean_text(row[content_col], 3000):
                 continue
             info = self._session_info_for_row(row, columns)
+            meta = self._loads(self._row_get(row, "metadata"), {})
+            meta = meta if isinstance(meta,dict) else {}
+            state = self._source_state(row, meta)
+            states[state] += 1
+            if self._scope_conflict(row, meta, info):
+                stats["identity_conflicts"] = stats.get("identity_conflicts",0)+1
             if info.is_orphan_or_global:
                 stats["orphan_or_global_rows"] += 1
                 if info.original_scope == "global":
@@ -891,6 +825,11 @@ class LivingMemoryMigrator:
                     stats["unknown_rows"] += 1
             else:
                 stats["bound_rows"] += 1
+        stats["has_status"] = bool(sum(states.values()) > states["legacy"])
+        if stats["has_status"]:
+            states["quarantined"] += states["legacy"]
+            states["legacy"] = 0
+        stats["source_states"]=states
         return stats
 
     def _inspect_db(self, path: Path) -> dict[str, Any] | None:
@@ -966,15 +905,64 @@ class LivingMemoryMigrator:
         except Exception as exc:
             return {"path": str(path), "error": str(exc), "tables": []}
 
-    def _read_rows(self, path: Path, table: str, columns: list[str], limit: int) -> list[dict[str, Any]]:
+    def _read_rows(self, path: Path, table: str, columns: list[str], limit: int, *,
+                   conn: sqlite3.Connection | None = None, cursor=None) -> list[dict[str, Any]]:
+        """Read a stable keyset page. A failed read must never signal EOF."""
         if limit <= 0:
             return []
-        try:
-            with open_external_sqlite(path) as conn:
-                rows = conn.execute(f"SELECT * FROM {self._quote(table)} LIMIT ?", (limit,)).fetchall()
-                return [dict(row) for row in rows]
-        except Exception:
-            return []
+        if conn is None:
+            with open_external_sqlite(path) as db:
+                return self._read_rows(path, table, columns, limit, conn=db, cursor=cursor)
+        name = self._quote(table)
+        pk = [r["name"] for r in conn.execute(f"PRAGMA table_info({name})") if r["pk"]]
+        key = self._quote(pk[0]) if len(pk)==1 else "_rowid_"
+        after = f" WHERE {key}>?" if cursor is not None else ""
+        rows = conn.execute(
+            f"SELECT {key} AS _lm_cursor,* FROM {name}{after} ORDER BY {key} LIMIT ?",
+            [cursor, limit] if cursor is not None else [limit],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _source_state(self, row, meta, *, status_required=False):
+        states = {clean_text(v,40).casefold() for v in (self._row_get(row,"status"), meta.get("status")) if v}
+        if "deleted" in states:
+            return "deleted"
+        if len(states)>1 or (status_required and not states):
+            return "quarantined"
+        if not states:
+            return "legacy"
+        state=states.pop()
+        if state in {"archived","disabled","expired","superseded"}:
+            return "archived"
+        return state if state=="active" else "quarantined"
+
+    def _scope_conflict(self, row, meta, info, binding=None):
+        for key in ("owner_bot_id","persona_id"):
+            values = {clean_text(v,120) for v in (self._row_get(row,key),meta.get(key)) if v}
+            if binding and info.is_orphan_or_global and getattr(binding,key,""):
+                values.add(getattr(binding,key))
+            if len({v for v in values if v.casefold() not in _PLACEHOLDER_IDS})>1:
+                return True
+        channel = meta.get("channel_id") or self._row_get(row,"channel_id")
+        if channel and (not info.session_id or info.scope!="group" or info.target!=str(channel)):
+            return True
+        if info.scope in {"private","group"}:
+            for k in SESSION_COLUMNS:
+                for raw in (self._row_get(row,k),meta.get(k)):
+                    if raw:
+                        kind,target,_=_parse_single_session_string(raw)
+                        if kind in {"private","group"} and (kind,target)!=(info.scope,info.target):
+                            return True
+            scope=clean_text(meta.get("scope") or self._row_get(row,"scope"),40).lower()
+            if (info.scope=="private" and scope in _GROUP_SCOPE_ALIASES) or (
+                info.scope=="group" and scope in _PRIVATE_SCOPE_ALIASES
+            ):
+                return True
+            if info.scope=="private" and (meta.get("channel_id") or self._row_get(row,"channel_id")):
+                return True
+            if info.scope=="group":
+                return any(clean_text(v,120)!=info.target for v in (meta.get("group_id"),self._row_get(row,"group_id")) if v)
+        return False
 
     def _session_info_for_row(
         self,
@@ -984,6 +972,8 @@ class LivingMemoryMigrator:
         source_metadata = self._loads(self._row_get(row, "metadata"), {})
         if not isinstance(source_metadata, dict):
             source_metadata = {}
+        if self._row_get(row,"channel_id"):
+            source_metadata.setdefault("channel_id", self._row_get(row,"channel_id"))
         candidate_sessions: list[str] = []
         for col_name in SESSION_COLUMNS:
             actual_col = self._pick_exact(columns, (col_name,))
@@ -1032,6 +1022,7 @@ class LivingMemoryMigrator:
         default_review_status: str,
         *,
         binding_target: BindingTarget | None = None,
+        status_required: bool = False,
     ) -> tuple[MemoryRecord | None, str]:
         table_key = table_name.lower()
         if table_key in SKIP_TABLES:
@@ -1052,6 +1043,14 @@ class LivingMemoryMigrator:
         if not isinstance(source_metadata, dict):
             source_metadata = {}
         info = self._session_info_for_row(row, columns)
+        source_state = self._source_state(row, source_metadata, status_required=status_required)
+        if source_state == "deleted":
+            return None, "deleted"
+        conflict = self._scope_conflict(row, source_metadata, info, binding_target)
+        if conflict:
+            binding_target = None
+            if source_state != "archived":
+                source_state = "quarantined"
 
         source_persona = clean_text(
             self._row_get(row, "persona_id") or source_metadata.get("persona_id"),
@@ -1164,6 +1163,7 @@ class LivingMemoryMigrator:
 
         metadata: dict[str, Any] = {
             "source_table": table_name,
+            "source_state": source_state,
             "source_row_id": self._row_get(row, "id"),
             "source_doc_id": self._row_get(row, "doc_id"),
             "source_memory_id": self._row_get(row, "source_memory_id") or self._row_get(row, "parent_memory_id"),
@@ -1213,6 +1213,12 @@ class LivingMemoryMigrator:
             source_plugin="livingmemory",
             import_batch_id=batch_id,
         )
+        if source_state == "archived":
+            record.validity_status = record.lifecycle = "archived"
+        elif source_state == "quarantined":
+            record.validity_status = "quarantined"
+            record.visibility = "internal"
+            record.review_status = "pending"
         return self.importance.calibrate(record, source="livingmemory_import"), bind_state
 
     def _memory_type_for_table(self, table_name: str, row: Mapping[str, Any] | sqlite3.Row) -> str:

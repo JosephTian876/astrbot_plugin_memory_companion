@@ -212,6 +212,8 @@ class ProactiveMessagePenaltyTests(unittest.TestCase):
         default = make_engine(proactive_message_score_penalty=1.0)
         damped = make_engine(proactive_message_score_penalty=0.3)
         self.assertGreater(self._score(default), self._score(damped))
+        excluded = make_engine(proactive_message_score_penalty=0.0)
+        self.assertEqual(0.0, self._score(excluded))
 
 
 class DedupeContentTests(unittest.TestCase):

@@ -3463,3 +3463,120 @@ test("search jump contract: 100% renderConfig DOM parity, thinking/coalesce Top-
   assert.equal(perfCls.has("is-search-hit"), true);
   assert.equal(Boolean(perfFocusArgs && perfFocusArgs.preventScroll === true), true);
 });
+
+
+test("search uses only public metadata and resolves all declared and historical config paths", async () => {
+  const schema = realSchema;
+  const paths = Object.entries(schema).flatMap(([module, meta]) =>
+    Object.entries(meta.items).filter(([, field]) => !field.invisible).map(([key, field]) => ({
+      key: module + "." + key, field_key: key, module_id: module, title: field.description,
+      aliases: field.search_aliases || [],
+    })));
+  const projected = await engine.loadSearchSchema(async (route) => {
+    assert.equal(route, "ui-search-catalog");
+    return {
+      schema_modules: Object.keys(schema).map((id) => ({ id })),
+      schema_fields: paths,
+      values: { ignored: "SECRET_USER_VALUE" },
+    };
+  });
+  const { catalog } = engine.buildUnifiedSearchCatalog(projected);
+  const index = engine.prepare(catalog);
+  assert.ok(!JSON.stringify(catalog).includes("SECRET_USER_VALUE"));
+  for (const field of paths) {
+    for (const query of [field.key, ...field.aliases.filter(engine.isConfigPath)]) {
+      assert.equal(engine.search(index, query)[0].item.key, field.key, query);
+    }
+  }
+});
+
+test("MC-P3-01 / MC-03 / MC-04 / CROSS-01: 支持 #config?config_path=... Hash深链、单段别名、长侧栏滚动、未命中保留导航、数值 min/max/step 滑块及 data-motion=off", () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const loc = { search: "", hash: "#config?config_path=memory_capture.write_gate_async_timeout_seconds", href: "http://127.0.0.1/#config?config_path=memory_capture.write_gate_async_timeout_seconds" };
+  const docEl = { dataset: {} };
+  const ctx = vm.createContext({
+    console, URL, URLSearchParams,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn) => fn(),
+    location: loc,
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      readyState: "loading",
+      documentElement: docEl,
+      body: { classList: { add: () => {}, remove: () => {}, toggle: () => {} }, appendChild: () => {} },
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ addEventListener: () => {}, classList: { add: () => {}, remove: () => {}, toggle: () => {} }, setAttribute: () => {} }),
+    },
+    window: {
+      MemorySearchEngine: engine,
+      location: loc,
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      requestAnimationFrame: (fn) => fn(),
+      matchMedia: () => ({ matches: false }),
+    },
+  });
+  vm.runInContext(appSource, ctx);
+
+  // 1) Hash #config?config_path=... works!
+  const pHash = vm.runInContext("parseDeepLinkParams()", ctx);
+  assert.equal(pHash.view, "config");
+  assert.equal(pHash.module, "memory_capture");
+  assert.equal(pHash.field, "write_gate_async_timeout_seconds");
+
+  // 2) Single-segment key ?config_path=csls_hubness_enabled does NOT become .invalid
+  loc.hash = "";
+  loc.search = "?config_path=csls_hubness_enabled";
+  const pSingle = vm.runInContext("parseDeepLinkParams()", ctx);
+  assert.equal(pSingle.view, "config");
+  assert.equal(pSingle.module, "");
+  assert.equal(pSingle.field, "csls_hubness_enabled");
+  assert.equal(pSingle.rawConfigPath, "csls_hubness_enabled");
+
+  // 3) config.render resolves single-segment key, renders min/max/step + slider, and keeps nav on miss!
+  vm.runInContext(`state.configSchema = { schema: ${JSON.stringify(realSchema)}, values: {} };`, ctx);
+  vm.runInContext("applyDeepLinkState(parseDeepLinkParams())", ctx);
+  const resolvedHtml = vm.runInContext("VIEWS.config.render(state.configSchema)", ctx);
+  assert.match(resolvedHtml, /data-config-path="retrieval\.csls_hubness_enabled"/);
+
+  // Check write_gate_async_timeout_seconds numeric min/max/step + slider
+  loc.search = "?config_path=memory_capture.write_gate_async_timeout_seconds";
+  vm.runInContext("applyDeepLinkState(parseDeepLinkParams())", ctx);
+  const numHtml = vm.runInContext("VIEWS.config.render(state.configSchema)", ctx);
+  assert.match(numHtml, /id="cfg_write_gate_async_timeout_seconds"[^>]*min="1"[^>]*max="15"[^>]*step="0\.5"/);
+  assert.match(numHtml, /type="range"[^>]*data-range-for="cfg_write_gate_async_timeout_seconds"/);
+
+  // Missing config_path preserves .config-layout left sidebar nav and shows soft banner
+  loc.search = "?config_path=nonexistent.missing_key";
+  vm.runInContext("applyDeepLinkState(parseDeepLinkParams())", ctx);
+  const missHtml = vm.runInContext("VIEWS.config.render(state.configSchema)", ctx);
+  assert.match(missHtml, /class="config-layout"/);
+  assert.match(missHtml, /class="config-nav"/);
+  assert.match(missHtml, /class="config-miss-banner"/);
+  assert.match(missHtml, /data-open-config-search/);
+
+  // 4) MC-03: config.mount scrolls .config-nav container to active module even when pendingTarget is set
+  const fakeNav = { scrollHeight: 1200, clientHeight: 400, scrollTop: 0, scrollWidth: 220, clientWidth: 220, scrollLeft: 0 };
+  const fakeActiveNavItem = { offsetTop: 850, offsetHeight: 40, offsetLeft: 0, offsetWidth: 200 };
+  const fakeNode = {
+    querySelector: (sel) => {
+      if (sel === ".config-nav") return fakeNav;
+      if (sel === ".config-nav button.is-active") return fakeActiveNavItem;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  ctx.__fakeNode = fakeNode;
+  vm.runInContext('configSearchState.pendingTarget = { moduleId: "retrieval", fieldKey: "csls_hubness_enabled" }; VIEWS.config.mount(__fakeNode, state.configSchema);', ctx);
+  assert.ok(fakeNav.scrollTop > 500, "long config-nav sidebar must scroll to active module even with pendingTarget");
+
+  // 5) CROSS-01: prefersReducedMotion honors data-motion="off"
+  assert.equal(vm.runInContext("prefersReducedMotion()", ctx), false);
+  docEl.dataset.motion = "off";
+  assert.equal(vm.runInContext("prefersReducedMotion()", ctx), true);
+});

@@ -300,6 +300,50 @@ class HistoricalChatStoreTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.temp.cleanup()
 
+    async def test_historical_replay_checks_both_actors_and_persona_even_with_old_keys(self) -> None:
+        from astrbot_plugin_memory_companion.core.models import stable_fingerprint
+
+        def event(bot, persona):
+            return {
+                "event_type": "user_message", "session_id": "qq:FriendMessage:u1", "scope": "private",
+                "subject_id": "u1", "object_id": bot, "content": "相同原文", "message_id": "m1",
+                "metadata": {"message_id": "m1", "owner_bot_id": bot, "platform": "qq", "persona_id": persona},
+            }
+
+        old = event("b1", "")
+        legacy = await self.store.add_historical_timeline_events([old])
+        key = stable_fingerprint("timeline", "user_message", old["session_id"], "u1", "m1")
+        with self.store._conn:
+            self.store._conn.execute(
+                "UPDATE timeline SET dedupe_key=?, bot_id='', metadata='{}' WHERE id=?",
+                (key, legacy["m1"]),
+            )
+        self.assertEqual((legacy, set()), await self.store.add_historical_timeline_events_with_status([old]))
+        distinct = {legacy["m1"]}
+        for bot, persona in (("b2", ""), ("b1", "role-a"), ("b1", "role-b")):
+            source = event(bot, persona)
+            ids, written = await self.store.add_historical_timeline_events_with_status([source])
+            self.assertEqual({"m1"}, written)
+            self.assertNotIn(ids["m1"], distinct)
+            distinct.add(ids["m1"])
+            self.assertEqual((ids, set()), await self.store.add_historical_timeline_events_with_status([source]))
+        self.assertEqual(4, self.store._conn.execute("SELECT COUNT(*) FROM timeline").fetchone()[0])
+
+    async def test_preferred_import_window_does_not_adopt_another_network_or_bot(self) -> None:
+        for count, platform, owner in ((2, "qq", "bot-a"), (1, "telegram", "bot-a"), (3, "qq", "bot-b")):
+            for index in range(count):
+                await self.store.insert_memory(MemoryRecord(
+                    id=f"{platform}-{owner}-{index}", memory_type="manual_memory",
+                    subject=EntityRef(kind="user", id="same"), object=EntityRef.bot_self(owner),
+                    scope="private", visibility="private_pair", owner_bot_id=owner,
+                    platform=platform, session_id=f"{platform}:FriendMessage:same", content=f"条目{index}",
+                ))
+        preferred = self.store.preferred_private_session_id
+        self.assertEqual("telegram:FriendMessage:same", await preferred("same", "bot-a", platform="telegram"))
+        self.assertEqual("qq:FriendMessage:same", await preferred("same", "bot-b", platform="qq"))
+        self.assertEqual("", await preferred("same", "bot-b", platform="telegram"))
+        self.assertEqual("", await preferred("same", "bot-a", platform="wechat_native"))
+
     async def test_historical_timeline_is_idempotent_and_retention_safe(self) -> None:
         historical = {
             "event_type": "user_message", "session_id": "qq:FriendMessage:u1", "scope": "private",
@@ -512,6 +556,14 @@ class HistoricalChatStoreTests(unittest.IsolatedAsyncioTestCase):
         timeline_metadata = json.loads(timeline["metadata"])
         self.assertEqual("1374758454", timeline_metadata["source_sender_id"])
         self.assertEqual("official-bot", timeline_metadata["owner_bot_id"])
+        self.assertEqual("official-bot", timeline["bot_id"])
+        reused, written = await self.store.add_historical_timeline_events_with_status([{
+            "event_type": "user_message", "session_id": target_session, "scope": "private",
+            "subject_id": "openid-user", "object_id": "official-bot", "message_id": "rebind-message",
+            "metadata": {"owner_bot_id": "official-bot", "platform": "qqbot"},
+        }])
+        self.assertEqual(timeline_ids, reused)
+        self.assertEqual(set(), written)
         self.assertEqual("qq:FriendMessage:other-user", unrelated_timeline["session_id"])
         self.assertEqual(("openid-user", "official-bot", target_session), (
             relationship["subject_id"], relationship["object_id"], relationship["session_id"],
@@ -959,6 +1011,14 @@ class HistoricalChatStoreTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual("default:FriendMessage:u1", started["batch"]["session_id"])
         self.assertEqual("default", started["batch"]["platform"])
+        rows = self.store._conn.execute(
+            "SELECT bot_id, metadata FROM timeline WHERE import_batch_id=?", (started["batch"]["id"],)
+        ).fetchall()
+        self.assertEqual(2, len(rows))
+        for row in rows:
+            self.assertEqual("b1", row["bot_id"])
+            self.assertEqual("default", json.loads(row["metadata"])["platform"])
+            self.assertEqual("u1", json.loads(row["metadata"])["participant_user_id"])
 
     async def test_start_import_rejects_same_user_and_bot_id(self) -> None:
         service = type("Service", (), {"data_dir": Path(self.temp.name), "store": self.store})()

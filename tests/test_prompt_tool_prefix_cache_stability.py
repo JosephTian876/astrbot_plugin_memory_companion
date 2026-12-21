@@ -214,6 +214,46 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
         await service.handle_group_message(self.make_event("   "))
         service.note_identity.assert_not_awaited()
 
+    async def test_punctuation_keeps_only_authorized_frozen_prefix_without_live_queries(self):
+        from astrbot_plugin_memory_companion.core.service import GROUP_REGULARS_PREFIX_HEADER, GROUP_REGULARS_PREFIX_FOOTER
+        service = self.make_service()
+        service.capture.incoming = AsyncMock()
+        service.inject_memories = AsyncMock()
+        service._apply_user_reaction_feedback = AsyncMock()
+        event = self.make_event("。")
+        event.persona_id = "role-a"
+        ctx = await service.identity.resolve_event_context(event)
+        block = GROUP_REGULARS_PREFIX_HEADER + "\n合成群成员\n" + GROUP_REGULARS_PREFIX_FOOTER
+        _,limit,budget=service._group_regulars_settings()
+        def freeze():
+            service._store_frozen_group_regulars_snapshot(ctx,limit=limit,max_chars=budget,
+                                                         prefix_text=block,user_ids=["u200"])
+        freeze()
+        prefixes = []
+        async def turn(text, persona="role-a", extras=None):
+            event = self.make_event(text)
+            event.persona_id = persona
+            event.extra = extras or {}
+            request = self.make_request()
+            await service.handle_llm_request(event,request)
+            return request.system_prompt
+        for text in ("。","！？","……","[Reply:99] ？？"):
+            self.assertFalse(looks_like_command(text))
+            prompt = await turn(text)
+            self.assertIn(block,prompt)
+            prefixes.append(prompt)
+        self.assertEqual(1,len(set(prefixes)))
+        self.assertNotIn(block,await turn("？","role-b"))
+        self.assertNotIn(block,await turn("！",extras={"_clean_group_context_session":True}))
+        self.assertNotIn(block,await turn("/reset"))
+        await service.store.upsert_acl_policy(window_scope="group",window_id="g100",recall_enabled=False)
+        self.assertNotIn(block,await turn("？"))
+        await service.store.upsert_acl_policy(window_scope="group",window_id="g100",recall_enabled=True)
+        self.assertNotIn(block,await turn("？"))
+        service.capture.incoming.assert_not_awaited()
+        service.inject_memories.assert_not_awaited()
+        service._apply_user_reaction_feedback.assert_not_awaited()
+
     async def test_empty_bare_mention_turn_is_not_aborted_as_command(self) -> None:
         service = self.make_service()
         service.capture = None

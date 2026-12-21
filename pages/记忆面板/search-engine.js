@@ -236,8 +236,17 @@
       "伤痕门控",
       "显著性门控",
       "记忆反应分类",
+      "后台摘要质量检查等待上限",
+      "摘要校验超时",
+      "防出戏超时",
+      "记忆异步摘要写门控超时",
+      "摘要门控超时",
+      "后台摘要门控超时",
+      "防出戏校验",
       "快速决策",
       "write_gate_engine",
+      "write_gate_async_timeout_seconds",
+      "summary_narrative_frame",
       "auto_jev",
       "laya",
       "jev",
@@ -296,6 +305,42 @@
       "theme",
       "palette",
       "ui_style",
+    ],
+    [
+      "结合最近几条消息自然联想",
+      "多消息窗口无感联想",
+      "多消息窗口",
+      "多轮无感联想",
+      "上下文窗口联想",
+      "前几条消息联想",
+      "位置无关联想",
+      "multi_turn_window_enabled",
+      "multi_turn_window",
+      "recent_turns",
+    ],
+    [
+      "防止泛泛的老记忆霸占前排",
+      "CSLS 去老记忆霸榜校正",
+      "去老记忆霸榜",
+      "老记忆霸榜",
+      "去Hubness",
+      "CSLS去偏",
+      "中心化去偏",
+      "万能记忆霸榜",
+      "csls_hubness_enabled",
+      "hubness",
+      "csls",
+    ],
+    [
+      "聊天中自然修改或忘掉旧记忆",
+      "自然语言模糊纠错与画像联动",
+      "模糊纠错",
+      "自然语言纠错",
+      "改记忆",
+      "记忆纠错",
+      "纠错级联",
+      "fuzzy_correction_enabled",
+      "memory_companion_correct",
     ],
     [
       "可见性",
@@ -1401,8 +1446,20 @@
       };
     }
 
+    const paths = new Map();
+    for (const entry of compiled) {
+      const { item, key } = entry;
+      if (!item || !(item.kind === "field" || item.atlasDefaultKey || key.startsWith("appearance.") || key.startsWith("prompt_overrides."))) continue;
+      for (const name of [key, ...entry.aliases.map((a) => a.raw)]) {
+        if (!isConfigPath(name)) continue;
+        const id = name.toLowerCase();
+        if (!paths.has(id)) paths.set(id, new Set());
+        paths.get(id).add(entry);
+      }
+    }
     return {
       entries: compiled,
+      paths,
       synIndex: buildSynonymIndex(opts.synonyms),
     };
   }
@@ -1735,6 +1792,15 @@
     const limit = Number.isFinite(opts.limit) ? Math.max(1, opts.limit) : 40;
     const minScore = Number.isFinite(opts.minScore) ? opts.minScore : 1;
 
+    const path = String(rawQuery || "").trim().toLowerCase();
+    if (index.paths && index.paths.has(path)) {
+      const entries = Array.from(index.paths.get(path));
+      const exact = entries.filter((entry) => entry.key.toLowerCase() === path);
+      return (exact.length ? exact : entries).slice(0, limit).map(({ item, key }) => ({
+        item, score: 1400, matchKind: "exact", reason: "", matchedTerms: [path],
+        matchedAlias: key.toLowerCase() === path ? "" : path,
+      }));
+    }
     const qNorm = normalize(rawQuery);
     const qCompact = compactText(qNorm);
     if (!qNorm || !qCompact) return [];
@@ -2033,7 +2099,64 @@
     "persona_memory.group_regulars_max_chars": ["群聊熟人锚点字数上限", "群熟人字数", "group_regulars_max_chars"],
     "memory_tools.enable_people_tool": ["群成员与熟人查询工具", "群成员查询", "群熟人工具", "memory_companion_people"],
     "retrieval.mode": ["自动（有重排模型时自动启用）", "基础检索（语义 + 关键词）", "强制重排"],
+    "retrieval.multi_turn_window_enabled": [
+      "retrieval_advanced.multi_turn_window_enabled",
+      "multi_turn_window_enabled",
+      "结合最近几条消息自然联想",
+      "多消息窗口无感联想",
+      "多消息窗口",
+      "多轮无感联想",
+      "上下文窗口联想",
+      "前几条消息联想",
+      "最近消息联想",
+      "位置无关联想",
+      "multi_turn_window",
+      "recent_turns",
+    ],
+    "retrieval.csls_hubness_enabled": [
+      "retrieval_advanced.csls_hubness_enabled",
+      "csls_hubness_enabled",
+      "防止泛泛的老记忆霸占前排",
+      "CSLS 去老记忆霸榜校正",
+      "去老记忆霸榜",
+      "老记忆霸榜",
+      "去Hubness",
+      "CSLS去偏",
+      "中心化去偏",
+      "万能记忆霸榜",
+      "hubness",
+      "csls",
+    ],
+    "retrieval.fuzzy_correction_enabled": [
+      "memory_tools.fuzzy_correction_enabled",
+      "fuzzy_correction_enabled",
+      "聊天中自然修改或忘掉旧记忆",
+      "自然语言模糊纠错与画像联动",
+      "模糊纠错",
+      "自然语言纠错",
+      "改记忆",
+      "记忆纠错",
+      "纠错级联",
+      "memory_companion_correct",
+      "supersede_value",
+      "rectify_error",
+      "retract_forget",
+    ],
     "memory_capture.proposal_mode": ["混合模式（推荐）", "阶段总结优先", "仅显式记住"],
+    "memory_capture.write_gate_async_timeout_seconds": [
+      "capture.write_gate_async_timeout_seconds",
+      "write_gate_async_timeout_seconds",
+      "后台摘要质量检查等待上限",
+      "摘要校验超时",
+      "防出戏超时",
+      "记忆异步摘要写门控超时",
+      "后台摘要门控超时",
+      "摘要门控超时",
+      "写入门控超时",
+      "异步摘要写门控超时",
+      "summary_narrative_frame",
+      "防出戏校验",
+    ],
     "context_orchestration.query_mode": ["按当前消息检索", "带保护的陪伴协同", "陪伴上下文增强"],
     "livingmemory_migration.default_review_status": ["直接生效（auto）", "进入待复核（pending）"],
     "historical_chat_import.max_upload_mb": [
@@ -3285,6 +3408,26 @@
       priority: 22,
     },
     {
+      key: "appearance.readiness_bar_dismissed",
+      kind: "action",
+      viewId: "config",
+      moduleId: "appearance",
+      focusTarget: "studioReadinessToggleBtn",
+      title: "总览就绪状态条",
+      group: "外观工坊",
+      aliases: ["显示状态条", "隐藏状态条", "readiness_bar_dismissed"],
+    },
+    {
+      key: "appearance.tour_seen",
+      kind: "action",
+      viewId: "config",
+      moduleId: "appearance",
+      focusTarget: "studioRestartTourBtn",
+      title: "重新开启界面导览",
+      group: "外观工坊",
+      aliases: ["重新开启 30 秒界面导览", "tour_seen"],
+    },
+    {
       key: "appearance.custom_css",
       kind: "action",
       viewId: "config",
@@ -3812,6 +3955,34 @@
     return desc || id;
   }
 
+  function isConfigPath(term) {
+    return /^[a-z_][\w]*(?:\.[a-z_][\w]*)+$/i.test(String(term || "").trim());
+  }
+
+  // Search must not fetch a user's provider list or read live settings. Older
+  // plugins only have /config/schema, whose value bag is discarded immediately.
+  async function loadSearchSchema(read) {
+    const catalog = await read("ui-search-catalog");
+    if (!catalog || !Array.isArray(catalog.schema_fields)) {
+      const legacy = await read("config/schema");
+      return { schema: legacy.schema, protected_keys: legacy.protected_keys, protected_modules: legacy.protected_modules };
+    }
+    const schema = Object.create(null);
+    for (const mod of catalog.schema_modules || []) {
+      schema[mod.id] = { description: mod.label, hint: mod.desc, items: Object.create(null) };
+    }
+    for (const field of catalog.schema_fields) {
+      const mod = schema[field.module_id];
+      if (!mod || !field.field_key) continue;
+      mod.items[field.field_key] = {
+        description: field.title, hint: field.desc, type: field.type, options: field.options,
+        search_aliases: field.aliases,
+      };
+    }
+    return { schema, protected_keys: catalog.protected_keys, protected_modules: catalog.protected_modules,
+      prompt_templates: catalog.prompt_templates };
+  }
+
   function collectSchemaLeafItems(itemsObj, relPrefix, out) {
     if (!itemsObj || typeof itemsObj !== "object") return;
     const keys = Object.keys(itemsObj);
@@ -3902,7 +4073,7 @@
         const sharedFieldAliases = PANEL_FIELD_ALIASES[fullKey] || null;
         const customFieldAliases = fieldAliasesMap && fieldAliasesMap[fullKey] ? fieldAliasesMap[fullKey] : null;
 
-        let aliases = [moduleId, fieldKey, fullKey];
+        let aliases = mergeUniqueStrings([moduleId, fieldKey, fullKey], toStringList(item.search_aliases));
         if (leaf.leafName && leaf.leafName !== fieldKey) aliases.push(leaf.leafName);
         for (let o = 0; o < rawOpts.length; o += 1) {
           const optStr = String(rawOpts[o]);
@@ -3986,6 +4157,16 @@
       } else {
         extraEntryMap.set(item.kind + ":" + item.key, item);
       }
+    }
+
+    for (const tpl of opts.promptTemplates || []) {
+      if (!tpl || !/^[a-z][a-z0-9_]*$/i.test(tpl.id)) continue;
+      const key = "prompt_overrides." + tpl.id;
+      extraEntryMap.set("action:" + key, {
+        kind: "action", viewId: "prompts", key, focusTarget: "prompt:" + tpl.id,
+        title: tpl.title, group: "提示词模板 · " + tpl.group, aliases: [tpl.id, "prompts." + tpl.id],
+        priority: 12,
+      });
     }
 
     if (opts.includeSharedInCatalog !== false) {
@@ -4319,6 +4500,8 @@
     recordRecentSearch,
     getRecentSearches,
     resolvePanelModuleLabel,
+    isConfigPath,
+    loadSearchSchema,
     buildUnifiedSearchCatalog,
     registerPanelSearchEntries,
     getPanelSearchEntries,

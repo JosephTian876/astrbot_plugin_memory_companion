@@ -12,6 +12,20 @@ from .models import clean_text, json_dumps, json_loads, utc_now
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
 
 
+def _source_version(row: dict[str, Any], original: dict[str, Any]) -> tuple[Any, ...]:
+    """Compare the event as read, ignoring unrelated display/cache metadata."""
+    metadata = row.get("metadata")
+    if isinstance(metadata, str):
+        metadata = json_loads(metadata, {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+    fields = ("id", "session_id", "scope", "event_type", "bot_id", "subject_id", "object_id",
+              "message_id", "occurred_at", "content")
+    identity = ("platform", "owner_bot_id", "persona_id", "participant_user_id", "source_group_id")
+    columns = tuple(row.get(key) for key in fields if key in original)
+    return columns + tuple(clean_text(metadata.get(key), 160) for key in identity)
+
+
 class SummarySessionRevisionMismatchError(RuntimeError):
     """Raised when a session rolled back while a summary batch was in flight."""
 
@@ -385,11 +399,15 @@ class SummaryBatchStore:
 
         return await self._run_sync(read)
 
-    async def next_summary_batch(self, session_id: str, *, force=False):
+    async def next_summary_batch(self, session_id: str, *, force=False, persona_id=None):
         def _query(conn):
             states = "('pending','retry_pending','quarantined')" if force else "('pending','retry_pending')"
             due = '' if force else f'AND {self._due_clause("b")}'
             params = [session_id] if force else [session_id, *self._due_params()]
+            if persona_id is not None:
+                clause, values = self._metadata_persona_clause(persona_id, metadata_col="b.metadata")
+                due += clause
+                params.extend(values)
             row = conn.execute(f'''SELECT * FROM summary_batches b WHERE session_id=? AND state IN {states} {due}
                 AND EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.batch_id=b.id)
                 ORDER BY created_at,id LIMIT 1''', params).fetchone()
@@ -1418,6 +1436,7 @@ class SummaryBatchStore:
         reason='',
         record=None,
         mark_timeline=True,
+        source_rows=None,
         lease_token='',
         expected_session_revision=None,
     ):
@@ -1458,7 +1477,17 @@ class SummaryBatchStore:
                                 consumed_list,
                             ).fetchone()
                             has_discarded_event = discarded_row is not None
-                        if live_rev != expected_rev or has_discarded_event:
+                        sources_changed = False
+                        if source_rows is not None and consumed_list:
+                            observed = {r["id"]: dict(r) for r in self._conn.execute(
+                                f"SELECT * FROM timeline WHERE id IN ({placeholders}) AND summarized_at=''",
+                                consumed_list,
+                            )}
+                            sources_changed = len(observed) != len(consumed_list) or any(
+                                _source_version(row, row) != _source_version(observed.get(row["id"], {}), row)
+                                for row in source_rows
+                            )
+                        if live_rev != expected_rev or has_discarded_event or sources_changed:
                             self._reconcile_aborted_summary_batch_in_tx(
                                 batch_id,
                                 current_revision=live_rev,
@@ -1467,6 +1496,7 @@ class SummaryBatchStore:
                             mismatch_reason = (
                                 "timeline_discarded_by_checkpoint_rollback"
                                 if has_discarded_event and live_rev == expected_rev
+                                else "source_changed" if sources_changed and live_rev == expected_rev
                                 else "session_revision_mismatch"
                             )
                             mismatch_error = SummarySessionRevisionMismatchError(

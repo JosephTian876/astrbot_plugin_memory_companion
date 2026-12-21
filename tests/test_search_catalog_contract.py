@@ -293,6 +293,8 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(str(meta.get("description") or "").strip(), f"Empty description: {full_key}")
 
         schema_fields = payload["schema_fields"]
+        for entry in [*schema_fields, *payload["atlas_defaults"]]:
+            self.assertTrue({"default", "factory_default", "value", "current_value"}.isdisjoint(entry))
         perf_params = payload["performance_params"]
         atlas_defaults = payload["atlas_defaults"]
         views = payload["views"]
@@ -310,7 +312,11 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
         # Gate 1: 100% visible schema leaf coverage accounting for duplicate decay key logical dedup, 0 invisible entries
         for inv_key in sorted(invisible_keys):
             self.assertNotIn(inv_key, fields_by_key, f"invisible:true key must be excluded from /ui-search-catalog: {inv_key}")
-            self.assertNotIn(inv_key, payload.get("deduplicated_aliases", {}))
+            if inv_key in page_api_module.SCHEMA_DUPLICATE_KEY_CANONICAL_MAP:
+                module, field = inv_key.split(".", 1)
+                self.assertEqual(payload["deduplicated_aliases"][inv_key], schema[module]["items"][field]["alias_for"])
+            else:
+                self.assertNotIn(inv_key, payload.get("deduplicated_aliases", {}))
 
         dedup_map = page_api_module.SCHEMA_DUPLICATE_KEY_CANONICAL_MAP
         for dup_key, canonical_key in dedup_map.items():

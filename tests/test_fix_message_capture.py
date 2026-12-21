@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +101,40 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
             return_value={"ok": False, "code": "test_stub", "facts": 0}
         )
         await service.handle_group_message(event)
+        await service.flush_observation_queues()
+
+    async def test_flush_timeout_keeps_inflight_and_queued_observations_in_order(self):
+        service = self.make_service({"conversation_memory": {"observe_inline_timeout_seconds": 0}})
+        original = service._persist_observed_message
+        entered, release = asyncio.Event(), asyncio.Event()
+        persisted = []
+
+        async def slow_observer(ctx, event, **kwargs):
+            entered.set()
+            await release.wait()
+            await original(ctx, event, **kwargs)
+            persisted.append(ctx.message_id)
+
+        service._persist_observed_message = slow_observer
+        first = self.private_context(message_id="msg-one")
+        second = self.private_context(message_id="msg-two")
+        service.identity.resolve_event_context = AsyncMock(side_effect=[first, second])
+        service.reply_chain.resolve = AsyncMock(return_value=[])
+        service.portraits.capture_user_message = AsyncMock(return_value={})
+        await service.handle_group_message(self.fake_event([Plain("在吗")]))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await service.handle_group_message(self.fake_event([Plain("在吗")]))
+        try:
+            await service.flush_observation_queues(timeout=0.1)
+            self.assertEqual([], persisted)
+            self.assertEqual(0, self.timeline_count(service, first.session_id))
+        finally:
+            release.set()
+        await service.flush_observation_queues()
+        self.assertEqual(["msg-one", "msg-two"], persisted)
+        self.assertEqual(2, self.timeline_count(service, first.session_id))
+        self.assertEqual({}, service._observe_workers)
+        self.assertEqual({}, service._observe_queues)
 
     @staticmethod
     def timeline_count(service: MemoryCompanionService, session_id: str) -> int:
@@ -216,6 +251,7 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
 
         event.get_messages = lambda: [At("b1"), Plain("你好")]
         await service.handle_group_message(event)
+        await service.flush_observation_queues()
         conversation_manager.get_conversation.assert_awaited_once_with(
             "qq:GroupMessage:g1", "conversation-1"
         )

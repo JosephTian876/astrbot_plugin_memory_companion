@@ -213,7 +213,9 @@ class AclExplainParityAndBatchApiTests(unittest.IsolatedAsyncioTestCase):
                 rules=rules,
                 policies=policies,
             )
-            verdict = evaluate_window_access(o_scope, o_id, r_scope, r_id, eval_ctx)
+            # The read-path comparison includes the actual speaker and memory actor.
+            verdict = evaluate_window_access(o_scope, o_id, r_scope, r_id, eval_ctx,
+                                             speaker_id=ctx.user_id, actor_id=mem.subject.id)
             if verdict.effective_allowed != engine_allowed:
                 mismatches.append(
                     f"({o_scope}->{r_scope}, share={o_share}, read={r_read}, rule={rule_effect}, "
@@ -222,6 +224,41 @@ class AclExplainParityAndBatchApiTests(unittest.IsolatedAsyncioTestCase):
                     f"explain={verdict.effective_allowed} ({verdict.reason_code})"
                 )
         self.assertEqual([], mismatches, "Parity drift detected:\n" + "\n".join(mismatches[:10]))
+
+    def test_compact_matrix_matches_every_pair_and_includes_late_windows(self):
+        from astrbot_plugin_memory_companion.core.acl_explain import build_effective_matrix_and_diagnostics
+
+        windows = [{"scope":"group" if i%3 else "private","id":str(i),"is_system":i%31==0,
+                    "memory_count":220-i,"display_name":f"window {i}"} for i in range(212)]
+        policies = [{"window_scope":w["scope"],"window_id":w["id"],
+                     "read_mode":"whitelist" if i%5==0 else "blacklist",
+                     "share_mode":"whitelist" if i%7==0 else "blacklist",
+                     "recall_enabled":False if i%17==0 else None} for i,w in enumerate(windows)]
+        rules=[{"owner_scope":w["scope"],"owner_id":w["id"],"reader_scope":"group","reader_id":"211",
+                "effect":"deny" if i%2 else "allow","id":f"r{i}"} for i,w in enumerate(windows[0:40:3])]
+        ctx=build_evaluation_context(windows=windows,rules=rules,policies=policies)
+        records,diag=build_effective_matrix_and_diagnostics(windows,ctx)
+        self.assertLessEqual(len(records),len(rules))
+        self.assertEqual(212,diag["real_window_count"]+diag["system_window_count"])
+        table=diag["route_defaults"]
+        exceptions={(r["owner_scope"],r["owner_id"],r["reader_scope"],r["reader_id"]):r for r in records}
+        real=allowed=0
+        for o in windows:
+            for r in windows:
+                if o==r:
+                    continue
+                left=table["classes"][o["scope"]+":"+o["id"]]
+                right=table["classes"][r["scope"]+":"+r["id"]]
+                key=(o["scope"],o["id"],r["scope"],r["id"])
+                verdict = exceptions.get(key) or table["verdicts"][f"{left}>{right}"]
+                expected=evaluate_window_access(*key,ctx)
+                self.assertEqual(expected.effective_allowed,verdict["effective_allowed"])
+                self.assertEqual(expected.reason_code,verdict["reason_code"])
+                if not o["is_system"] and not r["is_system"]:
+                    real+=1
+                    allowed+=expected.effective_allowed
+        self.assertEqual(real,diag["real_pair_stats"]["total_directed_pairs"])
+        self.assertEqual(allowed,diag["real_pair_stats"]["effective_allowed_pairs"])
 
     async def test_acl_matrix_diagnostics_detects_redundant_rules_and_open_group(self) -> None:
         service = self.make_service(

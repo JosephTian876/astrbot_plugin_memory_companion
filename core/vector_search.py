@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 import heapq
@@ -30,6 +30,9 @@ import time
 import weakref
 from typing import Any, Callable, Iterable
 
+from .csls_index import clear_csls_index_cache, ensure_csls_index
+from .entity_vector_pool import clear_entity_vector_pool_cache
+from .evt_probe_pool import clear_evt_probe_pool_cache, ensure_evt_probe_pool
 from .memory_atom import row_value
 from .models import (
     MemoryRecord,
@@ -150,7 +153,7 @@ _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
 })
 
 _SHARED_QUERY_VECTOR_CACHE_LOCK = threading.Lock()
-_SHARED_QUERY_VECTOR_CACHE: OrderedDict[tuple[int, str, str, str], tuple[Any, float, tuple[float, ...]]] = OrderedDict()
+_SHARED_QUERY_VECTOR_CACHE: OrderedDict[tuple[int, str, str, str, str], tuple[Any, float, tuple[float, ...]]] = OrderedDict()
 _SHARED_QUERY_VECTOR_CACHE_MAX_ENTRIES = 256
 
 # Local L1 LRU/TTL cache for short messages & frequent phrases across ALL
@@ -229,7 +232,7 @@ def get_shared_query_embedding(
     norm_text = normalize_query_embedding_text(text)
     if provider is None or ttl_seconds <= 0 or not norm_text:
         return []
-    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), norm_text)
+    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), _embedding_provider_model_key(provider), norm_text)
     now = time.monotonic()
     with _SHARED_QUERY_VECTOR_CACHE_LOCK:
         entry = _SHARED_QUERY_VECTOR_CACHE.get(cache_key)
@@ -281,7 +284,7 @@ def put_shared_query_embedding(
     if not math.isfinite(norm) or norm <= 0.0:
         return
     values = tuple(values_list)
-    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), norm_text)
+    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), _embedding_provider_model_key(provider), norm_text)
     now = time.monotonic()
     with _SHARED_QUERY_VECTOR_CACHE_LOCK:
         _SHARED_QUERY_VECTOR_CACHE[cache_key] = (provider_ref, now, values)
@@ -291,21 +294,8 @@ def put_shared_query_embedding(
 
 
 def _embedding_provider_model_key(provider: Any) -> str:
-    """Extract a stable model identifier string for L1 embedding cache isolation."""
-    cfg = getattr(provider, "provider_config", None)
-    if isinstance(cfg, dict):
-        model = str(cfg.get("model") or "").strip()
-        if model:
-            return model
-    getter = getattr(provider, "get_model", None)
-    if callable(getter):
-        try:
-            model = str(getter() or "").strip()
-            if model:
-                return model
-        except Exception:
-            pass
-    return str(getattr(provider, "model_name", "") or getattr(provider, "model", "") or "").strip()
+    from .shadow_embedding import embedding_space_id
+    return embedding_space_id(provider, "")
 
 
 def get_short_message_embedding(
@@ -463,7 +453,7 @@ def parse_iso_timestamp(value: Any) -> float | None:
     return (dt - _EPOCH).total_seconds()
 
 
-def memory_time_ranges(memory: MemoryRecord) -> tuple[tuple[float, float], ...]:
+def memory_time_ranges(memory: MemoryRecord, *, include_validity: bool = True) -> tuple[tuple[float, float], ...]:
     """Extract time overlap intervals identical to ``_memory_overlaps_time_window``."""
     metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
     ranges: list[tuple[float, float]] = []
@@ -479,13 +469,12 @@ def memory_time_ranges(memory: MemoryRecord) -> tuple[tuple[float, float], ...]:
             end = end_at if end_at is not None else start_at
             if start is not None and end is not None:
                 if end <= start:
-                    end = start + 86400.0
+                    end = start + 1.0
                 ranges.append((start, end))
     valid_from_ts = parse_iso_timestamp(getattr(memory, "valid_from", ""))
     valid_to_ts = parse_iso_timestamp(getattr(memory, "valid_to", ""))
-    if valid_from_ts is not None and valid_to_ts is not None:
-        end_v = valid_to_ts if valid_to_ts > valid_from_ts else valid_from_ts + 1.0
-        ranges.append((valid_from_ts, end_v))
+    if include_validity and valid_from_ts is not None and valid_to_ts is not None and valid_to_ts > valid_from_ts:
+        ranges.append((valid_from_ts, valid_to_ts))
     occurred_ts = parse_iso_timestamp(memory.occurred_at)
     if occurred_ts is None:
         occurred_ts = parse_iso_timestamp(memory.created_at)
@@ -1732,12 +1721,16 @@ def _ensure_store_vector_caches(store: Any) -> tuple[dict[tuple, VectorSnapshot]
     prev_sig = getattr(store, "_vector_cache_sync_sig", None)
     if prev_sig is not None and sig != prev_sig:
         # Detect external .clear(), dict replacement, snapshot mutation, or parser override.
-        if sig[0] != prev_sig[0] or sig[2] != prev_sig[2]:
+        if (
+            sig[0] != prev_sig[0]
+            or sig[2] != prev_sig[2]
+            or (not search_cache and prev_sig[1])
+            or any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1])
+        ):
             corpus_cache.clear()
-        elif not search_cache and prev_sig[1]:
-            corpus_cache.clear()
-        elif any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1]):
-            corpus_cache.clear()
+            clear_evt_probe_pool_cache(store)
+            clear_csls_index_cache(store)
+            clear_entity_vector_pool_cache(store)
     return search_cache, corpus_cache
 
 
@@ -2653,6 +2646,9 @@ def search_embeddings_sync(
     excluded_memory_types: frozenset[str] = frozenset(),
     ref_filter: Callable[[VectorRef], bool] | None = None,
     post_filter: Callable[[MemoryRecord], bool] | None = None,
+    model_fingerprint: Any = None,
+    expected_acl_revision: str | None = None,
+    csls_hubness_enabled: bool = False,
 ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
     started = time.perf_counter()
     counts = {
@@ -2696,7 +2692,16 @@ def search_embeddings_sync(
     corpus_key = (provider_id, dimension, bool(include_pending), max_text_chars, target_precision)
     budget = cache_budget_bytes(store)
     excluded_types = frozenset(excluded_memory_types) if excluded_memory_types else frozenset()
+    csls_enabled = bool(csls_hubness_enabled)
     selected: list[tuple[float, VectorRef]] = []
+
+    def matches_active_space(conn: Any) -> bool:
+        if model_fingerprint is None:
+            return True
+        from .shadow_embedding import ACTIVE_FINGERPRINT_METADATA_KEY, EmbeddingFingerprint, compare_embedding_fingerprints
+        row = conn.execute("SELECT value FROM schema_metadata WHERE key=?", (ACTIVE_FINGERPRINT_METADATA_KEY,)).fetchone()
+        stored = EmbeddingFingerprint.from_json(row[0]) if row else None
+        return not compare_embedding_fingerprints(stored, model_fingerprint)["mismatch"]
 
     def check_cancelled() -> None:
         if cancelled.is_set() or store._closing or store._closed:
@@ -2759,8 +2764,33 @@ def search_embeddings_sync(
         selected.clear()
         hot_counts = dict(counts)
         hot_counts.update(dict(hot_snapshot.counts))
-        for block in hot_snapshot.blocks:
-            accept(block)
+        hot_csls_applied = False
+        hot_csls_corpus_size = 0
+        hot_csls_median = 0.0
+        hot_csls_raw_cos: dict[str, float] = {}
+        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+            hot_csls_index = ensure_csls_index(
+                store,
+                scope_key=key,
+                vector_revision=str(expected_revision),
+                cache_epoch=hot_epoch,
+                blocks=hot_snapshot.blocks,
+            )
+            if hot_csls_index is not None and hot_csls_index.ready:
+                selected[:], hot_csls_raw_cos, _ = hot_csls_index.select_top_k_across_blocks(
+                    hot_snapshot.blocks,
+                    query,
+                    top_k=top_k,
+                    threshold=threshold,
+                    excluded_types=excluded_types,
+                    ref_filter=ref_filter,
+                )
+                hot_csls_applied = True
+                hot_csls_corpus_size = hot_csls_index.corpus_size
+                hot_csls_median = hot_csls_index.median_density
+        if not hot_csls_applied:
+            for block in hot_snapshot.blocks:
+                accept(block)
         # Materialize the tiny top_k result set without blocking on slow cold builds or prewarm.
         vconn, vlock = store._vector_read_connection()
         acquired_vlock = vlock.acquire(blocking=False)
@@ -2773,9 +2803,13 @@ def search_embeddings_sync(
         try:
             fast_conn.execute("BEGIN")
             try:
+                if not matches_active_space(fast_conn):
+                    return [], {}, {**counts, "embedding_reason":"model_fingerprint_mismatch", "embedding_fallback":"local_fts_keyword"}
                 rev_now, _crev, _arev, _min_s, _max_s, _chg_c = _read_corpus_revisions(fast_conn)
                 if rev_now != expected_revision:
                     raise VectorSnapshotChanged("embedding_revision_changed")
+                if expected_acl_revision is not None and _arev != expected_acl_revision:
+                    raise VectorSnapshotChanged("acl_revision_changed")
                 results_out, scores_out, materialized_count = _materialize_selected_rows(fast_conn)
             finally:
                 try:
@@ -2797,6 +2831,19 @@ def search_embeddings_sync(
                     sc.pop(key, None)
                     sc[key] = hot_snapshot
                     _record_cache_sync_signature(store)
+        hot_authorized_rows = (
+            len(hot_snapshot.candidate_ids)
+            if hot_snapshot.candidate_ids is not None
+            else sum(len(b.refs) for b in hot_snapshot.blocks)
+        )
+        evt_pool = ensure_evt_probe_pool(
+            store,
+            scope_key=key,
+            vector_revision=str(expected_revision),
+            cache_epoch=hot_epoch,
+            blocks=hot_snapshot.blocks,
+            total_rows=hot_authorized_rows,
+        )
         hot_counts.update({
             "embedding_reason": "applied",
             "embedding_hits": len(results_out),
@@ -2820,8 +2867,29 @@ def search_embeddings_sync(
             "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
             "embedding_revision": expected_revision,
             "embedding_threshold": threshold,
+            "evt_probe_corpus_size": hot_authorized_rows,
+            "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
+            "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
+            "csls_applied": hot_csls_applied,
+            "csls_corpus_size": hot_csls_corpus_size,
+            "csls_median_density": hot_csls_median,
+            **({"csls_raw_vector_scores": hot_csls_raw_cos} if hot_csls_applied else {}),
         })
         return results_out, scores_out, hot_counts
+
+    if not expected_revision:
+        revs_sync = getattr(store, "_get_retrieval_and_acl_revisions_sync", None)
+        if callable(revs_sync):
+            expected_revision, current_acl_rev = revs_sync()
+        else:
+            expected_revision = store._memory_revision_sync()
+            current_acl_rev = (
+                store._acl_revision_sync()
+                if hasattr(store, "_acl_revision_sync")
+                else expected_revision
+            )
+        if expected_acl_revision is not None and current_acl_rev != expected_acl_revision:
+            raise VectorSnapshotChanged("acl_revision_changed")
 
     # Lock-free hot snapshot check: microseconds under _vector_search_lock, zero lock during scoring.
     with store._vector_search_lock:
@@ -2873,6 +2941,8 @@ def search_embeddings_sync(
             corpus_delta_rows = 0
             corpus_full_scan = False
             try:
+                if not matches_active_space(conn):
+                    return [], {}, {**counts, "embedding_reason":"model_fingerprint_mismatch", "embedding_fallback":"local_fts_keyword"}
                 revision, corpus_rev, acl_rev, min_seq, max_seq, chg_count = _read_corpus_revisions(conn)
                 if revision != expected_revision:
                     raise VectorSnapshotChanged("embedding_revision_changed")
@@ -3040,6 +3110,25 @@ def search_embeddings_sync(
                             counts=counts,
                         )
 
+                csls_applied = False
+                csls_corpus_size = 0
+                csls_median = 0.0
+                csls_raw_cos: dict[str, float] = {}
+                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+                    csls_target = publish if publish is not None else (snapshot if cache_hit else None)
+                    csls_blocks = csls_target.blocks if (csls_target is not None and getattr(csls_target, "complete", False)) else ()
+                    csls_index = ensure_csls_index(
+                        store, scope_key=key, vector_revision=str(revision), cache_epoch=cache_epoch, blocks=csls_blocks,
+                    ) if csls_blocks else None
+                    if csls_index is not None and csls_index.ready and csls_blocks:
+                        selected[:], csls_raw_cos, _ = csls_index.select_top_k_across_blocks(
+                            csls_blocks, query, top_k=top_k, threshold=threshold,
+                            excluded_types=excluded_types, ref_filter=ref_filter,
+                        )
+                        csls_applied = True
+                        csls_corpus_size = csls_index.corpus_size
+                        csls_median = csls_index.median_density
+
                 results, scores, materialized_count = _materialize_selected_rows(conn)
             finally:
                 if reusable is not None:
@@ -3080,6 +3169,21 @@ def search_embeddings_sync(
         snapshot_rows_out = len(corpus_to_publish.entries) if corpus_to_publish is not None and corpus_hit else counts["embedding_scanned_rows"]
         if corpus_hit and corpus_delta_rows > 0:
             scanned_out = corpus_delta_rows
+        probe_blocks = target.blocks if target is not None else ()
+        if target is not None and target.candidate_ids is not None:
+            authorized_vector_rows = len(target.candidate_ids)
+        elif probe_blocks:
+            authorized_vector_rows = sum(len(b.refs) for b in probe_blocks)
+        else:
+            authorized_vector_rows = int(counts.get("embedding_candidates") or 0)
+        evt_pool = ensure_evt_probe_pool(
+            store,
+            scope_key=key,
+            vector_revision=str(revision),
+            cache_epoch=cache_epoch,
+            blocks=probe_blocks,
+            total_rows=authorized_vector_rows,
+        )
         counts.update({
             "embedding_reason": "applied",
             "embedding_hits": len(results),
@@ -3103,5 +3207,12 @@ def search_embeddings_sync(
             "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
             "embedding_revision": expected_revision,
             "embedding_threshold": threshold,
+            "evt_probe_corpus_size": authorized_vector_rows,
+            "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
+            "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
+            "csls_applied": csls_applied,
+            "csls_corpus_size": csls_corpus_size,
+            "csls_median_density": csls_median,
+            **({"csls_raw_vector_scores": csls_raw_cos} if csls_applied else {}),
         })
         return results, scores, counts

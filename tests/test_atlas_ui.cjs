@@ -569,7 +569,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.16-atlas16") && appJs.includes("2.6.16-atlas16"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.16-atlas17") && appJs.includes("2.6.16-atlas17"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -2670,7 +2670,12 @@ test("Real Chromium E2E: 60fps 3D HUD smoothness (0 stutter), 3D postcard labels
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const browser = await playwright.chromium.launch({ headless: true, args: ["--disable-dev-shm-usage", "--use-gl=angle", "--use-angle=swiftshader"] });
+  // Chromium can give an opaque, out-of-process iframe the browser's native
+  // scale even when deviceScaleFactor is set on the top-level context.
+  const browser = await playwright.chromium.launch({
+    headless: true,
+    args: ["--disable-dev-shm-usage", "--use-gl=angle", "--use-angle=swiftshader", "--force-device-scale-factor=2"],
+  });
   t.after(async () => {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
@@ -2686,6 +2691,8 @@ test("Real Chromium E2E: 60fps 3D HUD smoothness (0 stutter), 3D postcard labels
   const frame = await (await page.waitForSelector("#f")).contentFrame();
   await frame.waitForSelector("#atlasRoot");
   await frame.waitForSelector("#atlasOverlayState", { state: "hidden" });
+
+  assert.equal(await frame.evaluate(() => devicePixelRatio), 2, "受限框架应在真实的 2 倍像素密度下测试");
 
   // 1. Switch to 3D mode -> verify synchronized 2D HUD canvas, 36px compass, 0 macro sentence leak, and smooth 60fps per-rAF label motion!
   await frame.locator('[data-atlas-dim="3d"]').click();

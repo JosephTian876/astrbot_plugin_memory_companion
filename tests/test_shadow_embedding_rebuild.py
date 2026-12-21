@@ -150,6 +150,7 @@ class ShadowEmbeddingRebuildTests(unittest.IsolatedAsyncioTestCase):
             "retrieval": {
                 "mode": "auto",
                 "embedding_provider_id": configured_provider_id,
+                "embedding_enabled": True,
                 "embedding_index_pending": False,
             },
         }
@@ -161,6 +162,139 @@ class ShadowEmbeddingRebuildTests(unittest.IsolatedAsyncioTestCase):
             data_dir=Path(tmpdir),
         )
         return service.store, service, ctx
+
+    async def test_recheck_embedding_permissions_after_wait_and_before_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = _FakeEmbeddingProvider(provider_id="index", model_name="a", vector=[1.0, 0.0])
+            store, service, ctx = self._build_runtime(tmp, provider, configured_provider_id="index")
+            try:
+                item = _make_memory("queued", "合成纸飞机")
+                await store.insert_memory(item)
+                cfg = service.config.raw["retrieval"]
+                acquire = service._acquire_source_semantic_background_slot
+
+                async def disable_in_queue():
+                    cfg["embedding_enabled"] = False
+                    return await acquire()
+
+                with patch.object(service, "_acquire_source_semantic_background_slot", disable_in_queue):
+                    await service._background_embed_memory(item.id)
+                cfg["embedding_enabled"] = True
+                ctx.provider = _FakeEmbeddingProvider(provider_id="index", model_name="b", vector=[1.0, 0.0])
+                await service._background_backfill_embeddings(provider, "index")
+                self.assertFalse(provider.calls)
+                ctx.provider = provider
+                provider._on_embed = lambda *_: cfg.update(embedding_backfill_enabled=False)
+                await service._background_backfill_embeddings(provider, "index")
+                self.assertEqual(1, len(provider.calls))
+                self.assertEqual(0, store._conn.execute("SELECT count(*) FROM memory_embeddings").fetchone()[0])
+                await service._background_embed_memory(item.id)
+                self.assertEqual(1, store._conn.execute("SELECT count(*) FROM memory_embeddings").fetchone()[0])
+            finally:
+                await service.aclose()
+
+    async def test_backfill_and_individual_indexing_share_visibility_and_retry_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = _FakeEmbeddingProvider(provider_id="index", model_name="a", vector=[1.0, 0.0])
+            store, service, _ = self._build_runtime(tmp, provider, configured_provider_id="index")
+            try:
+                item = _make_memory("live", "测试纸飞机")
+                rejected = _make_memory("rejected", "测试纸飞机已驳回")
+                rejected.review_status = "rejected"
+                for row in (item, rejected):
+                    await store.insert_memory(row)
+                hits = await store.list_fts_candidate_memories(["纸飞机"])
+                self.assertEqual(["live"], [row.id for row in hits])
+                provider._fail_pred = lambda *_: True
+                await service._background_embed_memory(rejected.id)
+                await service._background_embed_memory(item.id)
+                await service._background_backfill_embeddings(provider, "index")
+                self.assertEqual(1, len(provider.calls))
+                provider._fail_pred = None
+                store._conn.execute("UPDATE embedding_retries SET retry_at=0")
+                store._conn.commit()
+                await asyncio.gather(
+                    service._background_embed_memory(item.id),
+                    service._background_backfill_embeddings(provider, "index"),
+                )
+                await service._background_embed_memory(item.id)
+                self.assertEqual(2, len(provider.calls))
+                self.assertEqual(0, store._conn.execute("SELECT count(*) FROM embedding_retries").fetchone()[0])
+
+                # A failed edit followed by undo already has the right vector.
+                # Its retry must not block an older gap in a one-row batch.
+                service.config.raw["retrieval"]["embedding_backfill_batch_size"] = 1
+                provider._fail_pred = lambda *_: True
+                store._conn.execute("UPDATE memories SET content='编辑' WHERE id='live'")
+                store._conn.commit()
+                await service._background_embed_memory(item.id)
+                self.assertEqual(1, store._conn.execute("SELECT count(*) FROM embedding_retries").fetchone()[0])
+                provider._fail_pred = None
+                store._conn.execute("UPDATE memories SET content=?,updated_at='2026-06-01T00:00:00Z' WHERE id='live'", (item.content,))
+                store._conn.commit()
+                older = _make_memory("old", "旧内容")
+                older.created_at = "2020-01-01T00:00:00Z"
+                await store.insert_memory(older)
+                await service._background_backfill_embeddings(provider, "index")
+                await service._background_backfill_embeddings(provider, "index")
+                self.assertEqual(4, len(provider.calls))
+                self.assertEqual(2, store._conn.execute("SELECT count(*) FROM memory_embeddings").fetchone()[0])
+                self.assertEqual(0, store._conn.execute("SELECT count(*) FROM embedding_retries").fetchone()[0])
+            finally:
+                await service.aclose()
+
+    async def test_backfill_prioritizes_gaps_resumes_and_rechecks_stale_results(self):
+        from astrbot_plugin_memory_companion.core.embedding_index import scan
+        from astrbot_plugin_memory_companion.core.shadow_embedding import embedding_space_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider=_FakeEmbeddingProvider(provider_id="index",model_name="a",vector=[1.0,0.0])
+            store,service,ctx=self._build_runtime(tmp,provider,configured_provider_id="index")
+            space=embedding_space_id(provider,"index")
+            try:
+                for i in range(51):
+                    item=_make_memory(f"m{i:03d}",f"合成记忆编号 {i}")
+                    item.created_at="2026-01-02T00:00:00Z" if i>=43 else "2026-01-01T00:00:00Z"
+                    if i>=43:
+                        item.importance=0.1
+                    await store.insert_memory(item)
+                first=scan(store,"index",space,8,False,1200)
+                self.assertEqual({f"m{i:03d}" for i in range(43,51)},{r.id for r in first.records})
+                provider._fail_pred=lambda *_: True
+                await service._background_backfill_embeddings(provider,"index")
+                self.assertGreater(store._conn.execute("SELECT COUNT(*) FROM embedding_retries").fetchone()[0],0)
+                self.assertEqual(0,store._conn.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0])
+            finally:
+                await service.aclose()
+            provider._fail_pred=None
+            store,service,ctx=self._build_runtime(tmp,provider,configured_provider_id="index")
+            try:
+                store._conn.execute("UPDATE embedding_retries SET retry_at=0")
+                store._conn.commit()
+                await service._background_backfill_embeddings(provider,"index")
+                await service._background_backfill_embeddings(provider,"index")
+                self.assertEqual((51,51),tuple(store._conn.execute(
+                    "SELECT COUNT(*),COUNT(DISTINCT memory_id) FROM memory_embeddings").fetchone()))
+                self.assertEqual(0,store._conn.execute("SELECT COUNT(*) FROM embedding_retries").fetchone()[0])
+                for idx,action in enumerate(("archive","pending","delete","edit","model")):
+                    record=_make_memory("race-"+action,"等候中的记录 "+action)
+                    await store.insert_memory(record)
+                    async def change(*_args):
+                        if action=="model":
+                            provider.model_revision="new"
+                        elif action=="delete":
+                            await store.delete_memory(record.id)
+                        else:
+                            edit={"edit":"content='修订过的文本'","pending":"review_status='pending'",
+                                  "archive":"lifecycle='archived'"}[action]
+                            store._conn.execute(f"UPDATE memories SET {edit} WHERE id=?",(record.id,))
+                            store._conn.commit()
+                    provider._on_embed=change
+                    self.assertFalse(await service._embed_memory_record(provider,"index",record))
+                    self.assertIsNone(store._conn.execute("SELECT 1 FROM memory_embeddings WHERE memory_id=?",
+                                                          (record.id,)).fetchone())
+            finally:
+                await service.aclose()
 
     async def test_same_dimension_model_switch_flags_mismatch_without_corrupting_live_vectors(self) -> None:
         # Pure helper check for two distinct 4096D models

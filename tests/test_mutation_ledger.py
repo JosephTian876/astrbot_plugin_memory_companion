@@ -663,6 +663,7 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
 
         service._embedding_provider_warned = set()
+        service._embedding_writes = set()
         service._source_semantic_query_waiters = 0
         service._embedding_background_semaphore = asyncio.Semaphore(2)
         service._provider_runtime_id = MethodType(lambda _s, _p, **_kw: "emb-main", service)

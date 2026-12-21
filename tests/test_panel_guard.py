@@ -330,7 +330,7 @@ class PanelDataGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(response.payload["success"])
         store.erase_person_data.assert_awaited_once_with(
-            user_id="u1", platform="", bot_id=""
+            user_id="u1", platform="", bot_id="", scope_key="", impact_version=""
         )
         self.assertEqual(3, response.payload["data"]["deleted"]["memories"])
 
@@ -392,9 +392,12 @@ class PanelFrontendTests(unittest.TestCase):
     def test_people_panel_offers_erase_with_confirmation(self) -> None:
         script = (PAGES / "people.js").read_text(encoding="utf-8")
         self.assertIn("person/erase", script)
-        self.assertIn("ERASE:", script)
+        self.assertIn('route: "/person/erase"', script)
         self.assertIn("eraseConfirmInput", script)
-        self.assertIn("擦掉这个人的一切", script)
+        self.assertIn("预览擦除范围", script)
+        self.assertIn("confirm: preview.confirm",script)
+        self.assertIn("impact_version: impact.version",script)
+        self.assertNotIn("ERASE:",script)
 
     def test_app_sends_canonical_confirmation_tokens(self) -> None:
         script = (PAGES / "app.js").read_text(encoding="utf-8")

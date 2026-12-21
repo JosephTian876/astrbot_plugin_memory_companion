@@ -886,7 +886,8 @@ class LocalWhitelistDirectReadSecurityTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(403, res_junc.status_code, res_junc.payload)
                         finally:
                             # Remove junction safely before TemporaryDirectory cleanup
-                            subprocess.run(["cmd", "/c", "rmdir", str(junction_dir)], capture_output=True)
+                            # Windows removes the junction itself without traversing the target.
+                            junction_dir.rmdir()
 
             # Also test symlink escape deterministically via Path.resolve() simulation (cross-platform guarantee)
             guard = LocalImportPathGuard(data_dir)

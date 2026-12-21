@@ -207,15 +207,7 @@ def _score_predictions(
 
 
 def _context_from_case(case: dict[str, Any]) -> Any:
-    ctx = local._session_context(
-        case.get("scope", ""), case.get("session_id", ""),
-        str(case.get("bot_id", "")),
-    )
-    session_id = clean_text(case.get("session_id", ""), 240)
-    ctx.platform = clean_text(case.get("platform", ""), 80)
-    if not ctx.platform and ":" in session_id:
-        ctx.platform = session_id.split(":", 1)[0]
-    return ctx
+    return local.context_for(case)
 
 
 def _retrieval_engine(store: Any, args: argparse.Namespace) -> Any:

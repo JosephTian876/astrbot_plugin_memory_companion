@@ -15,8 +15,11 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat as stat_mod
 import threading
-from contextlib import closing
+import tempfile
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -60,7 +63,7 @@ def compute_effective_max_total_mb(
         return safe_cfg_mb
     db_mb = safe_db_bytes / (1024 * 1024)
     floor_mb = int(math.ceil(db_mb * safe_keep * max(1.0, float(headroom_factor))))
-    return max(safe_cfg_mb, floor_mb)
+    return min(MAX_TOTAL_MB, max(safe_cfg_mb, floor_mb))
 
 
 def compute_effective_max_total_bytes(
@@ -80,7 +83,7 @@ def compute_effective_max_total_bytes(
     if safe_db_bytes <= 0 or safe_keep <= 0:
         return safe_cfg_bytes
     floor_bytes = int(math.ceil(safe_db_bytes * safe_keep * max(1.0, float(headroom_factor))))
-    return max(safe_cfg_bytes, floor_bytes)
+    return min(MAX_TOTAL_MB * 1024 * 1024, max(safe_cfg_bytes, floor_bytes))
 
 
 def clamp_backup_max_total_mb(value: Any, *, default: int = DEFAULT_MAX_TOTAL_MB) -> int:
@@ -135,10 +138,63 @@ _FORBIDDEN_POSIX_ROOT_DIRS = frozenset(
 )
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """Detect symlinks and Windows NTFS directory junctions."""
-    if path.is_symlink():
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+_WINDOWS_LEGACY_MAX_PATH = 259
+_BACKUP_FILENAME_HEADROOM_CHARS = 80
+_WINDOWS_TRANSIENT_LOCK_WINERRORS = frozenset({5, 32, 33})
+
+
+def _windows_long_paths_enabled() -> bool:
+    if os.name != "nt":
         return True
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\FileSystem",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+            return bool(int(val) == 1)
+    except Exception:
+        return False
+
+
+def _replace_file_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    max_attempts: int = 6,
+    base_delay: float = 0.03,
+) -> None:
+    """Atomic ``os.replace`` with bounded backoff for Windows Defender / indexer transient locks."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_transient = isinstance(exc, PermissionError) or (
+                os.name == "nt" and winerr in _WINDOWS_TRANSIENT_LOCK_WINERRORS
+            )
+            if not is_transient or attempt + 1 >= attempts:
+                raise
+            time.sleep(min(0.25, base_delay * (2**attempt)))
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Detect symlinks and Windows NTFS directory junctions without misflagging 8.3 short paths."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
     is_junction = getattr(path, "is_junction", None)
     if callable(is_junction):
         try:
@@ -148,11 +204,10 @@ def _is_reparse_or_symlink(path: Path) -> bool:
             pass
     if os.name == "nt":
         try:
-            if path.exists():
-                raw_abs = os.path.normcase(os.path.abspath(str(path)))
-                raw_real = os.path.normcase(os.path.realpath(str(path)))
-                if raw_real != raw_abs:
-                    return True
+            st = os.lstat(str(path))
+            attrs = getattr(st, "st_file_attributes", 0)
+            if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
         except OSError:
             pass
     return False
@@ -198,6 +253,12 @@ def validate_custom_backup_dir(
     raw_parts = [part for part in re.split(r"[\\/]+", cleaned) if part]
     if ".." in raw_parts:
         raise ValueError("自动备份保存目录不允许包含上级目录跳转（..）")
+    for part in raw_parts:
+        if len(part) == 2 and part[1] == ":":
+            continue
+        base_part = part.rstrip(" .").split(".", 1)[0].casefold()
+        if base_part in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ValueError("自动备份保存目录包含系统保留设备名（如 CON/NUL/PRN），请填写普通文件夹路径")
 
     # Reject POSIX system roots even when passed on Windows or cross-platform tests.
     if cleaned.startswith("/") and not (len(cleaned) >= 3 and cleaned[1] == ":"):
@@ -244,13 +305,20 @@ def validate_custom_backup_dir(
         if resolved == live_db_path or resolved == live_db_path.parent:
             raise ValueError("不能直接将记忆主库所在目录设为备份目录，请使用 backups 子目录或其他独立目录")
 
+    if os.name == "nt" and not _windows_long_paths_enabled():
+        effective_dir_len = max(len(cleaned), len(str(resolved)))
+        if effective_dir_len + _BACKUP_FILENAME_HEADROOM_CHARS > _WINDOWS_LEGACY_MAX_PATH:
+            raise ValueError(
+                "自动备份保存目录路径过长（Windows 默认路径上限 260 字符，需为快照文件名预留 80 字符余量，请改用更短路径）"
+            )
+
     if check_writable:
         try:
             resolved.mkdir(parents=True, exist_ok=True)
             _best_effort_chmod(resolved, 0o700)
             if _is_reparse_or_symlink(resolved) or not resolved.is_dir():
                 raise ValueError("备份目录不是有效的本地文件夹")
-            probe = resolved / f".backup_write_probe_{secrets.token_hex(4)}.tmp"
+            probe = resolved / f".memory_companion.daily_auto.probe_{secrets.token_hex(8)}.db.scoped.tmp"
             try:
                 probe.write_bytes(b"ok")
             finally:
@@ -434,6 +502,61 @@ def _best_effort_chmod(path: Path, mode: int) -> None:
         pass
 
 
+def _scoped_path(main: Path) -> Path:
+    return main.with_name(main.name + ".scoped")
+
+
+@contextmanager
+def _paired_source(main: sqlite3.Connection):
+    """Pin overlapping read snapshots. Abort if the side database changed while pinning."""
+    path = next((row[2] for row in main.execute("PRAGMA database_list") if row[1]=="main"), "")
+    scoped = Path(path).with_name("req041_scoped.db") if path else None
+    if not scoped or not scoped.exists() or Path(path) == scoped:
+        yield None
+        return
+    if _is_reparse_or_symlink(scoped) or not scoped.is_file():
+        raise BackupError("unsafe scoped database")
+    with closing(_open_readonly_backup_source(scoped)) as reader, closing(_open_readonly_backup_source(scoped)) as watcher:
+        version = watcher.execute("PRAGMA data_version").fetchone()[0]
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+        main.execute("BEGIN")
+        try:
+            main.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+            if watcher.execute("PRAGMA data_version").fetchone()[0] != version:
+                raise BackupError("scoped data changed while opening snapshot; please retry")
+            yield reader
+        finally:
+            main.rollback()
+
+
+def _copy_scoped(reader, temp, pages, sleep, progress, quick, cancel_check):
+    with closing(sqlite3.connect(str(temp),timeout=30.0)) as dest:
+        reader.backup(dest,pages=pages,sleep=sleep,progress=progress)
+        dest.execute("PRAGMA journal_mode=DELETE").fetchall()
+        valid, detail = _integrity_check_connection(dest,quick=quick)
+        if not valid:
+            raise BackupIntegrityError(f"scoped backup integrity failed: {detail}")
+    _cleanup_sqlite_sidecars(temp)
+    _best_effort_chmod(temp,0o600)
+    return {"size_bytes":temp.stat().st_size,"sha256":_file_sha256(temp,cancel_check=cancel_check)}
+
+
+def _drop_verified_files(target: Path, entry: dict[str,Any]) -> int:
+    """Only delete sidecars named by our own successful manifest entry."""
+    extra=_scoped_path(target)
+    paired=bool(entry.get("scoped"))
+    if paired and _is_reparse_or_symlink(extra):
+        raise ValueError("invalid_backup_id")
+    size=target.stat().st_size
+    target.unlink()
+    _cleanup_sqlite_sidecars(target)
+    if paired and extra.is_file():
+        size+=extra.stat().st_size
+        extra.unlink()
+    return size
+
+
 class BackupManager:
     """Manage consistent SQLite snapshots, integrity verification, and rolling retention."""
 
@@ -499,6 +622,14 @@ class BackupManager:
             else:
                 created_at = _iso_utc()
         size_bytes = int(file_stat.st_size) if file_stat is not None else max(0, int(item.get("size_bytes") or 0))
+        member = item.get("scoped")
+        if isinstance(member,dict):
+            member = {"size_bytes": max(0,int(member.get("size_bytes") or 0)),
+                      "sha256": _clean_label(member.get("sha256"),128)}
+            if file_stat is not None:
+                size_bytes += member["size_bytes"]
+        else:
+            member = None
         status = str(item.get("integrity_status") or "unchecked").strip().lower()
         if status not in {"ok", "corrupted", "unchecked"}:
             status = "unchecked"
@@ -508,6 +639,7 @@ class BackupManager:
         return {
             "id": backup_id,
             "filename": backup_id,
+            "scoped": member,
             "trigger": trigger,
             "created_at": created_at,
             "plugin_version": _clean_label(item.get("plugin_version"), 64),
@@ -538,7 +670,7 @@ class BackupManager:
         try:
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             _best_effort_chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.manifest_path)
+            _replace_file_with_retry(tmp_path, self.manifest_path)
         finally:
             if tmp_path.exists():
                 try:
@@ -569,6 +701,10 @@ class BackupManager:
                 continue
             prior = manifest.get(child.name)
             entry = self._normalize_entry(child.name, prior or {}, file_stat=stat)
+            paired = _scoped_path(child)
+            if entry.get("scoped") and (not paired.is_file() or _is_reparse_or_symlink(paired)):
+                entry["integrity_status"] = "corrupted"
+                entry["integrity_detail"] = "scoped_snapshot_missing"
             reconciled[child.name] = entry
             if prior is None or prior.get("size_bytes") != entry["size_bytes"]:
                 changed = True
@@ -666,6 +802,9 @@ class BackupManager:
         self._ensure_dir()
         final_path = self.resolve_safe_path(filename)
         temp_path = self.backups_dir / f".{filename}.tmp"
+        side_temp = _scoped_path(temp_path)
+        side_final = _scoped_path(final_path)
+        side_entry = None
 
         # Phase 1: lock-free paginated online copy, integrity verification, and SHA-256.
         try:
@@ -689,25 +828,16 @@ class BackupManager:
                     pass
 
             try:
-                with closing(sqlite3.connect(str(temp_path), timeout=30.0)) as dest_conn:
-                    try:
-                        dest_conn.execute("PRAGMA mmap_size=0")
-                    except sqlite3.OperationalError:
-                        pass
-                    try:
-                        active_src.backup(
-                            dest_conn,
-                            pages=safe_pages,
-                            sleep=safe_sleep,
-                            progress=_progress_callback if cancel_check is not None else None,
+                with _paired_source(active_src) as scoped, closing(sqlite3.connect(str(temp_path), timeout=30.0)) as dest_conn:
+                    dest_conn.execute("PRAGMA mmap_size=0")
+                    active_src.backup(
+                        dest_conn, pages=safe_pages, sleep=safe_sleep,
+                        progress=_progress_callback if cancel_check is not None else None,
+                    )
+                    if scoped is not None:
+                        side_entry = _copy_scoped(
+                            scoped,side_temp,safe_pages,safe_sleep,_progress_callback,use_quick,cancel_check
                         )
-                    finally:
-                        if opened_src is not None:
-                            try:
-                                opened_src.close()
-                            except Exception:
-                                pass
-                            opened_src = None
                     _check_cancelled()
                     dest_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
                     ok, detail = _integrity_check_connection(dest_conn, quick=use_quick)
@@ -727,7 +857,14 @@ class BackupManager:
             _check_cancelled()
             stat = temp_path.stat()
             _best_effort_chmod(temp_path, 0o600)
-            os.replace(temp_path, final_path)
+            if side_entry is not None:
+                _replace_file_with_retry(side_temp, side_final)
+            try:
+                _replace_file_with_retry(temp_path, final_path)
+            except BaseException:
+                if side_entry is not None:
+                    side_final.unlink(missing_ok=True)
+                raise
         except BackupError:
             _cleanup_sqlite_sidecars(temp_path)
             if temp_path.exists():
@@ -744,6 +881,9 @@ class BackupManager:
                 except OSError:
                     pass
             raise BackupError(f"backup snapshot failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            _cleanup_sqlite_sidecars(side_temp)
+            side_temp.unlink(missing_ok=True)
 
         # Phase 2: brief manifest update + rolling retention under BackupManager._lock.
         checked_at = _iso_utc(created_dt)
@@ -758,6 +898,7 @@ class BackupManager:
                 "schema_version": schema_version,
                 "size_bytes": stat.st_size,
                 "sha256": checksum,
+                "scoped": side_entry,
                 "integrity_status": "ok",
                 "integrity_mode": "quick_check" if use_quick else "integrity_check",
                 "integrity_checked_at": checked_at,
@@ -767,11 +908,15 @@ class BackupManager:
             },
             file_stat=stat,
         )
-        effective_db_bytes = max(int(db_size_bytes or 0), int(stat.st_size))
+        effective_db_bytes = max(int(db_size_bytes or 0), entry["size_bytes"])
         with self._lock:
             entries, _ = self._reconcile_entries_locked()
             entries[filename] = entry
-            self._write_manifest_locked(entries)
+            try:
+                self._write_manifest_locked(entries)
+            except BaseException:
+                _drop_verified_files(final_path,entry)
+                raise
 
             prune_report: dict[str, Any] = {
                 "pruned_count": 0,
@@ -913,6 +1058,19 @@ class BackupManager:
         if ok and not sha256_match:
             ok = False
             detail = "sha256_mismatch"
+        scoped = existing.get("scoped")
+        extra = _scoped_path(target)
+        if scoped:
+            try:
+                if not extra.is_file() or _is_reparse_or_symlink(extra):
+                    raise ValueError("scoped_snapshot_missing")
+                member_ok, _ = _integrity_check_file(extra)
+                member_match = _file_sha256(extra) == scoped["sha256"] and extra.stat().st_size == scoped["size_bytes"]
+                sha256_match = sha256_match and member_match
+                if not member_ok or not member_match:
+                    ok,detail=False,"scoped_integrity_mismatch"
+            except (OSError,sqlite3.Error,ValueError):
+                ok,sha256_match,detail=False,False,"scoped_snapshot_unavailable"
         checked_at = _iso_utc()
 
         # Phase 3: Re-acquire self._lock briefly to persist updated manifest entry.
@@ -924,7 +1082,7 @@ class BackupManager:
             entry = entries.get(target.name) or self._normalize_entry(
                 target.name, {}, file_stat=fresh_stat
             )
-            entry["size_bytes"] = int(fresh_stat.st_size)
+            entry["size_bytes"] = int(fresh_stat.st_size) + int((scoped or {}).get("size_bytes") or 0)
             if not str(entry.get("sha256") or "").strip():
                 entry["sha256"] = actual_sha256
             entry["integrity_status"] = "ok" if ok else "corrupted"
@@ -939,9 +1097,53 @@ class BackupManager:
                 "integrity_status": entry["integrity_status"],
                 "integrity_detail": entry["integrity_detail"],
                 "sha256_match": sha256_match,
+                "scoped_included": bool(scoped),
                 "size_bytes": entry["size_bytes"],
                 "checked_at": checked_at,
             }
+
+    def stage_restore(self, backup_id: str, directory: Path, *, dry_run: bool = True) -> dict[str,Any]:
+        """Verify, then publish to a new directory only. Never replace a running installation."""
+        destination = Path(directory).expanduser().absolute()
+        if not destination.parent.is_dir() or _is_reparse_or_symlink(destination):
+            raise BackupError("invalid restore destination")
+        with self._lock:
+            main=self.resolve_safe_path(backup_id)
+            entry=self._read_manifest_locked().get(main.name)
+            if not entry or not entry.get("sha256"):
+                raise BackupIntegrityError("unverified backup; verify its manifest first")
+            source=[(main, "memory_companion.db", entry["sha256"])]
+            extra=_scoped_path(main)
+            if entry.get("scoped"):
+                source.append((extra,"req041_scoped.db",entry["scoped"]["sha256"]))
+            elif extra.exists():
+                raise BackupIntegrityError("unverified scoped companion file")
+            for path,_,digest in source:
+                if (not digest or not path.is_file() or _is_reparse_or_symlink(path)
+                        or digest != _file_sha256(path) or not _integrity_check_file(path)[0]):
+                    raise BackupIntegrityError("snapshot integrity mismatch")
+            result={"ok":True,"dry_run":dry_run,"files":len(source),
+                    "scoped_included":len(source)>1,"already_restored":False,"written":0}
+            if destination.exists():
+                if (not destination.is_dir() or {p.name for p in destination.iterdir()}!={n for _,n,_ in source}
+                    or any(_is_reparse_or_symlink(destination/n) or _file_sha256(destination/n)!=d for _,n,d in source)):
+                    raise BackupError("restore destination already contains different data")
+                return {**result,"already_restored":True}
+            if dry_run:
+                return result
+            with tempfile.TemporaryDirectory(prefix=".restore-",dir=destination.parent) as tmp:
+                staging=Path(tmp)/"data"
+                staging.mkdir(mode=0o700)
+                for path,name,digest in source:
+                    copy=staging/name
+                    shutil.copyfile(path,copy)
+                    _best_effort_chmod(copy,0o600)
+                    if _file_sha256(copy)!=digest or not _integrity_check_file(copy)[0]:
+                        raise BackupIntegrityError("copy integrity mismatch")
+                if destination.exists():
+                    raise BackupError("restore destination changed")
+                staging.rename(destination)
+            return {**result,"written":len(source)}
 
     def delete_backup(self, backup_id: str) -> dict[str, Any]:
         """Safely delete one backup file strictly inside ``backups_dir``."""
@@ -949,10 +1151,8 @@ class BackupManager:
             target = self.resolve_safe_path(backup_id)
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(backup_id)
-            freed = int(target.stat().st_size)
-            target.unlink()
-            _cleanup_sqlite_sidecars(target)
             entries, _ = self._reconcile_entries_locked()
+            freed = _drop_verified_files(target,entries.get(target.name,{}))
             entries.pop(target.name, None)
             self._write_manifest_locked(entries)
             return {
@@ -1029,9 +1229,7 @@ class BackupManager:
             try:
                 path = self.resolve_safe_path(bid)
                 if path.exists() and path.is_file():
-                    size = int(path.stat().st_size)
-                    path.unlink()
-                    _cleanup_sqlite_sidecars(path)
+                    size = _drop_verified_files(path,item)
                 else:
                     size = int(item.get("size_bytes") or 0)
                     _cleanup_sqlite_sidecars(path)

@@ -190,14 +190,14 @@ class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
         service = self.make_service()
         self.assertFalse(service._message_explicitly_shares_private_context("告诉我群里谁知道我的私聊内容？"))
         self.assertTrue(service._message_explicitly_shares_private_context("可以在群里继续说我们刚才私聊的话题。"))
-        await service.store.add_timeline_event(
+        source = await service.store.add_timeline_event(
             event_type="user_message",
             session_id="qq:FriendMessage:u1",
             scope="private",
             subject_id="u1",
             object_id="u1",
             content="私聊里约定先确认预算。",
-            metadata=self.metadata(bot_id="b1", user_id="u1"),
+            metadata={**self.metadata(bot_id="b1", user_id="u1"), "persona_id": "role-a"},
         )
         blocked_ctx = SessionContext(
             session_id="qq:GroupMessage:g1",
@@ -205,7 +205,7 @@ class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
             platform="qq",
             user_id="u1",
             group_id="g1",
-            bot_id="b1",
+            bot_id="b1", persona_id="role-a",
             message_text="预算怎么安排？",
         )
         allowed_ctx = SessionContext(
@@ -214,7 +214,7 @@ class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
             platform="qq",
             user_id="u1",
             group_id="g1",
-            bot_id="b1",
+            bot_id="b1", persona_id="role-a",
             message_text="把刚才私聊的预算约定带到群里继续说吧。",
         )
         denied_ctx = SessionContext(
@@ -223,13 +223,28 @@ class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
             platform="qq",
             user_id="u1",
             group_id="g1",
-            bot_id="b1",
+            bot_id="b1", persona_id="role-a",
             message_text="不要把刚才私聊的内容带到群里。",
         )
 
         self.assertEqual("", await service._recent_cross_window_context(blocked_ctx))
         self.assertEqual("", await service._recent_cross_window_context(denied_ctx))
+        self.assertEqual("", await service._recent_cross_window_context(allowed_ctx))
+        private = SessionContext(session_id="qq:FriendMessage:u1", scope="private", platform="qq",
+                                 user_id="u1", bot_id="b1", persona_id="role-a")
+        rows = await service.store.get_timeline_by_ids([source])
+        grants = service.private_shares
+        token = grants.prepare(private, "g1", rows[source])
+        self.assertTrue(token)
+        self.assertFalse(grants.confirm(private, "wrong"))
+        self.assertTrue(grants.confirm(private, token))
+        from dataclasses import replace
+        self.assertFalse(grants.available(replace(allowed_ctx, persona_id="role-b")))
+        self.assertFalse(grants.available(replace(allowed_ctx, user_id="other")))
+        self.assertFalse(grants.available(replace(allowed_ctx, group_id="g2", session_id="qq:GroupMessage:g2")))
+        self.assertEqual("", await service._recent_cross_window_context(denied_ctx))
         allowed = await service._recent_cross_window_context(allowed_ctx)
+        self.assertEqual("", await service._recent_cross_window_context(allowed_ctx))
         self.assertIn("本轮明确授权", allowed)
         self.assertIn("私聊里约定先确认预算", allowed)
 

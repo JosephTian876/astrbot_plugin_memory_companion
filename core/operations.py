@@ -2,20 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import threading
 import tempfile
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import portable_stream
 from .config import ConfigView
 from .models import EntityRef, MemoryRecord, clean_text, json_loads
 from .sensitive_data import redact_sensitive_value
 
 
 PORTABLE_FORMAT = "astrbot-memory-jsonl"
-PORTABLE_VERSION = 1
+PORTABLE_VERSION = 2
 MAX_PORTABLE_BYTES = 64 * 1024 * 1024
 MAX_PORTABLE_RECORDS = 200_000
 PORTABLE_EXPORT_PAGE_SIZE = 500
@@ -444,136 +444,82 @@ class PortableMemoryArchive:
             )
         return resolved
 
+    @staticmethod
+    def _limits():
+        return PORTABLE_FORMAT, PORTABLE_VERSION, MAX_PORTABLE_BYTES, MAX_PORTABLE_RECORDS
+
     async def export(self) -> dict[str, Any]:
-        stats = await self.store.stats()
-        acl_rules = await self.store.list_acl_rules()
-        acl_policies = await self.store.list_acl_policies()
-        counts = {
-            "memory": int(stats.get("total_memories") or 0),
-            "identity": int(stats.get("identities") or 0),
-            "relationship": int(stats.get("relationships") or 0),
-            "timeline": int(stats.get("timeline_events") or 0),
-            "acl_rule": len(acl_rules),
-            "acl_policy": len(acl_policies),
-        }
-        now = datetime.now(timezone.utc)
-        self.export_dir.mkdir(parents=True, exist_ok=True)
-        path = self.export_dir / f"memory-companion-{now.strftime('%Y%m%d-%H%M%S')}.jsonl"
-        header = {
-            "record_type": "header",
-            "format": PORTABLE_FORMAT,
-            "version": PORTABLE_VERSION,
-            "plugin": "astrbot_plugin_memory_companion",
-            "exported_at": now.isoformat(timespec="seconds"),
-            "encoding": "utf-8",
-            "counts": counts,
-            "excluded": ["memory_embeddings", "injection_logs", "provider_credentials"],
-        }
-        fd, temp_name = tempfile.mkstemp(suffix=".tmp", prefix=path.stem, dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                self._write_line(handle, header)
-                for record_type, loader, normalizer in (
-                    ("memory", self.store.list_memories, self._memory_payload),
-                    ("identity", self.store.list_identities, self._normalized_row),
-                    ("relationship", self.store.list_relationships, self._normalized_row),
-                    ("timeline", self.store.recent_timeline, self._normalized_row),
-                ):
-                    offset = 0
-                    while True:
-                        rows = await loader(limit=PORTABLE_EXPORT_PAGE_SIZE, offset=offset)
-                        if not rows:
-                            break
-                        for row in rows:
-                            self._write_line(
-                                handle,
-                                {"record_type": record_type, "data": normalizer(row)},
-                            )
-                        offset += len(rows)
-                        if len(rows) < PORTABLE_EXPORT_PAGE_SIZE:
-                            break
-                for kind, rows in (("acl_rule", acl_rules), ("acl_policy", acl_policies)):
+        if not self._is_inside_allowed_roots(self.export_dir.resolve()):
+            raise ValueError("导出目录不在允许的范围内。")
+        if callable(getattr(self.store, "_read_conn_sync", None)):
+            return await self.store._run_sync(self._export_snapshot)
+        # Compatibility with hosts exposing only the paged public store API.
+        with portable_stream.Writer(self.export_dir, *self._limits()) as writer:
+            for kind, loader in (
+                ("memory", self.store.list_memories), ("identity", self.store.list_identities),
+                ("relationship", self.store.list_relationships), ("timeline", self.store.recent_timeline),
+            ):
+                offset = 0
+                while True:
+                    rows = await loader(limit=PORTABLE_EXPORT_PAGE_SIZE, offset=offset)
                     for row in rows:
-                        self._write_line(handle, {"record_type": kind, "data": self._normalized_row(row)})
-            os.replace(temp_name, path)
-        except Exception:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
-            raise
-        return {"path": str(path), "counts": counts, "format": PORTABLE_FORMAT, "version": PORTABLE_VERSION}
+                        writer.append(kind, self._memory_payload(row) if kind=="memory" else self._normalized_row(row))
+                    offset += len(rows)
+                    if len(rows) < PORTABLE_EXPORT_PAGE_SIZE:
+                        break
+            for kind, loader in (("acl_rule", self.store.list_acl_rules), ("acl_policy", self.store.list_acl_policies)):
+                for row in await loader():
+                    writer.append(kind, self._normalized_row(row))
+            return writer.finish()
+
+    def _export_snapshot(self):
+        with portable_stream.Writer(self.export_dir, *self._limits()) as writer:
+            return writer.snapshot(self)
 
     def preview(self, path: str) -> dict[str, Any]:
         resolved = self._resolve_source_path(path)
-        header, records = self._read(str(resolved))
-        counts = Counter(str(item.get("record_type") or "unknown") for item in records)
+        header, counts, digest, uncertain = portable_stream.validate(resolved, *self._limits())
         return {
-            "path": str(resolved),
-            "format": header.get("format"),
-            "version": header.get("version"),
-            "exported_at": header.get("exported_at"),
-            "counts": dict(counts),
-            "total_records": len(records),
-            "valid": True,
+            "path": str(resolved), "format": header["format"], "version": header["version"],
+            "exported_at": header.get("exported_at"), "counts": counts, "total_records": sum(counts.values()),
+            "parts": len(header.get("parts", ())), "needs_review": uncertain, "digest": digest, "valid": True,
         }
 
-    async def import_data(self, path: str) -> dict[str, Any]:
+    async def import_data(self, path: str, *, expected_digest: str = "") -> dict[str, Any]:
         resolved = self._resolve_source_path(path)
-        header, records = self._read(str(resolved))
-        preview_counts = Counter(str(item.get("record_type") or "unknown") for item in records)
+        if callable(getattr(self.store, "_transaction_sync", None)):
+            cancel = threading.Event()
+            try:
+                return await self.store._run_sync(
+                    portable_stream.import_snapshot, self, resolved, self._limits(), cancel, expected_digest
+                )
+            except asyncio.CancelledError:
+                cancel.set()
+                raise
+        # Alternate public stores keep their own batch transaction contract.
+        header, records = await asyncio.to_thread(self._read, str(resolved))
         backup = await self.store.backup_async(".before_portable_import")
         batch_id = await self.store.add_import_batch(
-            source_plugin=clean_text(header.get("plugin"), 120) or "portable_jsonl",
-            source_path=str(resolved),
-            mode=f"portable_v{PORTABLE_VERSION}",
-            stats={"preview_counts": dict(preview_counts)},
+            source_plugin="portable_jsonl", source_path=str(resolved),
+            mode=f"portable_v{header['version']}", stats={"preview_counts": header.get("counts", {})},
         )
-        imported: Counter[str] = Counter()
-        skipped: Counter[str] = Counter()
-        errors: list[str] = []
-        ops: list[dict[str, Any]] = []
-        for index, item in enumerate(records, start=2):
-            kind = clean_text(item.get("record_type"), 40)
-            data = item.get("data")
-            if not isinstance(data, dict):
-                skipped[kind or "unknown"] += 1
-                continue
-            try:
-                op = self._import_operation(kind, data, batch_id)
-            except Exception as exc:
-                skipped[kind or "unknown"] += 1
-                if len(errors) < 20:
-                    errors.append(f"line {index}: {type(exc).__name__}: {clean_text(exc, 180)}")
-                continue
-            if op is None:
-                skipped[kind or "unknown"] += 1
-                continue
-            op["line"] = index
-            ops.append(op)
-        # 批量写入：分批单事务一次 commit，避免每条记录一个独立事务 + fsync。
-        for start in range(0, len(ops), PORTABLE_IMPORT_BATCH_SIZE):
-            chunk = ops[start : start + PORTABLE_IMPORT_BATCH_SIZE]
-            results = await self.store.import_batch_ops(chunk)
-            for op, result in zip(chunk, results):
-                op_kind = op["kind"]
-                if result.get("ok"):
-                    imported[op_kind] += 1
+        imported, skipped = Counter(), Counter()
+        for start in range(0, len(records), PORTABLE_IMPORT_BATCH_SIZE):
+            ops = []
+            for item in records[start:start+PORTABLE_IMPORT_BATCH_SIZE]:
+                kind = item["record_type"]
+                op = self._import_operation(kind, item["data"], batch_id)
+                if not op or (header["version"] == 1 and kind != "memory"):
+                    skipped[kind] += 1
                     continue
-                skipped[op_kind] += 1
-                if len(errors) < 20:
-                    code = result.get("code") or "import_op_error"
-                    message = clean_text(result.get("error"), 180)
-                    detail = f": {message}" if message else ""
-                    errors.append(f"line {op.get('line')}: {code}{detail}")
-        return {
-            "path": str(resolved),
-            "backup": str(backup),
-            "batch_id": batch_id,
-            "imported": dict(imported),
-            "skipped": dict(skipped),
-            "errors": errors,
-        }
+                if header["version"] == 1:
+                    op["record"].visibility = "internal"
+                    op["record"].review_status = "pending"
+                ops.append(op)
+            for op, result in zip(ops, await self.store.import_batch_ops(ops), strict=True):
+                (imported if result.get("ok") else skipped)[op["kind"]] += 1
+        return {"path":str(resolved), "backup":str(backup), "batch_id":batch_id,
+                "imported":dict(imported), "skipped":dict(skipped), "errors":[]}
 
     def _import_operation(
         self, kind: str, data: dict[str, Any], batch_id: str
@@ -671,11 +617,6 @@ class PortableMemoryArchive:
         return None
 
     @staticmethod
-    def _write_line(handle: Any, payload: dict[str, Any]) -> None:
-        safe_payload = redact_sensitive_value(payload)
-        handle.write(json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-    @staticmethod
     def _normalized_row(row: dict[str, Any]) -> dict[str, Any]:
         result = dict(row)
         for key in ("metadata", "aliases", "profile"):
@@ -691,6 +632,16 @@ class PortableMemoryArchive:
             "memory_type": memory.memory_type,
             "subject": {"kind": memory.subject.kind, "id": memory.subject.id, "name": memory.subject.name, "role": memory.subject.role},
             "object": {"kind": memory.object.kind, "id": memory.object.id, "name": memory.object.name, "role": memory.object.role},
+            "owner_bot_id": memory.owner_bot_id,
+            "subject_person_id": memory.subject_person_id,
+            "identity_assurance": memory.identity_assurance,
+            "validity_status": memory.validity_status,
+            "valid_from": memory.valid_from,
+            "valid_to": memory.valid_to,
+            "salience": memory.salience,
+            "durability": memory.durability,
+            "sensitivity": memory.sensitivity,
+            "canonical_key": memory.canonical_key,
             "scope": memory.scope,
             "session_id": memory.session_id,
             "platform": memory.platform,
@@ -740,6 +691,16 @@ class PortableMemoryArchive:
                 name=clean_text(object_.get("name"), 80),
                 role=clean_text(object_.get("role"), 80) or "unknown",
             ),
+            owner_bot_id=clean_text(data.get("owner_bot_id"), 120),
+            subject_person_id=clean_text(data.get("subject_person_id"), 160),
+            identity_assurance=clean_text(data.get("identity_assurance"), 40),
+            validity_status=clean_text(data.get("validity_status"), 40) or "active",
+            valid_from=clean_text(data.get("valid_from"), 80),
+            valid_to=clean_text(data.get("valid_to"), 80),
+            salience=cls._float(data.get("salience"), 0.3),
+            durability=clean_text(data.get("durability"), 40) or "normal",
+            sensitivity=clean_text(data.get("sensitivity"), 40) or "private",
+            canonical_key=clean_text(data.get("canonical_key"), 160),
             scope=clean_text(data.get("scope"), 40),
             session_id=clean_text(data.get("session_id"), 200),
             platform=clean_text(data.get("platform"), 80),
@@ -794,69 +755,12 @@ class PortableMemoryArchive:
 
     @staticmethod
     def _read(path: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        resolved = Path(path).expanduser().resolve()
-        if not resolved.is_file():
-            raise ValueError("portable archive not found")
-        size = resolved.stat().st_size
-        if size <= 0 or size > MAX_PORTABLE_BYTES:
-            raise ValueError("portable archive must be between 1 byte and 64 MiB")
-        if resolved.suffix.lower() == ".json":
-            try:
-                candidate = json.loads(resolved.read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                candidate = None
-            metadata = candidate.get("metadata") if isinstance(candidate, dict) else None
-            if (
-                isinstance(metadata, dict)
-                and clean_text(metadata.get("name"), 80) == "QQChatExporter"
-                and isinstance(candidate.get("messages"), list)
-            ):
-                raise ValueError(
-                    "QQChatExporter 聊天记录 JSON 请在“历史聊天导入 → 文件导入”中选择；"
-                    "可移植数据只用于本插件导出的 JSONL 档案"
-                )
-        records: list[dict[str, Any]] = []
-        header: dict[str, Any] = {}
-        with resolved.open("r", encoding="utf-8-sig") as handle:
-            for line_number, raw in enumerate(handle, start=1):
-                if not raw.strip():
-                    continue
-                try:
-                    item = json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"invalid JSON on line {line_number}: {exc.msg}") from exc
-                if not isinstance(item, dict):
-                    raise ValueError(f"line {line_number} must be an object")
-                if not header:
-                    header = item
-                    if item.get("record_type") != "header" or item.get("format") != PORTABLE_FORMAT:
-                        raise ValueError("unsupported portable archive header")
-                    if int(item.get("version") or 0) != PORTABLE_VERSION:
-                        raise ValueError("unsupported portable archive version")
-                    continue
-                records.append(item)
-                if len(records) > MAX_PORTABLE_RECORDS:
-                    raise ValueError(
-                        f"portable archive has more than {MAX_PORTABLE_RECORDS} records"
-                    )
-        if not header:
-            raise ValueError("portable archive header is missing")
-        declared_counts = header.get("counts")
-        if isinstance(declared_counts, dict):
-            actual_counts = Counter(str(item.get("record_type") or "unknown") for item in records)
-            supported_types = {"memory", "identity", "relationship", "timeline", "acl_rule", "acl_policy"}
-            for kind in supported_types.intersection(declared_counts):
-                try:
-                    expected = int(declared_counts[kind])
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"portable archive count for {kind} is invalid") from exc
-                actual = int(actual_counts.get(kind) or 0)
-                if expected < 0 or actual != expected:
-                    raise ValueError(
-                        f"portable archive record count mismatch for {kind}: expected {expected}, got {actual}; "
-                        "archive may be truncated"
-                    )
-        return header, records
+        """Compatibility reader for callers requesting an in-memory list."""
+        with tempfile.TemporaryFile() as spool:
+            header, _, _, _ = portable_stream.validate(
+                Path(path).resolve(), *PortableMemoryArchive._limits(), spool=spool
+            )
+            return header, [json.loads(line) for line in spool]
 
 
 def _set_dotted(raw: dict[str, Any], dotted: str, value: Any) -> None:

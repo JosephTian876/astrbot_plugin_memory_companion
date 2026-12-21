@@ -270,6 +270,84 @@ def _collect_caption_values(raw: Any, *, max_chars: int = 320) -> list[str]:
     return []
 
 
+def _attachment_mask(event: Any) -> list[bool]:
+    """Read only the current message's structured image and sticker markers."""
+    obj = getattr(event, "message_obj", None)
+    raw = getattr(obj, "raw_message", None)
+    chain = raw.get("message") if isinstance(raw, Mapping) else None
+    if not isinstance(chain, (tuple, list)):
+        chain = getattr(obj, "message", None)
+    if not chain and callable(getattr(event, "get_messages", None)):
+        try:
+            chain = event.get_messages()
+        except (AttributeError, TypeError, ValueError):
+            return []
+    mask: list[bool] = []
+    for segment in chain if isinstance(chain, (list, tuple)) else ():
+        if isinstance(segment, Mapping):
+            if segment.get("type") != "image":
+                continue
+            info = segment.get("data")
+            source = info if isinstance(info, Mapping) else segment
+            sticker = source.get("emoji_id") or source.get("emoji_package_id")
+            subtype, summary = source.get("sub_type"), source.get("summary")
+        elif type(segment).__name__.casefold() == "image":
+            sticker = getattr(segment, "emoji_id", None) or getattr(segment, "emoji_package_id", None)
+            subtype, summary = getattr(segment, "sub_type", None), getattr(segment, "summary", None)
+        else:
+            continue
+        mask.append(not sticker and str(subtype) != "1" and clean_text(summary, 40) not in {"[动画表情]", "[表情]"})
+    if not mask:
+        extra = getattr(event, "extra", None)
+        payloads = extra.get("_memory_inbound_images") if isinstance(extra, Mapping) else None
+        if isinstance(payloads, (tuple, list)):
+            mask = [True for blob in payloads if blob]
+    return mask
+
+
+def _photo_captions(mask: list[bool], captions: list[str]) -> list[str]:
+    # The host may describe several pictures in one part. Mixed sticker/photo
+    # batches can only be attributed when each segment has its own description.
+    if not mask:
+        return captions
+    if all(mask) and len(captions) <= len(mask):
+        return captions
+    if len(captions) != len(mask):
+        return []
+    return [text for text, photo in zip(captions, mask) if photo]
+
+
+def _host_photo_captions(req: Any) -> list[str]:
+    """Read complete host-generated parts, never tags embedded in ordinary text."""
+    from .sensitive_data import redact_sensitive_text
+
+    parts = getattr(req, "extra_user_content_parts", None)
+    if not isinstance(parts, (list, tuple)):
+        return []
+    found: list[str] = []
+    for part in parts:
+        text = getattr(part, "text", None)
+        if isinstance(text, str) and _IMAGE_CAPTION_TAG_RE.fullmatch(text.strip()):
+            found.extend(redact_sensitive_text(value) for value in _extract_caption_tags(text))
+    return found
+
+
+def current_photo_terms(event: Any, req: Any) -> list[str]:
+    """Use a description for retrieval only while its current attachments are present."""
+    found = _host_photo_captions(req)
+    if not found:
+        return []
+    mask = _attachment_mask(event)
+    if not any(mask):
+        return []
+    captions = _photo_captions(mask, found)
+    return list(dict.fromkeys(captions[:4]))
+
+
+def is_image_placeholder(text: str) -> bool:
+    return not text.strip() or text.strip().casefold() in _GENERIC_IMAGE_PLACEHOLDERS
+
+
 def _collect_turn_image_captions(
     event: Any = None,
     req: Any = None,
@@ -288,16 +366,7 @@ def _collect_turn_image_captions(
                     return
 
     if req is not None:
-        parts = getattr(req, "extra_user_content_parts", None)
-        if isinstance(parts, (list, tuple)):
-            for part in parts:
-                part_text = getattr(part, "text", None)
-                if not isinstance(part_text, str):
-                    part_text = part if isinstance(part, str) else ""
-                _extend(_extract_caption_tags(part_text))
-                if len(captions) >= cap:
-                    return captions
-        _extend(_extract_caption_tags(getattr(req, "prompt", None)))
+        _extend(_host_photo_captions(req))
         if len(captions) >= cap:
             return captions
         for attr in ("image_captions", "image_caption"):
@@ -384,12 +453,14 @@ def extract_inbound_image_entries(
 
     turn_captions = _collect_turn_image_captions(event=event, req=req, max_images=cap)
     entries: list[tuple[bytes, str]] = []
+    mask = _attachment_mask(event)
+    if mask and not all(mask) and len(mask) != len(raw_items):
+        return []
+    aligned = len(turn_captions) == len(raw_items) and (not mask or len(mask) == len(raw_items))
     for idx, (digest, raw) in enumerate(raw_items[:cap]):
-        caption = ""
-        if idx < len(turn_captions):
-            caption = turn_captions[idx]
-        elif len(turn_captions) == 1:
-            caption = turn_captions[0]
+        if idx < len(mask) and not mask[idx]:
+            continue
+        caption = turn_captions[idx] if aligned else ""
         if not caption:
             caption = seg_caption_by_sha.get(digest, "")
         entries.append((raw, caption))
@@ -406,7 +477,8 @@ def extract_inbound_image_captions(
     entries = extract_inbound_image_entries(event=event, req=req, max_images=max_images)
     if entries:
         return [caption for _blob, caption in entries]
-    return _collect_turn_image_captions(event=event, req=req, max_images=max_images)
+    captions = _collect_turn_image_captions(event=event, req=req, max_images=max_images)
+    return _photo_captions(_attachment_mask(event), captions)
 
 
 def extract_inbound_image_payloads(
@@ -791,6 +863,7 @@ async def record_image_observation(
     caption: str = "",
     memory_id: str = "",
     embedding: Sequence[float] | None = None,
+    embedding_space: str = "",
     visibility: str = "",
     max_hamming: int = DEFAULT_DHASH_MAX_HAMMING,
 ) -> dict[str, Any] | None:
@@ -816,6 +889,7 @@ async def record_image_observation(
         visibility=effective_vis,
         caption=clean_text(caption, 400),
         embedding_blob=emb_blob,
+        embedding_space=embedding_space,
         memory_id=clean_text(memory_id, 120),
         max_hamming=max(0, int(max_hamming)),
     )
@@ -827,6 +901,7 @@ async def recall_visual_memories(
     ctx: SessionContext,
     image_bytes_list: Sequence[bytes] = (),
     query_embedding: Sequence[float] | None = None,
+    embedding_space: str = "",
     limit: int = DEFAULT_VISUAL_HINT_LIMIT,
     max_hamming: int = DEFAULT_DHASH_MAX_HAMMING,
     min_caption_similarity: float = DEFAULT_CAPTION_MIN_SIMILARITY,
@@ -921,7 +996,7 @@ async def recall_visual_memories(
                         best_by_id[aid] = cand
 
         # 2. Optional caption vector cosine similarity recall
-        if query_embedding and row.get("embedding_blob"):
+        if query_embedding and row.get("embedding_blob") and (row.get("embedding_space") or "") == embedding_space:
             row_vec = unpack_embedding_f32(row.get("embedding_blob"))
             sim = cosine_similarity(query_embedding, row_vec)
             if sim >= float(min_caption_similarity):

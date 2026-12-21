@@ -18,6 +18,7 @@ except ImportError:
 ROOT = bootstrap_package()
 
 from astrbot_plugin_memory_companion.core.models import (
+    EntityRef,
     MemoryRecord,
     SearchResult,
     SessionContext,
@@ -410,6 +411,109 @@ class RetrievalPerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_blocked, second_blocked)
         self.assertGreaterEqual(engine._rank_path_info["candidate_count"], 1)
         self.assertTrue(engine._rank_path_info["ranking_offloaded"])
+
+    async def test_visibility_precomputed_ctx_env_and_acl_bundle_cache_invalidate(self) -> None:
+        from astrbot_plugin_memory_companion.core.scope_envelope import (
+            ScopeEnvelope,
+            extract_specific_bot_ids,
+        )
+        from astrbot_plugin_memory_companion.core.store import MemoryStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "perf_cache.db")
+            store.initialize()
+            try:
+                ctx = SessionContext(
+                    session_id="qq:FriendMessage:u1",
+                    scope="private",
+                    platform="qq",
+                    user_id="u1",
+                    bot_id="bot-a",
+                    strict_session_only=True,
+                )
+                rec = MemoryRecord(
+                    id="m-cache-1",
+                    memory_type="explicit_memory",
+                    subject=EntityRef(kind="user", id="u1"),
+                    object=EntityRef.bot_self("bot-a"),
+                    platform="qq",
+                    owner_bot_id="bot-a",
+                    scope="private",
+                    session_id="qq:FriendMessage:u1",
+                    content="测试缓存一致性与可见性契约",
+                    visibility="private_pair",
+                    lifecycle="stable_memory",
+                    metadata={"bot_id": "bot-a"},
+                ).ensure_defaults()
+                await store.insert_memory(rec)
+
+                env_plain = ScopeEnvelope.from_record(rec)
+                env_fast, strict_bots = ScopeEnvelope.from_record_with_bots(rec)
+                self.assertEqual(env_plain, env_fast)
+                self.assertEqual(extract_specific_bot_ids(rec, include_metadata_bot_id=False), strict_bots)
+
+                policy = VisibilityPolicy()
+                ctx_env = ScopeEnvelope.from_context(ctx)
+                self.assertEqual(
+                    policy.is_visible(rec, ctx),
+                    policy.is_visible(rec, ctx, ctx_env=ctx_env),
+                )
+
+                rev1, rules1, _ = await store.get_acl_snapshot()
+                self.assertEqual([], rules1)
+                await store.upsert_acl_rule(
+                    owner_scope="group",
+                    owner_id="g1",
+                    reader_scope="private",
+                    reader_id="u1",
+                    effect="allow",
+                    enabled=True,
+                )
+                rev2, rules2, _ = await store.get_acl_snapshot()
+                self.assertNotEqual(rev1, rev2)
+                self.assertEqual(1, len(rules2))
+
+                bundle1 = await store.list_retrieval_candidate_bundle(
+                    materialize_limit=20,
+                    current_window={"scope": "private", "session_id": ctx.session_id, "user_id": "u1", "bot_id": "bot-a", "limit": 20, "strict_session_only": True},
+                    fts_terms=["缓存"],
+                    fts_limit=20,
+                    keyword_terms=["缓存"],
+                    keyword_limit=20,
+                    keyword_fallback_min_fts=5,
+                    time_window=None,
+                )
+                self.assertEqual(["m-cache-1"], [m.id for m in bundle1["ranked_candidates"]])
+                self.assertEqual(["m-cache-1"], [m.id for m in bundle1["current_window_candidates"]])
+
+                rec2 = MemoryRecord(
+                    id="m-cache-2",
+                    memory_type="explicit_memory",
+                    subject=EntityRef(kind="user", id="u1"),
+                    object=EntityRef.bot_self("bot-a"),
+                    platform="qq",
+                    owner_bot_id="bot-a",
+                    scope="private",
+                    session_id="qq:FriendMessage:u1",
+                    content="第二条缓存失效验证记忆",
+                    visibility="private_pair",
+                    lifecycle="stable_memory",
+                ).ensure_defaults()
+                await store.insert_memory(rec2)
+                bundle2 = await store.list_retrieval_candidate_bundle(
+                    materialize_limit=20,
+                    current_window={"scope": "private", "session_id": ctx.session_id, "user_id": "u1", "bot_id": "bot-a", "limit": 20, "strict_session_only": True},
+                    fts_terms=["缓存"],
+                    fts_limit=20,
+                    keyword_terms=["缓存"],
+                    keyword_limit=20,
+                    keyword_fallback_min_fts=5,
+                    time_window=None,
+                )
+                self.assertEqual({"m-cache-1", "m-cache-2"}, {m.id for m in bundle2["ranked_candidates"]})
+                self.assertEqual({"m-cache-1", "m-cache-2"}, {m.id for m in bundle2["current_window_candidates"]})
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

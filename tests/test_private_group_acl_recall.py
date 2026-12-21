@@ -96,6 +96,50 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
             effect="allow",
         )
 
+    async def test_another_groups_unrelated_material_never_reaches_reranking(self) -> None:
+        from astrbot_plugin_memory_companion.core.retrieval import RetrievalEngine
+        from astrbot_plugin_memory_companion.core.visibility import VisibilityPolicy
+
+        engine = RetrievalEngine(None, VisibilityPolicy())
+        ctx = SessionContext(session_id="qq:GroupMessage:here", scope="group", group_id="here",
+                             platform="qq", user_id="reader", bot_id="b1")
+        other = MemoryRecord(id="remote", memory_type="fact", scope="group", group_id="other",
+                             platform="qq", session_id="qq:GroupMessage:other", owner_bot_id="b1",
+                             subject=EntityRef(kind="user", id="someone"), visibility="group_public")
+        acl = engine._empty_acl_state()
+        self.assertEqual(("", "other_group_audience"), engine._search_visibility_reason(other, ctx, acl))
+        acl["allow"].add(("group", "other", "group", "here"))
+        self.assertTrue(engine._search_visibility_reason(other, ctx, acl)[0])
+        self.assertEqual("stable_memory", engine._slot_for_memory(other, ctx))
+        other.sensitivity = "restricted"
+        self.assertEqual(("", "cross_window_sensitive"), engine._search_visibility_reason(other, ctx, acl))
+
+    async def test_group_summary_needs_a_grant_even_when_its_subject_is_speaking(self):
+        service = self.make_service()
+        ctx = self.group_context()
+        summary = MemoryRecord(
+            id="group-summary", memory_type="conversation_summary", scope="group",
+            group_id="g2", platform="qq", owner_bot_id="b1", session_id="qq:GroupMessage:g2",
+            visibility="group_public", lifecycle="stable_memory", confidence=0.9,
+            subject=EntityRef(kind="user", id=ctx.user_id), object=EntityRef.bot_self("b1"),
+            content="木棉小组讨论了借用投影仪的安排。",
+        )
+        await service.store.insert_memory(summary)
+        engine = service._retrieval_validation_engine()
+        query = "木棉小组借用投影仪的安排"
+        self.assertFalse(engine.policy.is_visible(summary, ctx)[0])
+        self.assertEqual([], await engine.search(query, ctx, top_k=5))
+        rule = await service.store.upsert_acl_rule(
+            owner_scope="group", owner_id="g2", reader_scope="group", reader_id="g1",
+        )
+        self.assertEqual([summary.id], [hit.memory.id for hit in await engine.search(query, ctx, top_k=5)])
+        await service.store.delete_acl_rule(rule["id"])
+        self.assertEqual([], await engine.search(query, ctx, top_k=5))
+        summary.memory_type = "user_preference"
+        self.assertEqual((True, "same_person_other_group"), engine.policy.is_visible(summary, ctx))
+        summary.object = EntityRef(kind="user", id="another")
+        self.assertFalse(engine.policy.is_visible(summary, ctx)[0])
+
     async def test_acl_shared_explicit_memory_answers_natural_group_question(self) -> None:
         service = self.make_service()
         await service.store.insert_memory(self.private_memory())

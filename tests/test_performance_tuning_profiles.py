@@ -239,6 +239,15 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         hw = detect_host_hardware(host_memory_mb=16384, cpu_count=8, is_32bit=False)
         raw: dict = {}
 
+        # Explicit cache size also sizes dedicated readers, even when equal to the writer default.
+        cache_key = "performance.sqlite_cache_size_mb"
+        pinned, _ = build_performance_config_updates(
+            raw, profile="turbo", overrides={cache_key: 64}, hardware=hw
+        )
+        self.assertEqual(64, resolve_performance_plan(pinned, hardware=hw).overrides[cache_key])
+        reset, _ = build_performance_config_updates(pinned, reset_overrides=True, hardware=hw)
+        self.assertNotIn(cache_key, resolve_performance_plan(reset, hardware=hw).overrides)
+
         # Apply eco + 2 sparse overrides
         raw, plan1 = build_performance_config_updates(
             raw,

@@ -98,6 +98,7 @@ class TimeIntent:
     buffer_end_at: str = ""
     widened_stage: str = ""  # "" | "buffer" | "same_day"
     decision_source: str = ""
+    purpose: str = "event"
 
     @property
     def display_range(self) -> str:
@@ -135,6 +136,7 @@ class TimeIntent:
             buffer_end_at=self.buffer_end_at,
             widened_stage=widened_stage,
             decision_source=self.decision_source,
+            purpose=self.purpose,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -157,6 +159,7 @@ class TimeIntent:
             "buffer_end_at": self.buffer_end_at,
             "widened_stage": self.widened_stage,
             "decision_source": self.decision_source,
+            "purpose": self.purpose,
         }
 
 

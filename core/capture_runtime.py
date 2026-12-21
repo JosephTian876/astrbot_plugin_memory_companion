@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from .astrbot_compat import event_capture_observed_at, logger
-from .identity import event_looks_like_command, is_synthetic_wakeup_event
+from .identity import event_looks_like_command, is_synthetic_wakeup_event, punctuation_only
 from .models import SessionContext, clean_text
 from .source_capture import SourceCapture, digest
 from .forward_extractor import (
@@ -30,6 +30,8 @@ OUTGOING_CAPTURE_RECEIPT_ATTR = "_memory_outgoing_capture_receipt"
 LEGACY_CAPTURE_RECEIPT_ATTR = "_memory_capture_receipt"
 LEGACY_CAPTURE_RECEIPTS_ATTR = "_memory_capture_receipts"
 OUTGOING_SEGMENTS_EXTRA_KEY = "_memory_outgoing_segments"
+OUTGOING_RECEIPTS_KEY = "_memory_outgoing_receipts"
+CONFIRM_OUTGOING_KEY = "_memory_confirm_outgoing_receipts"
 
 
 def _read_event_extra_or_attr(event: Any, key: str) -> Any:
@@ -191,6 +193,38 @@ def extract_outgoing_capture_segments(
     return segments
 
 
+def confirmed_segments(event: Any, incoming_id: str) -> list[dict[str, Any]]:
+    """Pair accepted sends with the original segment slots before filtering empty ones."""
+    receipts = _read_event_extra_or_attr(event, OUTGOING_RECEIPTS_KEY)
+    segments = _read_event_extra_or_attr(event, OUTGOING_SEGMENTS_EXTRA_KEY)
+    if not isinstance(receipts, list) or not isinstance(segments, (list, tuple)):
+        return []
+    result = []
+    for receipt in receipts:
+        if not isinstance(receipt, Mapping) or receipt.get("delivery_status") != "accepted":
+            continue
+        index = receipt.get("segment_index")
+        if type(index) is not int or not 0 <= index < len(segments):
+            continue
+        origin = clean_text(receipt.get("event_id"), 120)
+        if not incoming_id or incoming_id != origin:
+            continue
+        mid = clean_text(receipt.get("message_id"), 120)
+        segment = segments[index]
+        if not mid or not isinstance(segment, Mapping) or not segment.get("text"):
+            continue
+        result.append({
+            "target_sender_id": clean_text(segment.get("target_sender_id"), 120),
+            "target_sender_name": clean_text(segment.get("target_sender_name"), 120),
+            "quote_msg_id": clean_text(segment.get("quote_msg_id"), 120),
+            "text": clean_text(segment.get("text"), 2000),
+            "outgoing_id": mid,
+            "index": index,
+            "count": len(segments),
+        })
+    return result
+
+
 async def _in_thread(function, *args, **kwargs):
     """Run one synchronous store write unit outside the event loop.
 
@@ -258,7 +292,8 @@ class CaptureRuntime:
         if old is not None:
             return old
         observed_at = event_capture_observed_at(event)
-        if event_looks_like_command(event, getattr(event, "message_str", "") or ""):
+        text = getattr(event, "message_str", "") or ""
+        if event_looks_like_command(event, text) or punctuation_only(text):
             return None
         s=self.service
         if not await _in_thread(self.source_capture_enabled):

@@ -37,7 +37,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.models import EntityRef, MemoryRecord, SessionContext  # noqa: E402
+from core.injection import InjectionComposer  # noqa: E402
+from core.recall_metrics import Ranking, context_for, labels  # noqa: E402
+from core.models import EntityRef, MemoryRecord  # noqa: E402
 from core.retrieval import RetrievalEngine  # noqa: E402
 from core.store import MemoryStore  # noqa: E402
 from core.visibility import VisibilityPolicy  # noqa: E402
@@ -184,6 +186,8 @@ async def _build_synthetic_store_and_cases(
 
     cases = [
         {"query": "oat latte cello practice", "relevant_ids": ["mem_syn_1"], "ctx": ctx_kwargs},
+        {"query": "oat latte cello practice", "relevant_ids": ["__none__"],
+         "ctx": {**ctx_kwargs, "persona_id": "other_role"}},
         {"query": "dentist checkup Riverside", "relevant_ids": ["mem_syn_2"], "ctx": ctx_kwargs},
         {"query": "Kyoto cedar forest photography trip", "relevant_ids": ["mem_syn_3"], "ctx": ctx_kwargs},
         {"query": "shellfish shrimp allergy hotpot", "relevant_ids": ["mem_syn_4"], "ctx": ctx_kwargs},
@@ -198,7 +202,7 @@ def _load_cases_jsonl(path: Path) -> list[dict[str, Any]]:
         if not line:
             continue
         item = json.loads(line)
-        if item.get("query") and item.get("relevant_ids"):
+        if item.get("query") and labels(item):
             cases.append(item)
     return cases
 
@@ -215,51 +219,40 @@ async def evaluate_params(
     filtered_kwargs = {k: v for k, v in params.items() if k in sig_params}
     engine = RetrievalEngine(store, VisibilityPolicy(), **filtered_kwargs)
 
-    hits = 0
-    mrr_sum = 0.0
+    if top_k < 1:
+        raise ValueError("top_k must be positive")
+    rankings = {cutoff: Ranking(cutoff) for cutoff in {5, top_k}}
     latencies_ms: list[float] = []
-    valid_cases = 0
-
+    composer = InjectionComposer()
+    injected = Ranking(top_k)
     for case in cases:
         query = str(case.get("query") or "").strip()
-        rel_ids = {str(x).strip() for x in (case.get("relevant_ids") or ()) if str(x).strip()}
-        if not query or not rel_ids or rel_ids == {"__none__"}:
+        targets = labels(case)
+        if not query or not targets:
             continue
-        valid_cases += 1
-        ctx_raw = case.get("ctx") if isinstance(case.get("ctx"), dict) else {}
-        ctx = SessionContext(
-            session_id=str(ctx_raw.get("session_id") or case.get("session_id") or "eval:session"),
-            platform=str(ctx_raw.get("platform") or case.get("platform") or "qq"),
-            scope=str(ctx_raw.get("scope") or case.get("scope") or "private"),
-            user_id=str(ctx_raw.get("user_id") or case.get("user_id") or ""),
-            group_id=str(ctx_raw.get("group_id") or case.get("group_id") or ""),
-            bot_id=str(ctx_raw.get("bot_id") or case.get("bot_id") or ""),
-            persona_id=str(ctx_raw.get("persona_id") or case.get("persona_id") or ""),
-        )
+        ctx = context_for(case)
         t0 = time.perf_counter()
-        results = await engine.search(query, ctx, top_k=top_k)
+        results = await engine.search(query, ctx, top_k=max(rankings))
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-        returned_ids = [r.memory.id for r in results[:top_k]]
-        if any(mid in rel_ids for mid in returned_ids):
-            hits += 1
-        for rank, mid in enumerate(returned_ids, start=1):
-            if mid in rel_ids:
-                mrr_sum += 1.0 / float(rank)
-                break
-
-    recall_at_k = round(hits / float(valid_cases), 4) if valid_cases else 0.0
-    mrr = round(mrr_sum / float(valid_cases), 4) if valid_cases else 0.0
-    p50_ms = _percentile(latencies_ms, 50.0)
+        returned_ids = [r.memory.id for r in results]
+        for rank in rankings.values():
+            rank.add(targets, returned_ids)
+        included = []
+        composer.compose(ctx,results[:top_k],max_chars=int(case.get("max_injection_chars") or 1800),
+                         included_memory_ids=included)
+        injected.add(targets,included)
+    main = rankings[top_k].report()
+    actual = injected.report()
     p95_ms = _percentile(latencies_ms, 95.0)
-    # Composite objective: prioritize MRR + Recall@K with mild latency tie-breaker
-    objective = round(0.6 * mrr + 0.4 * recall_at_k - min(0.05, p95_ms / 10000.0), 6)
+    objective = round(0.6 * main["mrr"] + 0.4 * main["recall"] - main["false_positive_rate"]
+                      - min(0.05, p95_ms / 10000.0), 6)
     return {
-        "cases": valid_cases,
-        "top_k": top_k,
-        f"recall_at_{top_k}": recall_at_k,
-        "recall_at_5": recall_at_k if top_k == 5 else recall_at_k,
-        "mrr": mrr,
-        "p50_ms": p50_ms,
+        "cases": len(latencies_ms), "top_k": top_k, "retrieved_k": max(rankings),
+        **main,
+        **{f"recall_at_{k}": rank.report()["recall"] for k,rank in rankings.items()},
+        "injected_recall":actual["recall"],
+        "unanswerable_injection_rate":actual["false_positive_rate"],
+        "p50_ms": _percentile(latencies_ms, 50.0),
         "p95_ms": p95_ms,
         "objective": objective,
     }
@@ -278,8 +271,10 @@ async def run_tuner(
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     store: MemoryStore | None = None
     try:
+        if (db_path is None) != (cases_path is None):
+            raise ValueError("--db and --cases must be provided together")
         if db_path is not None and cases_path is not None:
-            store = _ReadOnlyStore(db_path)
+            store = _ReadOnlyStore(db_path, read_only=True)
             store.initialize()
             cases = _load_cases_jsonl(cases_path)
             dataset_mode = "external_jsonl"
@@ -346,6 +341,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None, help="Optional JSON output file path")
     args = parser.parse_args(argv)
 
+    if args.out and any(p is not None and args.out.resolve()==p.resolve() for p in (args.db,args.cases)):
+        parser.error("report cannot replace the database or case file")
     eval_only = True if args.eval_only or not args.tune else False
     report = asyncio.run(
         run_tuner(

@@ -415,6 +415,7 @@ class SqlIndexesF16AndPragmaTests(unittest.IsolatedAsyncioTestCase):
                 ).fetchall()
             ]
             self.assertLessEqual(len(mem_explicit), 25)
+            self.assertIn("idx_memories_event_end", mem_explicit)
             # Also cover withdraw lookup, unsummarized retention and all-scope pagination.
             self.assertLessEqual(len(tl_explicit), 19)
             self.assertIn("idx_timeline_retention_prune", tl_explicit)
@@ -719,11 +720,61 @@ class CacheCircuitBreakerRerankAndToolHygieneTests(unittest.IsolatedAsyncioTestC
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
         vector_search.clear_shared_query_embedding_cache()
 
     def tearDown(self) -> None:
         vector_search.clear_shared_query_embedding_cache()
-        self._tmp.cleanup()
+
+    async def test_same_dim_model_change_with_an_inflight_call_never_reuses_old_vector(self):
+        store = MemoryStore(self.tmp_dir/"model.db")
+        store.initialize()
+        self.addCleanup(store.close)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        async def embed(text):
+            use_old = provider.model_revision == "r1"
+            if use_old:
+                entered.set()
+                await resume.wait()
+            return [1.0,0.0] if use_old else [0.0,1.0]
+        provider = SimpleNamespace(get_embedding=embed,model_name="same",dimensions=2,model_revision="r1")
+        engine = RetrievalEngine(store,VisibilityPolicy(),embedding_enabled=True,embedding_provider=provider,
+                                 embedding_provider_id="shared",query_vector_cache_ttl_seconds=30)
+        old = asyncio.create_task(engine._call_embedding_provider("same"))
+        await entered.wait()
+        provider.model_revision="r2"
+        self.assertEqual([0.0,1.0], await engine._call_embedding_provider("same"))
+        resume.set()
+        with self.assertRaisesRegex(RuntimeError,"model_changed"):
+            await old
+        self.assertEqual([0.0,1.0],engine._cached_query_vector("same"))
+        provider.model_name="other"
+        self.assertEqual([],engine._cached_query_vector("same"))
+        self.assertEqual([],vector_search.get_shared_query_embedding(provider,"shared","same",30))
+
+    async def test_remaining_budget_keeps_local_result_without_marking_provider_unhealthy(self):
+        store=MemoryStore(self.tmp_dir/"remaining.db")
+        store.initialize()
+        self.addCleanup(store.close)
+        await store.insert_memory(_make_record("fixture",content="紫色风铃是店里的纪念品。"))
+        calls=[]
+        async def slow(text):
+            calls.append(text)
+            await asyncio.sleep(2)
+            return [1.0,0.0]
+        breaker=ProviderCircuitBreaker(failure_threshold=1,cooldown_seconds=60)
+        engine=RetrievalEngine(store,VisibilityPolicy(),embedding_enabled=True,
+                               embedding_provider=SimpleNamespace(get_embedding=slow),embedding_provider_id="slow",
+                               embedding_timeout_ms=1800,latency_budget_ms=150,embedding_circuit_breaker=breaker)
+        ctx=SessionContext(session_id="qq:GroupMessage:g1",scope="group",group_id="g1",
+                           user_id="u1",bot_id="b1",platform="qq",persona_id="p1")
+        started=time.monotonic()
+        rows=await engine.search("紫色风铃",ctx)
+        self.assertLess(time.monotonic()-started,1.1)
+        self.assertEqual(["fixture"],[r.memory.id for r in rows])
+        self.assertEqual("latency_budget_spent",engine.last_path_info.get("embedding_reason"))
+        self.assertFalse(breaker.is_open("slow"))
+        self.assertEqual(1,len(calls))
 
     async def test_query_embedding_30s_cache_normalizes_and_dedupes_concurrent_calls(self) -> None:
         store = MemoryStore(self.tmp_dir / "emb_cache.db")
@@ -1557,6 +1608,7 @@ class CacheCircuitBreakerRerankAndToolHygieneTests(unittest.IsolatedAsyncioTestC
         svc = MemoryCompanionService(
             context=None,
             config={
+                "retrieval": {"embedding_enabled": True},
                 "retrieval_advanced": {
                     "query_vector_cache_ttl_seconds": 30.0,
                     "embedding_failure_cooldown_threshold": 2,
@@ -1633,6 +1685,10 @@ class CacheCircuitBreakerRerankAndToolHygieneTests(unittest.IsolatedAsyncioTestC
                 ("mem-poison-1",),
             ).fetchone()
             self.assertEqual(0, int(row[0]))
+
+            self.assertEqual(1, svc.store._conn.execute(
+                "SELECT COUNT(*) FROM embedding_retries WHERE memory_id='mem-poison-1'"
+            ).fetchone()[0])
 
             # Valid query embedding is normalized, cached, and resets breaker.
             class _GoodProvider:

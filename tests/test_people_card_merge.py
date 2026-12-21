@@ -165,9 +165,8 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"qq", "lark"}, set(card["platforms"]))
         self.assertEqual(["bot-a"], card["bot_ids"])
 
-    async def test_weight_edit_applies_to_every_row_of_the_person(self) -> None:
-        # 面板改分量是对「这个人」说的：所有行一起改，否则合并卡取最大值，
-        # 用户把卡调低会被另一行顶回去。
+    async def test_weight_edit_applies_only_to_the_selected_account(self) -> None:
+        # 合并卡只用于展示，不能把同号的另一平台当成同一人。
         await self.store.insert_memory(
             _record("m1", "u1", "甲。", owner_bot_id="bot-a", platform="qq")
         )
@@ -182,6 +181,7 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
 
         card = (await self.store.list_person_cards())["items"][0]
         self.assertEqual(60, card["weight"])
+        before_lark = await self.store.person_weight(user_id="u1", platform="lark", bot_id="")
         await self.store.set_person_weight(
             user_id=card["user_id"],
             weight=1,
@@ -193,10 +193,14 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
             row = await self.store.person_weight(
                 user_id="u1", platform=platform, bot_id=bot, max_age_seconds=3600
             )
-            self.assertEqual(1, row["weight"], f"{bot}/{platform} 没跟上这次改动")
-        self.assertEqual(1, (await self.store.list_person_cards())["items"][0]["weight"])
+            if platform == "lark":
+                self.assertEqual(before_lark, row)
+            else:
+                self.assertEqual(1, row["weight"])
+        self.assertEqual(1, (await self.store.list_person_cards(bot_id="bot-a"))["items"][0]["weight"])
+        self.assertEqual(before_lark["weight"], (await self.store.list_person_cards())["items"][0]["weight"])
 
-        # 重置也是按人：所有行退回「她自己掂量的」，correction 清零。
+        # 重置只影响本次选择。
         await self.store.set_person_weight(
             user_id="u1", correction=0, platform="qq", bot_id="bot-a"
         )
@@ -226,7 +230,10 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card["weight"], detail["weight"]["weight"])
 
         # 这样点开再改分量，不该为空的 (bot, platform) 凭空加一行。
-        await self.store.set_person_weight(user_id="u1", weight=5)
+        self.assertIsNone(detail["selected_scope"])
+        self.assertEqual(2, len(detail["targets"]))
+        with self.assertRaises(ValueError):
+            await self.store.set_person_weight(user_id="u1", weight=5)
         with self.store._lock:  # noqa: SLF001 - 测试直接数行
             keys = {
                 (row["bot_id"], row["platform"])
@@ -235,7 +242,7 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
                 ).fetchall()
             }
         self.assertEqual({("bot-a", "qq"), ("bot-b", "lark")}, keys)
-        self.assertEqual(5, (await self.store.list_person_cards())["items"][0]["weight"])
+        self.assertEqual(card["weight"], (await self.store.list_person_cards())["items"][0]["weight"])
 
     async def test_detail_keeps_the_name_for_import_platforms(self) -> None:
         # 主行落在导入来源（livingmemory）上时，按平台查不到 identities，
@@ -254,7 +261,8 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
             user_id=card["user_id"], platform=card["platform"], bot_id=card["bot_id"]
         )
         self.assertEqual("小王", detail["display_name"])
-        self.assertEqual("qq", detail["platform"])
+        self.assertEqual("livingmemory", detail["platform"])
+        self.assertEqual("livingmemory", detail["selected_scope"]["platform"])
 
 
 if __name__ == "__main__":

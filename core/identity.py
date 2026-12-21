@@ -815,7 +815,7 @@ class IdentityResolver:
                 bot_id = await maybe_await(self.bot_id_fallback(event))
             except Exception:
                 bot_id = ""
-        persona_id = await self.resolve_persona_id(event) if resolve_persona else ""
+        persona_id = await self.resolve_persona_id(event) if resolve_persona else self.event_persona_id(event)
         text = await self._message_text(event)
         message_id = self._message_id(event)
 
@@ -857,12 +857,16 @@ class IdentityResolver:
             platform_nickname=clean_text(platform_nickname, 80),
         )
 
-    async def resolve_persona_id(self, event: Any) -> str:
-        persona_id = clean_text(
+    @staticmethod
+    def event_persona_id(event: Any) -> str:
+        return clean_text(
             getattr(event, "private_companion_persona_id", "")
             or getattr(event, "persona_id", ""),
             96,
         )
+
+    async def resolve_persona_id(self, event: Any) -> str:
+        persona_id = self.event_persona_id(event)
         if persona_id or not callable(self.persona_id_fallback):
             return persona_id
         try:
@@ -965,13 +969,21 @@ def _strip_leading_message_decorations(value: str) -> str:
     return current.strip()
 
 
+def punctuation_only(text: str) -> bool:
+    """A bare reaction after removing a real mention or quote is not a command."""
+    import unicodedata
+    value = _strip_leading_message_decorations(text)
+    return bool(value) and all(ch.isspace() or unicodedata.category(ch).startswith("P") for ch in value)
+
+
 def has_command_prefix(text: str) -> bool:
     """Return True when ``text`` starts with a slash/command prefix after @/reply decorations."""
     stripped = (text or "").strip()
     if not stripped:
         return False
     candidates = (stripped, _strip_leading_message_decorations(stripped))
-    return any(candidate.startswith(_COMMAND_PREFIXES) for candidate in candidates)
+    return any(candidate.startswith(_COMMAND_PREFIXES) and not punctuation_only(candidate)
+               for candidate in candidates)
 
 
 def looks_like_command(text: str) -> bool:
@@ -980,11 +992,7 @@ def looks_like_command(text: str) -> bool:
         # Empty/whitespace-only text (e.g. bare @-mentions or media/quoted-only
         # turns after segment stripping) is not a slash command.
         return False
-    if has_command_prefix(stripped):
-        return True
-    if re.fullmatch(r"[\W_]+", stripped):
-        return True
-    return False
+    return has_command_prefix(stripped)
 
 
 def _command_event_extra(event: Any, key: str) -> Any:

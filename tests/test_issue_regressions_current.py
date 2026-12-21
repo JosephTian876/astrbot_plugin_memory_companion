@@ -172,6 +172,31 @@ class CurrentIssueRegressionTests(unittest.IsolatedAsyncioTestCase):
             for diagnostic in composer.last_omission_diagnostics
         ))
 
+    async def test_injection_audit_keeps_all_references_without_restoring_scrubbed_text(self) -> None:
+        from astrbot_plugin_memory_companion.core.injection_log import describe_injections
+
+        store = self.make_service().store
+        session = "qq:FriendMessage:u"
+        timeline_ids = []
+        for index in range(13):
+            key = await store.add_timeline_event(
+                event_type="user_message", session_id=session, scope="private", subject_id="u", object_id="b",
+                content="private text", metadata={"owner_bot_id": "b", "message_id": f"m-{index}"},
+            )
+            timeline_ids.append("timeline_" + key)
+        await store.add_injection_log(session_id=session, scope="private", bot_id="b", query="",
+                                      selected_memory_ids=[*timeline_ids, "missing"], blocked_reasons=[], injection_chars=54)
+        await store.add_injection_log(session_id=session, scope="private", bot_id="b", query="",
+                                      selected_memory_ids=[], blocked_reasons=[], injection_chars=9)
+        rows = await store.recent_injection_logs(limit=2)
+        await describe_injections(store, rows)
+        self.assertTrue(all(row["has_injection"] for row in rows))
+        [full] = [row for row in rows if row["sources"]]
+        self.assertEqual({"memory": 1, "timeline": 13}, full["source_counts"])
+        self.assertEqual(14, len(full["sources"]))
+        self.assertEqual(1, full["unavailable_count"])
+        self.assertNotIn("private text", repr(full))
+
     async def test_injection_log_persists_slot_diagnostics(self) -> None:
         service = self.make_service()
         diagnostics = {

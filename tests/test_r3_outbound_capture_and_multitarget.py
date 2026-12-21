@@ -627,9 +627,10 @@ async def test_window_reset_clears_outgoing_dedupe_so_post_reset_greeting_is_cap
 @pytest.mark.asyncio
 async def test_no_pc_xml_coupling_and_empty_segments_fallback_to_single_reply(tmp_path: Path) -> None:
     """MC never parses private_companion <pc_reply> XML tags; absent/empty segments fall back to single capture."""
-    for rel_path in ("core/capture_runtime.py", "core/service.py"):
-        src = (ROOT / rel_path).read_text(encoding="utf-8")
-        assert "<pc_reply" not in src, f"Forbidden PC XML tag parsing found in {rel_path}"
+    targets = [ROOT / "core" / "capture_runtime.py", ROOT / "core" / "service.py", *sorted((ROOT / "core" / "runtime").glob("*.py"))]
+    for path in targets:
+        src = path.read_text(encoding="utf-8")
+        assert "<pc_reply" not in src, f"Forbidden PC XML tag parsing found in {path.relative_to(ROOT)}"
 
     service = _make_service(tmp_path, with_capture_runtime=True)
     try:
@@ -657,3 +658,37 @@ async def test_no_pc_xml_coupling_and_empty_segments_fallback_to_single_reply(tm
         assert meta["participant_user_id"] == "U_1"
     finally:
         service.close()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_send_uses_immutable_context_and_real_segment_index(tmp_path: Path) -> None:
+    service = _make_service(tmp_path)
+    try:
+        event = _FakeEvent(session_id="aiocqhttp:GroupMessage:g_100", message_id="in", message_text="问个问题")
+        ctx = _bind_event_ctx(service, event)
+        event.extra.update(_memory_outgoing_segments=[], _memory_outgoing_receipts=[])
+        await service.handle_llm_request(event, _FakeProviderRequest(prompt=event.message_str))
+        confirm = event.extra["_memory_confirm_outgoing_receipts"]
+        await service.handle_llm_response(event, _FakeLLMResponse("未发出的草稿不要采集"))
+        self_segments = event.extra["_memory_outgoing_segments"]
+        receipts = event.extra["_memory_outgoing_receipts"]
+        ctx.persona_id = "switched"
+        for i, (status, origin, outgoing_id) in enumerate([
+            ("returned", "in", ""), ("accepted", "other", "foreign"),
+            ("accepted", "in", "sent1"), ("accepted", "in", "sent2"),
+        ]):
+            self_segments.append({"text": "已经收到你的问题。", "target_sender_id": "u_b", "quote_msg_id": "earlier"})
+            receipts.append({"segment_index": i, "event_id": origin, "message_id": outgoing_id, "delivery_status": status})
+            await confirm(event)
+            await confirm(event)
+        await service.flush_observation_queues()
+        rows = service.store._conn.execute("SELECT message_id,content,metadata FROM timeline WHERE event_type='bot_response'").fetchall()
+        assert {r[0] for r in rows} == {"sent1", "sent2"}
+        assert len(rows) == 2
+        for mid, text, raw in rows:
+            meta = json.loads(raw)
+            assert meta["persona_id"] == "persona_1" and meta["delivery_status"] == "accepted"
+            assert meta["reply_to_user_id"] == "u_b" and meta["reply_to_message_id"] == "earlier"
+            assert meta["trigger_message_id"] == "in" and text == "已经收到你的问题。"
+    finally:
+        await service.aclose()

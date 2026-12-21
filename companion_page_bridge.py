@@ -234,6 +234,7 @@ class CompanionPageSnapshot:
     payload: dict[str, Any]
     mode: str
     role_state_managed: bool = False
+    local_date: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1027,9 +1028,25 @@ class CompanionPageBridge:
             expected_generation=generation,
             expected_selected_date=selected_date,
         )
+        local_date = await asyncio.to_thread(self._role_local_date, resolved.api)
+        self._same_formal_generation(resolved, capabilities, generation)
         return CompanionPageSnapshot(
             payload=payload, mode="formal", role_state_managed=self._role_state_managed(resolved.api),
+            local_date=local_date,
         )
+
+    @staticmethod
+    def _role_local_date(api: Any) -> str:
+        """Read the optional calendar anchor without altering the signed snapshot."""
+        try:
+            getter = getattr(api, "get_memory_page_local_date", None)
+            if not callable(getter) or inspect.iscoroutinefunction(getter):
+                return ""
+            value = getter(target_plugin_id=MEMORY_PLUGIN_ID)
+            return _iso_date(value, code="memory_page_snapshot_invalid_date")
+        except Exception:
+            # Older companion versions can still expose a complete day.
+            return ""
 
     @staticmethod
     def _role_state_managed(api: Any) -> bool:

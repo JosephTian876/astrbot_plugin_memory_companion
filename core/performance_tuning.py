@@ -1394,6 +1394,12 @@ def _values_equal(spec: PerformanceParamSpec, left: Any, right: Any) -> bool:
     return str(left).strip().lower() == str(right).strip().lower()
 
 
+def _keep_override(spec: PerformanceParamSpec, value: Any, tier_value: Any) -> bool:
+    # A manually sized page cache applies to dedicated readers as well as the writer.
+    # The automatic tier limits readers separately, even for the same writer budget.
+    return spec.key == "performance.sqlite_cache_size_mb" or not _values_equal(spec, value, tier_value)
+
+
 def resolve_performance_plan(
     config: ConfigView | dict[str, Any],
     *,
@@ -1506,7 +1512,7 @@ def resolve_performance_plan(
 
         clamped_val, clamp_info = _clamp_param_value(spec, chosen, hw)
         effective_values[spec.key] = clamped_val
-        if is_override and not _values_equal(spec, clamped_val, tier_val):
+        if is_override and _keep_override(spec, clamped_val, tier_val):
             overrides[spec.key] = clamped_val
         elif is_override and clamp_info is not None:
             # Keep user override notice visible if clamping brought it equal to tier default.
@@ -1620,7 +1626,7 @@ def build_performance_config_updates(
             clamped_list.append(clamp_info)
 
         effective_values[spec.key] = clamped_val
-        still_overridden = has_override and not _values_equal(spec, clamped_val, tier_val)
+        still_overridden = has_override and _keep_override(spec, clamped_val, tier_val)
 
         if spec.key in SQLITE_SENTINELS:
             if still_overridden:

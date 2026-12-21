@@ -203,6 +203,8 @@ class SessionContext:
     identity_assurance: str = ""
     group_card: str = ""
     platform_nickname: str = ""
+    laya_memory_query_focus: str = ""
+    context_message_ids: tuple[str, ...] = ()
 
     @property
     def current_target_id(self) -> str:

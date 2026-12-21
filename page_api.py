@@ -17,7 +17,7 @@ import secrets
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -448,6 +448,8 @@ def _gzip_json_response(
     )
 
 
+from .core import person_editor, person_erase, person_memory
+from .core.config import DECAY_COMPAT_DEFAULTS
 from .core.astrbot_compat import logger
 from .core.atlas_service import AtlasService
 from .core.brand_icon import (
@@ -470,7 +472,11 @@ from .core.structured_llm import (
     normalize_thinking_mode,
     tier_label_zh,
 )
-from .core.write_gates import normalize_write_gate_engine
+from .core.write_gates import (
+    normalize_write_gate_async_timeout_seconds,
+    normalize_write_gate_engine,
+    resolve_write_gate_async_timeout_seconds,
+)
 from .core.group_capture_window import (
     GROUP_CAPTURE_MODE_DIRECTED_ONLY,
     GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
@@ -505,7 +511,8 @@ from .core.microscope_remediation import (
     build_blocked_item_payload,
     classify_remediation,
     matches_blocked_item_query,
-    plan_memory_remediation,
+    apply_remediation,
+    RemediationConflict,
 )
 from .core.absorb import ADDRESS_MAX_CHARS, NOTE_MAX_CHARS, RELATION_MAX_CHARS
 from .core.acl_explain import (
@@ -517,7 +524,7 @@ from .core.evidence_sanitize import sanitize_evidence_display_text
 from .core.models import SessionContext, clean_text
 from .core.operations import persist_runtime_config, persist_runtime_config_async
 from .core.person_weight import clamp_weight
-from .core.prompt_overrides import PROMPT_OVERRIDES_FILENAME, PromptOverrideStore
+from .core.prompt_overrides import PROMPT_OVERRIDES_FILENAME, PROMPT_TEMPLATE_SPECS, PromptOverrideStore
 from .core.store import (
     MemoryStoreUnavailableError,
     decode_time_keyset_cursor,
@@ -577,11 +584,14 @@ _ATLAS_DEFAULTS_KEYS = frozenset(ATLAS_DISPLAY_FACTORY_DEFAULTS.keys())
 
 UI_SEARCH_CATALOG_VERSION = "mc.search.catalog.v3"
 
-# 聚合层将 maintenance 与 maintenance_decay 重复的 2 个衰减键逻辑去重并指向主模块 maintenance_decay，
-# 绝不修改 _conf_schema.json，100% 兼容老配置文件。
+
+def _prompt_search_fields() -> list[dict[str, str]]:
+    return [{"id": spec.id, "title": spec.title, "group": spec.group} for spec in PROMPT_TEMPLATE_SPECS]
+
+
+# 兼容已发布的两套衰减设置路径，目录只包含现行控件。
 SCHEMA_DUPLICATE_KEY_CANONICAL_MAP: dict[str, str] = {
-    "maintenance.memory_decay_scan_limit": "maintenance_decay.memory_decay_scan_limit",
-    "maintenance.memory_decay_include_bot_self": "maintenance_decay.memory_decay_include_bot_self",
+    f"maintenance.{key}": f"maintenance_decay.{key}" for key in DECAY_COMPAT_DEFAULTS
 }
 
 UI_SEARCH_MODULE_LABELS: dict[str, str] = {
@@ -1127,6 +1137,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "bridge_state",
         "bridge_reason",
         "selected_date",
+        "local_date",
         "dates",
         "snapshot",
         "actions",
@@ -2148,6 +2159,10 @@ class PluginPageApi:
         if kind == "DELETE":
             return f"DELETE:{value}", value
         if kind == "ERASE":
+            if payload.get("scope_key"):
+                bound = [value, payload["scope_key"], payload.get("impact_version")]
+                fingerprint = hashlib.sha256(json.dumps(bound).encode()).hexdigest()
+                return f"ERASE:{fingerprint}", value
             return f"ERASE:{value}", value
         return f"CLEAR:{value}", value
 
@@ -2391,6 +2406,8 @@ class PluginPageApi:
         if not provided:
             return self._confirmation_required_response(route)
         if provided == expected:
+            if route == "/person/erase" and payload.get("scope_key"):
+                return self._confirmation_required_response(route)
             if not self._is_browser_context():
                 return None
             return self._confirmation_required_response(route)
@@ -2676,11 +2693,29 @@ class PluginPageApi:
         inner = payload.get("payload")
         if not isinstance(inner, dict):
             inner = {}
+        impact = None
+        if route == "/person/erase" and inner.get("scope_key"):
+            store = self.plugin.service.store
+            try:
+                target = await asyncio.to_thread(
+                    person_editor.resolve_write_target, store, clean_text(inner.get("user_id"), 120),
+                    clean_text(inner.get("platform"), 40), clean_text(inner.get("bot_id"), 120),
+                    clean_text(inner["scope_key"], 64),
+                )
+                impact = await asyncio.to_thread(
+                    person_erase.preview, store, target, clean_text(inner.get("revision"), 64)
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 409)
+            inner = {**inner, "impact_version": impact["version"]}
         issued = self._issue_confirmation_nonce(route, inner)
         if issued is None:
             return self._err("route cannot be confirmed", 400)
         confirm, expires_in = issued
-        return self._ok({"confirm": confirm, "expires_in": expires_in})
+        result = {"confirm": confirm, "expires_in": expires_in}
+        if impact:
+            result["impact"] = impact
+        return self._ok(result)
 
     async def ui_capabilities(self):
         routes = self._route_specs()
@@ -2960,21 +2995,12 @@ class PluginPageApi:
 
     def _search_catalog_cache_key(self) -> tuple[Any, ...]:
         """Compute lightweight cache key for GET /ui-search-catalog (<0.1ms, zero write lock)."""
-        cfg = getattr(getattr(self.plugin, "service", None), "config", None)
-        raw_cfg = getattr(cfg, "raw", None) if cfg is not None else None
-        prefs_mtime = 0
-        prefs_path = self._ui_preferences_path()
-        if prefs_path is not None:
-            try:
-                prefs_mtime = prefs_path.stat().st_mtime_ns
-            except OSError:
-                prefs_mtime = 0
         schema_path = Path(__file__).resolve().parent / "_conf_schema.json"
         try:
             schema_mtime = schema_path.stat().st_mtime_ns
         except OSError:
             schema_mtime = 0
-        return (id(raw_cfg), schema_mtime, prefs_mtime)
+        return (schema_mtime,)
 
     @classmethod
     def _walk_schema_leaves_with_depth(
@@ -3000,8 +3026,6 @@ class PluginPageApi:
         from .core.performance_tuning import PERFORMANCE_GROUPS, PERFORMANCE_PARAM_BY_KEY, PERFORMANCE_PARAMS
 
         schema = self._load_config_schema()
-        raw_prefs = self._read_ui_preferences()
-        current_atlas_defaults, _ = normalize_atlas_defaults(raw_prefs.get("atlas_defaults"), strict=False)
 
         schema_modules: list[dict[str, Any]] = []
         canonical_fields: dict[str, dict[str, Any]] = {}
@@ -3011,7 +3035,6 @@ class PluginPageApi:
         max_depth = 1
 
         # First pass: build all modules and record non-shadow canonical leaves
-        shadow_leaves: list[tuple[str, str, str, dict[str, Any], int]] = []
         for mod_id, mod_schema in schema.items():
             if not isinstance(mod_schema, dict):
                 continue
@@ -3037,7 +3060,6 @@ class PluginPageApi:
                 full_key = f"{mod_id}.{field_key}"
                 target_canonical = SCHEMA_DUPLICATE_KEY_CANONICAL_MAP.get(full_key)
                 if target_canonical and target_canonical != full_key:
-                    shadow_leaves.append((full_key, target_canonical, mod_id, meta, depth))
                     continue
                 perf_spec = PERFORMANCE_PARAM_BY_KEY.get(full_key)
                 protected = self._is_protected_config_key(mod_id, field_key)
@@ -3050,6 +3072,8 @@ class PluginPageApi:
                     meta.get("enum") if isinstance(meta.get("enum"), list) else []
                 )
                 aliases: list[str] = [mod_id, field_key, full_key]
+                if isinstance(meta.get("search_aliases"), list):
+                    aliases.extend(term for term in meta["search_aliases"] if isinstance(term, str))
                 if leaf_name != field_key:
                     aliases.append(leaf_name)
                 if perf_spec is not None:
@@ -3082,7 +3106,6 @@ class PluginPageApi:
                     "title": clean_text(meta.get("description"), 160) or field_key,
                     "desc": clean_text(meta.get("hint"), 320),
                     "type": clean_text(meta.get("type"), 40) or "string",
-                    "default": meta.get("default"),
                     "options": [str(o) for o in raw_opts[:24]],
                     "aliases": clean_aliases,
                     "protected": protected,
@@ -3096,8 +3119,7 @@ class PluginPageApi:
                 canonical_fields[full_key] = entry
                 canonical_field_order.append(full_key)
 
-        # Second pass: merge shadowed duplicate decay keys into their primary maintenance_decay entry
-        for shadow_key, target_canonical, shadow_mod, _meta, _depth in shadow_leaves:
+        for shadow_key, target_canonical in SCHEMA_DUPLICATE_KEY_CANONICAL_MAP.items():
             primary = canonical_fields.get(target_canonical)
             if primary is not None:
                 if shadow_key not in primary["alias_keys"]:
@@ -3105,9 +3127,6 @@ class PluginPageApi:
                 if shadow_key not in primary["aliases"]:
                     primary["aliases"].append(shadow_key)
                 deduplicated_aliases[shadow_key] = target_canonical
-            else:
-                # Fallback if primary module was somehow removed
-                deduplicated_aliases[shadow_key] = shadow_key
 
         schema_fields = [canonical_fields[k] for k in canonical_field_order]
 
@@ -3156,8 +3175,6 @@ class PluginPageApi:
                     "section": spec["group"],
                     "title": spec["title"],
                     "desc": spec["desc"],
-                    "factory_default": ATLAS_DISPLAY_FACTORY_DEFAULTS[setting],
-                    "current_value": current_atlas_defaults.get(setting, ATLAS_DISPLAY_FACTORY_DEFAULTS[setting]),
                     "aliases": list(spec["aliases"]),
                     "view_id": "atlas",
                     "focus_target": spec["dom_id"],
@@ -3199,6 +3216,7 @@ class PluginPageApi:
             "deduplicated_aliases": deduplicated_aliases,
             "protected_keys": sorted(UI_PROTECTED_CONFIG_KEYS),
             "protected_modules": sorted(UI_PROTECTED_CONFIG_MODULES),
+            "prompt_templates": _prompt_search_fields(),
             "schema_modules": schema_modules,
             "schema_fields": schema_fields,
             "performance_groups": list(PERFORMANCE_GROUPS),
@@ -3404,12 +3422,14 @@ class PluginPageApi:
             limit = max(1, min(400, int(request.args.get("limit", "80"))))
         except (TypeError, ValueError):
             limit = 80
-        detail = await self.plugin.service.store.person_panel_detail(
-            user_id=user_id,
-            platform=platform,
-            bot_id=bot_id,
-            limit=limit,
-        )
+        try:
+            offset = max(0, int(request.args.get("offset", "0")))
+            detail = await self.plugin.service.store.person_panel_detail(
+                user_id=user_id, platform=platform, bot_id=bot_id, limit=limit, offset=offset,
+                scope_key=clean_text(request.args.get("scope_key"), 64),
+            )
+        except ValueError as exc:
+            return self._err(str(exc), 409)
         return self._ok(detail)
 
     async def person_weight_update(self):
@@ -3420,11 +3440,14 @@ class PluginPageApi:
             return self._err("missing user_id", 400)
         platform = clean_text(payload.get("platform"), 40)
         raw_bot_id = clean_text(payload.get("bot_id"), 120)
-        bot_id = self._normalize_person_write_bot_id(raw_bot_id)
+        scope_key = clean_text(payload.get("scope_key"), 64)
+        expected = clean_text(payload.get("revision"), 64)
+        if scope_key and not expected:
+            return self._err("请重新打开人物卡。", 409)
         store = self.plugin.service.store
         raw_weight = payload.get("weight")
         weight: int | None = None
-        if raw_weight not in (None, ""):
+        if raw_weight is not None:
             weight = self._strict_weight(raw_weight)
             if weight is None:
                 return self._err("weight 必须是 0-100 的整数", 400)
@@ -3440,29 +3463,24 @@ class PluginPageApi:
             if error:
                 return self._err(error, 400)
             relation_fields[f"relation_{key}"] = value
-        if weight is not None:
-            await store.set_person_weight(
-                user_id=user_id,
-                weight=weight,
-                platform=platform,
-                bot_id=bot_id,
+        try:
+            target = await asyncio.to_thread(
+                person_editor.resolve_write_target, store, user_id, platform, raw_bot_id, scope_key
             )
-        profile_updated = False
-        if relation_fields:
-            profile_updated = await store.set_person_panel_relation(
-                user_id=user_id, platform=platform, fields=relation_fields
+            profile_updated = await asyncio.to_thread(
+                person_editor.edit_target, store, target, expected, relation_fields, weight, "weight" in payload
             )
-        if weight is not None or profile_updated:
+            detail = await store.person_panel_detail(
+                user_id=user_id, platform=platform, bot_id=raw_bot_id, limit=20, scope_key=target.key
+            )
+        except ValueError as exc:
+            return self._err(str(exc), 409)
+        if "weight" in payload or profile_updated:
             self._invalidate_atlas_policy_cache()
-        detail = await store.person_panel_detail(
-            user_id=user_id,
-            platform=platform,
-            bot_id=raw_bot_id,
-            limit=20,
-        )
         return self._ok(
             {
                 "profile_updated": profile_updated,
+                "revision": detail["revision"],
                 "weight": detail.get("weight"),
                 "person": {
                     "user_id": user_id,
@@ -3473,11 +3491,7 @@ class PluginPageApi:
         )
 
     async def person_erase(self):
-        """人物面板：擦掉一个人的一切（分量、身份档案、关系与相关记忆）。
-
-        不可撤销，所以只接受 confirm=="ERASE:<user_id>"；真正的删除逻辑在
-        store.erase_person_data，页面层只负责确认与审计。
-        """
+        """按预览范围和一次性确认令牌擦除，保留共享及不确定的来源。"""
         payload = await self._json()
         user_id = clean_text(payload.get("user_id"), 120)
         if not user_id:
@@ -3488,7 +3502,14 @@ class PluginPageApi:
         eraser = getattr(store, "erase_person_data", None)
         if not callable(eraser):
             return self._err("store 不支持擦除人物数据", 501)
-        result = await eraser(user_id=user_id, platform=platform, bot_id=bot_id)
+        try:
+            result = await eraser(
+                user_id=user_id, platform=platform, bot_id=bot_id,
+                scope_key=clean_text(payload.get("scope_key"), 64),
+                impact_version=clean_text(payload.get("impact_version"), 64),
+            )
+        except ValueError as exc:
+            return self._err(str(exc), 409)
         if not isinstance(result, dict):
             result = {"ok": bool(result)}
         if not result.get("ok"):
@@ -3507,22 +3528,15 @@ class PluginPageApi:
         if not memory_id:
             return self._err("missing memory_id", 400)
         bot_id = clean_text(payload.get("bot_id"), 120)
-        reason = clean_text(payload.get("reason"), 60) or "user_forget"
-        store = getattr(getattr(self.plugin, "service", None), "store", None)
-        unlinker = getattr(store, "unlink_person_memory", None)
-        if not callable(unlinker):
-            return self._err("store 不支持单人记忆解绑", 501)
-        result = await unlinker(
-            user_id=user_id,
-            memory_id=memory_id,
-            bot_id=bot_id,
-            reason=reason,
-        )
-        if not isinstance(result, dict):
-            result = {"ok": bool(result)}
-        if not result.get("ok"):
-            code = clean_text(result.get("code") or "unlink_failed", 80)
-            return self._err(f"解绑失败: {code}", 404 if code == "not_found" else 400)
+        store = self.plugin.service.store
+        try:
+            result = await asyncio.to_thread(
+                person_memory.change, store, user_id, clean_text(payload.get("platform"), 40), bot_id,
+                clean_text(payload.get("scope_key"), 64), clean_text(payload.get("revision"), 64),
+                memory_id, clean_text(payload.get("version"), 64), clean_text(payload.get("action"), 24),
+            )
+        except ValueError as exc:
+            return self._err(str(exc), 409)
         self._invalidate_atlas_policy_cache()
         return self._ok(result)
 
@@ -3943,8 +3957,10 @@ class PluginPageApi:
         if not path:
             return self._err("请填写可移植档案路径（path is required）", 400)
         try:
+            data = await self.plugin.service.import_portable_data(
+                path, expected_digest=clean_text(payload.get("digest"), 64)
+            )
             self._shutdown_atlas_service(clear_disk=True)
-            data = await self.plugin.service.import_portable_data(path)
             self._invalidate_atlas_policy_cache()
             return self._ok({"data": data})
         except (OSError, ValueError) as exc:
@@ -4523,7 +4539,7 @@ class PluginPageApi:
             if scope_control[f"{scope}_topology_enabled"]
         }
         buckets = await store.list_memory_buckets(
-            limit=200,
+            limit=None,
             include_raw_events=self.plugin.service.config.bool(
                 "memory_injection.include_raw_events",
                 False,
@@ -4681,8 +4697,8 @@ class PluginPageApi:
                 policies=snap["policies"],
                 windows=snap["windows"],
             )
-            effective_pairs, diagnostics = build_effective_matrix_and_diagnostics(
-                snap["windows"],
+            effective_pairs, diagnostics = await asyncio.to_thread(
+                build_effective_matrix_and_diagnostics, snap["windows"],
                 eval_ctx,
             )
             return self._ok({
@@ -4945,29 +4961,25 @@ class PluginPageApi:
         if action not in REMEDIATION_ACTIONS:
             return self._err("invalid remediation action", 400)
         store = self.plugin.service.store
-        current = await store.get_memory(memory_id)
-        if current is None:
-            return self._err("memory not found", 404)
         previous_state = payload.get("previous_state")
-        if previous_state is not None and not isinstance(previous_state, dict):
-            return self._err("invalid previous_state", 400)
+        if previous_state is not None and not isinstance(previous_state,dict):
+            return self._err("invalid previous_state",400)
+        change_id = clean_text(payload.get("change_id") or (previous_state or {}).get("change_id"),120)
         try:
-            update_kwargs, captured_prev, summary_zh = plan_memory_remediation(
-                current,
-                action,
-                previous_state=previous_state,
+            updated, captured_prev, summary_zh = await store._run_sync(
+                apply_remediation,store,memory_id,action,change_id
             )
+        except LookupError:
+            return self._err("memory not found",404)
+        except RemediationConflict as exc:
+            return self._err(str(exc),409)
         except ValueError as exc:
-            return self._err(clean_text(exc, 240), 400)
-        try:
-            ok = await store.update_memory_payload(memory_id, **update_kwargs)
+            return self._err(clean_text(exc,240),400)
         except MemoryStoreUnavailableError as exc:
             return self._err(f"修复失败：{self._database_unavailable_message(exc)}", 503)
         except sqlite3.Error as exc:
             logger.exception("[MemoryCompanion] Microscope 修复写入异常 id=%s action=%s", memory_id, action)
             return self._err(f"修复失败：记忆库写入异常（{clean_text(exc, 240)}）", 503)
-        if not ok:
-            return self._err("remediation update rejected (conflict or missing memory)", 409)
         invalidate_service = getattr(self.plugin.service, "invalidate_retrieval_cache", None)
         if callable(invalidate_service):
             invalidate_service()
@@ -4977,7 +4989,6 @@ class PluginPageApi:
                 invalidate_store(reason="memory_remediate")
             except Exception:
                 pass
-        updated = await store.get_memory(memory_id)
         logger.info(
             "[MemoryCompanion] Microscope 记忆修复完成 id=%s action=%s reason_code=%s",
             memory_id,
@@ -5551,7 +5562,9 @@ class PluginPageApi:
             policies=snap["all_policies"],
             windows=snap["windows"],
         )
-        verdict = evaluate_window_access(owner_scope, owner_id, reader_scope, reader_id, eval_ctx)
+        speaker = clean_text(request.args.get("speaker_id"),120)
+        verdict = evaluate_window_access(owner_scope, owner_id, reader_scope, reader_id, eval_ctx,
+                                         speaker_id=speaker or None)
         return self._ok(verdict.as_explain_dict())
 
     async def acl_policy_delete(self):
@@ -6920,17 +6933,9 @@ class PluginPageApi:
                 scope=clean_text(args.get("scope", ""), 40),
                 session_id=clean_text(args.get("session_id", ""), 200),
             )
-            all_ids: list[str] = []
-            for row in rows:
-                all_ids.extend(clean_text(mid, 120) for mid in (row.get("selected_memory_ids") or [])[:12])
-            records_map = await self.plugin.service.store.get_memories_by_ids(all_ids) if all_ids else {}
-            for row in rows:
-                selected = []
-                for memory_id in (row.get("selected_memory_ids") or [])[:12]:
-                    record = records_map.get(clean_text(memory_id, 120))
-                    if record:
-                        selected.append(serialize_memory(record))
-                row["selected_memories"] = selected
+            from .core.injection_log import describe_injections
+
+            await describe_injections(self.plugin.service.store, rows)
             return self._ok({"items": rows})
         except Exception as exc:
             logger.warning("[MemoryCompanion] logs 端点异常: %s", exc, exc_info=True)
@@ -7025,6 +7030,15 @@ class PluginPageApi:
                     "keyword_fallback_min_fts_candidates": config.int(
                         "retrieval.keyword_fallback_min_fts_candidates", 80
                     ),
+                    "multi_turn_window_enabled": config.bool(
+                        "retrieval.multi_turn_window_enabled", True
+                    ),
+                    "csls_hubness_enabled": config.bool(
+                        "retrieval.csls_hubness_enabled", True
+                    ),
+                    "fuzzy_correction_enabled": config.bool(
+                        "retrieval.fuzzy_correction_enabled", True
+                    ),
                 },
                 "knowledge_graph": {
                     "enabled": config.bool("knowledge_graph.enabled", True),
@@ -7096,6 +7110,9 @@ class PluginPageApi:
                 "memory_capture": {
                     "write_gate_engine": normalize_write_gate_engine(
                         config.get("memory_capture.write_gate_engine", "auto_jev")
+                    ),
+                    "write_gate_async_timeout_seconds": resolve_write_gate_async_timeout_seconds(
+                        config
                     ),
                 },
                 "memory_tools": {
@@ -7187,6 +7204,21 @@ class PluginPageApi:
             "rerank_candidate_limit": max(1, self._int(payload.get("rerank_candidate_limit"), 32)),
             "embedding_enabled": bool(payload.get("embedding_enabled")),
             "embedding_provider_id": clean_text(payload.get("embedding_provider_id"), 160),
+            "multi_turn_window_enabled": (
+                bool(payload.get("multi_turn_window_enabled"))
+                if "multi_turn_window_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.multi_turn_window_enabled", True)
+            ),
+            "csls_hubness_enabled": (
+                bool(payload.get("csls_hubness_enabled"))
+                if "csls_hubness_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.csls_hubness_enabled", True)
+            ),
+            "fuzzy_correction_enabled": (
+                bool(payload.get("fuzzy_correction_enabled"))
+                if "fuzzy_correction_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.fuzzy_correction_enabled", True)
+            ),
         }
         advanced_values = {
             "rerank_timeout_ms": max(0, self._int(payload.get("rerank_timeout_ms"), 2000)),
@@ -7267,6 +7299,18 @@ class PluginPageApi:
                     "embedding_backfill_batch_size": self.plugin.service.config.int(
                         "retrieval.embedding_backfill_batch_size",
                         advanced_values["embedding_backfill_batch_size"],
+                    ),
+                    "multi_turn_window_enabled": self.plugin.service.config.bool(
+                        "retrieval.multi_turn_window_enabled",
+                        core_values["multi_turn_window_enabled"],
+                    ),
+                    "csls_hubness_enabled": self.plugin.service.config.bool(
+                        "retrieval.csls_hubness_enabled",
+                        core_values["csls_hubness_enabled"],
+                    ),
+                    "fuzzy_correction_enabled": self.plugin.service.config.bool(
+                        "retrieval.fuzzy_correction_enabled",
+                        core_values["fuzzy_correction_enabled"],
                     ),
                 },
                 "rerank_provider_options": await self._rerank_provider_options(),
@@ -7355,7 +7399,9 @@ class PluginPageApi:
             return self._ok(
                 {
                     "schema": visible_schema,
+                    "prompt_templates": _prompt_search_fields(),
                     "values": self._schema_config_values(visible_schema),
+                    "group_capture_mode": resolve_group_capture_mode(self.plugin.service.config),
                     # P8：前端据此把安全键渲染成只读，不再随保存提交。
                     "protected_keys": sorted(UI_PROTECTED_CONFIG_KEYS),
                     "protected_modules": sorted(UI_PROTECTED_CONFIG_MODULES),
@@ -7440,6 +7486,12 @@ class PluginPageApi:
             if "write_gate_engine" in target:
                 target["write_gate_engine"] = normalize_write_gate_engine(
                     target.get("write_gate_engine")
+                )
+            if "write_gate_async_timeout_seconds" in target:
+                target["write_gate_async_timeout_seconds"] = (
+                    normalize_write_gate_async_timeout_seconds(
+                        target.get("write_gate_async_timeout_seconds")
+                    )
                 )
         if module == "conversation_memory":
             if (
@@ -7536,7 +7588,13 @@ class PluginPageApi:
             }
             await self._write_plugin_config_async(changed_sections)
         else:
-            await self._write_plugin_config_async({module: target})
+            updates = {module: target}
+            if module in ("maintenance", "maintenance_decay"):
+                mirror = "maintenance" if module == "maintenance_decay" else "maintenance_decay"
+                edited = {key: target[key] for key in DECAY_COMPAT_DEFAULTS if key in values and key in target}
+                if edited:
+                    updates[mirror] = {**(raw.get(mirror) or {}), **edited}
+            await self._write_plugin_config_async(updates)
         self._search_catalog_cache = None
         if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
@@ -7583,20 +7641,24 @@ class PluginPageApi:
                     self._ok(self._declared_payload(self._companion_page_unavailable(exc.code), COMPANION_PERSONAL_FIELDS))
                 )
             return self._no_store(self._err(exc.code, self._companion_page_error_status(exc.code)))
-        records = await self._personal_memory_records(
-            limit=limit,
-            query=query,
-            selected_date=companion.payload["selected_date"],
-        )
+        try:
+            dates, records = await self.plugin.service.store.read_bot_calendar(
+                query=query,
+                selected_date=companion.payload["selected_date"],
+                date_key=self._personal_calendar_key,
+            )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 个人日历读取失败 (%s)", type(exc).__name__)
+            return self._no_store(self._err("memory_page_snapshot_state_unavailable", 503))
 
-        payload = self._project_companion_page(companion, records)
-        selected = payload["selected_date"]
-        filtered = [record for record in records if self._memory_date_key(record) == selected] if selected else records
-        payload["actions"] = [
-            self._personal_action_projection(record)
-            for record in filtered
-            if self._is_personal_action(record)
-        ][:limit]
+        payload = self._project_companion_page(companion, records, dates)
+        actions = []
+        for record in records:
+            if self._is_personal_action(record):
+                actions.append(self._personal_action_projection(record))
+                if len(actions) == limit:
+                    break
+        payload["actions"] = actions
         return self._no_store(self._ok(self._declared_payload(payload, COMPANION_PERSONAL_FIELDS)))
 
     async def companion_personal_photo(self):
@@ -7703,26 +7765,15 @@ class PluginPageApi:
             headers["X-Content-Type-Options"] = "nosniff"
         return response
 
-    async def _personal_memory_records(self, *, limit: int, query: str, selected_date: str) -> list[Any]:
-        try:
-            records = await self.plugin.service.store.list_memories(
-                limit=max(limit * 12, 1200), include_pending=False, query=query, visibility="bot_self"
-            )
-            if selected_date:
-                date_records = await self.plugin.service.store.list_memories(
-                    limit=240, include_pending=False, query=selected_date, visibility="bot_self"
-                )
-                records = self._merge_records_by_id(records, date_records)
-            return records
-        except Exception:
-            return []
-
-    def _project_companion_page(self, snapshot: CompanionPageSnapshot, records: list[Any]) -> dict[str, Any]:
+    def _project_companion_page(
+        self, snapshot: CompanionPageSnapshot, records: list[Any], memory_dates: list[str]
+    ) -> dict[str, Any]:
         value = snapshot.payload
-        dates = self._personal_dates(value["available_dates"], records)
+        dates = self._personal_dates(value["available_dates"], memory_dates)
         selected_date = value["selected_date"] or (dates[0] if dates else "")
         if selected_date and selected_date not in dates:
-            dates.insert(0, selected_date)
+            dates.append(selected_date)
+            dates.sort(reverse=True)
         day = value["day"]
         plan = copy.deepcopy(day["plan"])
         current_item = copy.deepcopy(day["current_item"])
@@ -7747,6 +7798,7 @@ class PluginPageApi:
             "bridge_state": value["coordination"]["state"],
             "bridge_reason": value["coordination"]["reason_code"],
             "selected_date": selected_date,
+            "local_date": snapshot.local_date or datetime.now(local_tz()).date().isoformat(),
             "dates": dates,
             "snapshot": {"bot_name": day["bot_name"], "plan": plan, "current_item": current_item, "daily_state": copy.deepcopy(day["daily_state"]), "details": details, "album": album, "subjective_memories": subjective},
         }
@@ -7763,13 +7815,17 @@ class PluginPageApi:
         query = "&".join(query_parts)
         return {"id": item["id"], "date": item["date"], "kind": item["kind"], "title": title, "url": f"{PAGE_API_PREFIXES[0]}/companion/personal-photo?{query}" if query else "", "image_data_url": f"/companion/personal-photo-data?{query}" if query else "", "exists": item["available"], "backend": "", "prompt": "", "note": "", "error": item["error_code"], "generated_at": self._timestamp_label(item["generated_at"])}
 
-    def _personal_dates(self, companion_dates: list[str], records: list[Any]) -> list[str]:
-        dates = set(companion_dates)
-        for record in records:
-            if self._is_personal_action(record) or self._is_personal_schedule_memory(record) or self._is_personal_subjective_memory(record):
-                value = self._memory_date_key(record)
-                if value:
-                    dates.add(value)
+    def _personal_calendar_key(self, record: Any) -> str:
+        if (
+            self._is_personal_action(record)
+            or self._is_personal_schedule_memory(record)
+            or self._is_personal_subjective_memory(record)
+        ):
+            return self._memory_date_key(record)
+        return ""
+
+    def _personal_dates(self, companion_dates: list[str], memory_dates: list[str]) -> list[str]:
+        dates = {valid for item in (*companion_dates, *memory_dates) if (valid := self._calendar_date(item))}
         return sorted(dates, reverse=True)[:180]
 
     @staticmethod
@@ -7804,110 +7860,6 @@ class PluginPageApi:
             if len(rows) >= 6:
                 break
         return rows[:6]
-
-    async def _resolve_companion_personal_photo_path_from_request(self) -> Path | dict[str, Any]:
-        status = self._private_companion_status()
-        if not status["available"]:
-            return {"error": status.get("reason") or "private companion unavailable", "status": 404}
-        plugin = status.get("plugin")
-        data = getattr(plugin, "data", {}) if plugin is not None else {}
-        if not isinstance(data, dict):
-            data = {}
-        selected_date = clean_text(request.args.get("date", ""), 16)
-        photo_id = clean_text(request.args.get("id"), 120)
-        # When looking up by photo_id, skip date filtering so photos from any date can be served
-        lookup_date = "" if photo_id else selected_date
-        records: list[Any] = []
-        try:
-            records = await self.plugin.service.store.list_memories(
-                limit=1200,
-                include_pending=False,
-                query=selected_date if selected_date and not photo_id else "",
-                visibility="bot_self",
-            )
-        except Exception:
-            records = []
-        for item in self._private_companion_album(
-            data,
-            lookup_date,
-            records,
-            limit=1200 if photo_id else 80,
-            plugin=plugin,
-            include_local_path=True,
-        ):
-            if photo_id and clean_text(item.get("id"), 120) != photo_id:
-                continue
-            raw_path = clean_text(item.get("_local_path"), 500)
-            if not raw_path:
-                continue
-            resolved = self._safe_companion_photo_path(raw_path, plugin)
-            if resolved is not None:
-                return resolved
-        return {"error": "photo_not_found", "status": 404}
-
-    def _private_companion_status(self) -> dict[str, Any]:
-        for module_name in (
-            "data.plugins.astrbot_plugin_private_companion.main",
-            "astrbot_plugin_private_companion.main",
-        ):
-            module = sys.modules.get(module_name)
-            if module is None:
-                continue
-            getter = getattr(module, "get_private_companion_api", None)
-            if not callable(getter):
-                continue
-            try:
-                api = getter()
-            except Exception:
-                api = None
-            if api is None:
-                continue
-            plugin = getattr(api, "_plugin", None)
-            bridge_status: dict[str, Any] = {}
-            status_getter = getattr(plugin, "_memory_companion_coordination_status", None) if plugin else None
-            if callable(status_getter):
-                try:
-                    candidate = status_getter()
-                    if isinstance(candidate, dict):
-                        bridge_status = candidate
-                except Exception:
-                    bridge_status = {"available": False, "state": "degraded", "reason": "bridge_status_failed"}
-            bridge_available = bool(
-                bridge_status.get("available")
-                and bridge_status.get("state") not in {"degraded", "local_only", "disabled", "inactive"}
-                and not bridge_status.get("degraded")
-            )
-            return {
-                "available": True,
-                "plugin_name": "astrbot_plugin_private_companion",
-                "daily_plan_enabled": bool(getattr(plugin, "enable_daily_plan", False)) if plugin else False,
-                "detail_enabled": bool(getattr(plugin, "enable_detail_enhancement", False)) if plugin else False,
-                "bridge_available": bridge_available,
-                "bridge_state": clean_text(bridge_status.get("state") or "degraded", 40),
-                "bridge_reason": clean_text(
-                    bridge_status.get("reason") or bridge_status.get("error_code") or "bridge_status_unavailable",
-                    120,
-                ),
-                "plugin": plugin,
-            }
-        return {
-            "available": False,
-            "plugin_name": "astrbot_plugin_private_companion",
-            "reason": "未检测到已加载的主动陪伴插件",
-        }
-
-    @staticmethod
-    def _merge_records_by_id(primary: list[Any], extra: list[Any]) -> list[Any]:
-        rows: list[Any] = []
-        seen: set[str] = set()
-        for record in [*(primary or []), *(extra or [])]:
-            record_id = clean_text(getattr(record, "id", ""), 160)
-            key = record_id or f"{getattr(record, 'memory_type', '')}:{getattr(record, 'content', '')}"
-            if key in seen:
-                continue
-            seen.add(key)
-            rows.append(record)
-        return rows
 
     def _private_companion_snapshot(
         self,
@@ -8051,7 +8003,7 @@ class PluginPageApi:
             )
             if not path:
                 continue
-            date = clean_text(metadata.get("date"), 16) or clean_text(payload.get("date"), 16) or self._memory_date_key(record)
+            date = self._memory_date_key(record)
             if selected_date and date and date != selected_date:
                 continue
             source = "memory_photo"
@@ -8294,11 +8246,7 @@ class PluginPageApi:
                         if isinstance(diary, dict) and clean_text(diary.get("date"), 16):
                             dates.add(clean_text(diary.get("date"), 16))
         for record in records:
-            metadata = getattr(record, "metadata", {}) or {}
-            if not isinstance(metadata, dict):
-                metadata = {}
-            key = clean_text(metadata.get("date"), 16) if self._is_personal_schedule_memory(record) else ""
-            key = key or self._memory_date_key(record)
+            key = self._memory_date_key(record)
             if key and (
                 self._is_personal_action(record)
                 or self._is_personal_schedule_memory(record)
@@ -8306,12 +8254,30 @@ class PluginPageApi:
                 or self._is_personal_subjective_memory(record)
             ):
                 dates.add(key)
-        return sorted(dates, reverse=True)
+        return sorted({valid for item in dates if (valid := self._calendar_date(item))}, reverse=True)
+
+    @staticmethod
+    def _calendar_date(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        text = value.strip()
+        if len(text) != 10:
+            return ""
+        try:
+            parsed = date.fromisoformat(text)
+        except ValueError:
+            return ""
+        return text if parsed.isoformat() == text else ""
 
     def _memory_date_key(self, record: Any) -> str:
-        metadata = getattr(record, "metadata", {}) or {}
-        date = clean_text(metadata.get("date"), 16) if isinstance(metadata, dict) else ""
-        return date or self._date_key(getattr(record, "occurred_at", "") or getattr(record, "created_at", ""))
+        metadata = getattr(record, "metadata", None)
+        if isinstance(metadata, dict):
+            for source in (metadata, metadata.get("payload")):
+                if isinstance(source, dict):
+                    key = self._calendar_date(source.get("local_date")) or self._calendar_date(source.get("date"))
+                    if key:
+                        return key
+        return self._date_key(getattr(record, "occurred_at", "")) or self._date_key(getattr(record, "created_at", ""))
 
     def _date_key(self, value: Any) -> str:
         text = clean_text(value, 80)
@@ -8323,8 +8289,8 @@ class PluginPageApi:
             if dt.tzinfo is not None:
                 dt = dt.astimezone(local_tz())
             return dt.date().isoformat()
-        except Exception:
-            return text[:10] if len(text) >= 10 else ""
+        except (ValueError, OverflowError, OSError):
+            return ""
 
     def _timestamp_date_key(self, value: Any) -> str:
         try:
@@ -8409,7 +8375,7 @@ class PluginPageApi:
                 or "daily_detail" in tag_set
                 or bool(clean_text(metadata.get("start"), 20) or clean_text(metadata.get("end"), 20))
                 or bool(
-                    clean_text(payload.get("date"), 16)
+                    clean_text(payload.get("local_date") or payload.get("date"), 16)
                     and (
                         clean_text(payload.get("summary"), 180)
                         or isinstance(payload.get("items"), list)
@@ -8585,7 +8551,7 @@ class PluginPageApi:
             if not isinstance(metadata, dict):
                 metadata = {}
             payload = metadata.get("payload") if isinstance(metadata.get("payload"), dict) else {}
-            date = clean_text(metadata.get("date"), 16) or clean_text(payload.get("date"), 16) or self._memory_date_key(record)
+            date = self._memory_date_key(record)
             if date != selected_date:
                 continue
             start = clean_text(metadata.get("start"), 20) or clean_text(payload.get("start"), 20)
@@ -8643,7 +8609,7 @@ class PluginPageApi:
             if not isinstance(metadata, dict):
                 metadata = {}
             payload = metadata.get("payload") if isinstance(metadata.get("payload"), dict) else {}
-            date = clean_text(metadata.get("date"), 16) or clean_text(payload.get("date"), 16) or self._memory_date_key(record)
+            date = self._memory_date_key(record)
             if date != selected_date:
                 continue
             content = str(getattr(record, "content", "") or "")
@@ -9418,6 +9384,13 @@ class PluginPageApi:
         """Return read-only LivingMemory orphan health, target dropdown catalog, and claim batches."""
         if self._dashboard_admin_state() == "denied":
             return self._admin_required_response()
+        undo_id = clean_text(request.args.get("undo_batch_id"), 120)
+        if undo_id:
+            try:
+                data = await self.plugin.service.undo_livingmemory_claim(undo_id, dry_run=True)
+            except ValueError as exc:
+                return self._err(clean_text(exc, 300), 409)
+            return self._ok({"data": data})
         sample_limit = max(0, min(30, self._int(request.args.get("sample_limit"), 8)))
         batch_limit = max(1, min(30, self._int(request.args.get("batch_limit"), 12)))
         try:
@@ -9659,6 +9632,8 @@ class PluginPageApi:
                 await result
             return
         await persist_runtime_config_async(self.plugin.service.config.raw, updates)
+        if "retrieval" in updates or "retrieval_advanced" in updates:
+            self.plugin.service.start_embedding_maintenance()
 
     def _load_config_schema(self) -> dict[str, Any]:
         path = Path(__file__).with_name("_conf_schema.json")
@@ -9701,6 +9676,8 @@ class PluginPageApi:
     def _config_value_with_reverse_alias(self, dotted: str, default: Any = None) -> Any:
         config = self.plugin.service.config
         marker = object()
+        if dotted in SCHEMA_DUPLICATE_KEY_CANONICAL_MAP.values():
+            return config.get(dotted, default)
         exact = getattr(config, "_get_exact", None)
         aliases = getattr(config, "ALIASES", {}) or {}
         if callable(exact):

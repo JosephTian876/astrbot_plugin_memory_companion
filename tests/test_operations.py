@@ -227,6 +227,68 @@ class PortableArchiveTests(unittest.IsolatedAsyncioTestCase):
                 source.close()
                 target.close()
 
+    async def test_multivolume_preserves_ids_exclusions_and_role_boundaries(self) -> None:
+        from astrbot_plugin_memory_companion.core import operations, portable_stream
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(operations, "MAX_PORTABLE_BYTES", 8192):
+            base = Path(temp)
+            source, target = MemoryStore(base / "a.db"), MemoryStore(base / "b.db")
+            source.initialize()
+            target.initialize()
+            account = {"platform": "qq", "bot_id": "bot-a", "user_id": "u1", "persona_id": "role-A"}
+            await source.set_person_weight(**account, weight=0)
+            for n in range(10):
+                await source.insert_memory(MemoryRecord(
+                    id=f"mem_{n}", subject=EntityRef(kind="user",id="u1"), object=EntityRef(kind="bot",id="bot-a"),
+                    platform="qq", session_id="qq:FriendMessage:u1", visibility="private_pair", scope="private",
+                    owner_bot_id="bot-a", metadata={"persona_id":"role-A"}, content=str(n)+"展览"*480,
+                    valid_from="2025-01-01", valid_to="2025-02-02", sensitivity="restricted",
+                    validity_status="expired", durability="durable",
+                ))
+            for key in ("tl_keep", "tl_drop"):
+                source._conn.execute(
+                    "INSERT INTO timeline(id,scope,session_id,bot_id,checkpoint_discarded_at) VALUES(?,?,?,?,?)",
+                    (key,"private","qq:FriendMessage:u1","bot-a","" if key=="tl_keep" else "2025-03-01"),
+                )
+            source._conn.commit()
+            try:
+                exported = await PortableMemoryArchive(source, base/"source").export()
+                self.assertGreater(exported["parts"], 1)
+                self.assertEqual(1,exported["counts"]["timeline"])
+                archive = PortableMemoryArchive(target, base/"target")
+                path = Path(exported["path"])
+                preview = archive.preview(str(path))
+                damaged = portable_stream._part(path,2)
+                original = damaged.read_bytes()
+                damaged.write_bytes(original[:-8])
+                with self.assertRaises(ValueError):
+                    await archive.import_data(str(path))
+                self.assertFalse(list(base.glob("b.backup*")))
+                self.assertEqual([],await target.list_memories())
+                damaged.write_bytes(original)
+                with self.assertRaisesRegex(ValueError,"预览"):
+                    await archive.import_data(str(path),expected_digest="stale")
+                with patch.object(target, "_sync_memory_person_links_in_tx_sync", side_effect=RuntimeError("interrupted")):
+                    with self.assertRaisesRegex(RuntimeError,"interrupted"):
+                        await archive.import_data(str(path))
+                self.assertEqual([],await target.recent_timeline())
+                self.assertEqual([],await target.list_memories())
+                applied = await archive.import_data(str(path), expected_digest=preview["digest"])
+                self.assertEqual(10,applied["imported"]["memory"])
+                repeated = await archive.import_data(str(path))
+                self.assertTrue(repeated["already_imported"])
+                self.assertEqual({}, repeated["imported"])
+                self.assertEqual("user",(await target.person_weight(**account))["source"])
+                self.assertEqual("tl_keep",(await target.recent_timeline())[0]["id"])
+                restored = await target.get_memory("mem_1")
+                self.assertEqual(("bot-a","role-A","2025-01-01","2025-02-02","expired","restricted"),
+                                 (restored.owner_bot_id,restored.metadata["persona_id"],restored.valid_from,
+                                  restored.valid_to,restored.validity_status,restored.sensitivity))
+                self.assertEqual((await source.get_memory("mem_1")).durability,restored.durability)
+            finally:
+                source.close()
+                target.close()
+
     async def test_invalid_archive_is_rejected_before_backup(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

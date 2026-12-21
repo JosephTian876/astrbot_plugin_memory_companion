@@ -3,6 +3,7 @@ from __future__ import annotations
 """Microscope excluded-item classification, payload projection, and reversible remediation."""
 
 import copy
+import hashlib
 from datetime import datetime, timezone
 from typing import Any
 
@@ -17,7 +18,7 @@ from .memory_atom import (
     normalize_validity_status,
 )
 from .memory_lifecycle import OPEN_LOOP_DEFAULT_TTL, is_open_loop_candidate, open_loop_expired
-from .models import MemoryRecord, clean_text
+from .models import MemoryRecord, clean_text, json_dumps, json_loads, new_id
 from .profile_quality import PROFILE_MEMORY_TYPES, profile_quality_decision
 
 REMEDIATION_ACTIONS = frozenset(
@@ -539,12 +540,60 @@ def capture_remediation_state(memory: MemoryRecord) -> dict[str, Any]:
         "visibility": clean_text(memory.visibility, 40) or "internal",
         "sayability": clean_text(getattr(memory, "sayability", ""), 40) or "indirect",
         "durability": clean_text(memory.durability, 32) or "normal",
-        "importance": round(clamp_score(memory.importance, 0.3), 4),
-        "salience": round(clamp_score(memory.salience, 0.3), 4),
+        "importance": clamp_score(memory.importance, 0.3),
+        "salience": clamp_score(memory.salience, 0.3),
         "sensitivity": clean_text(memory.sensitivity, 32) or "private",
         "review_status": clean_text(memory.review_status, 32) or "auto",
         "metadata": copy.deepcopy(memory.metadata if isinstance(memory.metadata, dict) else {}),
     }
+
+
+class RemediationConflict(ValueError):
+    pass
+
+
+def _remediation_version(row):
+    fields = ("id","content","evidence","scope","session_id","owner_bot_id","platform","subject_id",
+              "object_id","group_id","memory_type","confidence","updated_at")
+    values = [row[key] for key in fields]
+    values.append(capture_remediation_state(MemoryRecord.from_row_light(row)))
+    return hashlib.sha256(json_dumps(values).encode()).hexdigest()
+
+
+def apply_remediation(store, memory_id: str, action: str, change_id: str):
+    """Only the stored previous values may be restored. A newer edit invalidates the receipt."""
+    conn=store._conn
+    with store._lock,store._transaction_sync():
+        row=conn.execute("SELECT * FROM memories WHERE id=?",(memory_id,)).fetchone()
+        if row is None:
+            raise LookupError("memory not found")
+        prior=None
+        if action=="revert":
+            receipt=conn.execute(
+                "SELECT applied_version,previous_json FROM memory_remediation_actions WHERE memory_id=? AND change_id=?",
+                (memory_id,change_id),
+            ).fetchone()
+            if not receipt or receipt["applied_version"]!=_remediation_version(row):
+                raise RemediationConflict("记录已更改或撤销凭据失效，已保留当前版本。")
+            prior=json_loads(receipt["previous_json"],{})
+        current=MemoryRecord.from_row_light(row)
+        update,previous,summary = plan_memory_remediation(current,action,previous_state=prior)
+        if not store._update_memory_payload_sync(memory_id,**update):
+            raise RemediationConflict("当前记忆与已有资料冲突，未更新。")
+        saved=conn.execute("SELECT * FROM memories WHERE id=?",(memory_id,)).fetchone()
+        if action=="revert":
+            conn.execute("DELETE FROM memory_remediation_actions WHERE memory_id=?",(memory_id,))
+            handle=None
+        else:
+            change_id=new_id("change")
+            conn.execute(
+                """INSERT INTO memory_remediation_actions(memory_id,change_id,applied_version,previous_json)
+                   VALUES(?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET change_id=excluded.change_id,
+                   applied_version=excluded.applied_version,previous_json=excluded.previous_json""",
+                (memory_id,change_id,_remediation_version(saved),json_dumps(previous)),
+            )
+            handle={"change_id":change_id,"valid_to":previous["valid_to"]}
+    return MemoryRecord.from_row_light(saved),handle,summary
 
 
 def _default_visible_for_scope(scope: str) -> str:

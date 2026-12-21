@@ -64,8 +64,11 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn("return { available: false, reason: compact(result.reason)", self.script)
         self.assertIn("if (!data.available) {", self.script)
         # 日期切换必须重新取数：失败后不得把选中日期写脏。
-        self.assertIn("if (opts.date) botLifeDate = opts.date;", self.script)
-        self.assertIn("if (result.selected_date) botLifeDate = result.selected_date;", self.script)
+        botlife = self.script.split('defineView("botlife",', 1)[1].split("function albumImageDataPath", 1)[0]
+        load, mounted = botlife.split("mount(node, data, options)", 1)
+        self.assertIn("const requested = opts.date ||", load)
+        self.assertNotIn("botLifeDate =", load)
+        self.assertIn('botLifeDate = data.selected_date || "";', mounted)
         self.assertIn("go(\"botlife\", { date: button.dataset.date })", self.script)
 
     def test_memory_management_uses_one_update_request(self) -> None:
@@ -108,7 +111,8 @@ class PanelRegressionTests(unittest.TestCase):
         # 窗口类型改由后端 target_kind 判定，面板原样展示，不再用 id 猜平台。
         self.assertIn('esc(compact(bucket.target_kind) || "window")', self.script)
         self.assertNotIn("/^\\d+$/.test(String(id))", self.script)
-        store_source = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        store_paths = [ROOT / "core" / "store.py", *sorted((ROOT / "core" / "storage").glob("*.py"))]
+        store_source = "\n".join(p.read_text(encoding="utf-8") for p in store_paths if p.exists())
         self.assertIn('return "legacy_live2d"', store_source)
         self.assertIn('return "qq"', store_source)
 

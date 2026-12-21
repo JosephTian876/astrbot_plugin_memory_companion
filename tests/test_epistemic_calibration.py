@@ -726,6 +726,24 @@ class EpistemicCalibrationTests(unittest.TestCase):
 
 
 class VerifiedGroupBotFactTests(unittest.IsolatedAsyncioTestCase):
+    async def test_identical_group_fact_in_two_personas_keeps_separate_owners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = MemoryCompanionService(context=None, config={}, plugin_root=ROOT, data_dir=Path(tmp))
+            try:
+                service._schedule_memory_embedding = lambda *args: None
+                payload = {"bot_self_facts": [{"event_id": "msg", "fact": "明天上午去学校上课。", "kind": "schedule"}]}
+                for persona in ("a", "b"):
+                    ctx = SessionContext(session_id="qq:GroupMessage:g", scope="group", platform="qq",
+                                         group_id="g", bot_id="bot-1", persona_id=persona)
+                    rows = [{"id": "msg", "event_type": "bot_response", "subject_id": "bot-1",
+                             "content": "我明天上午去学校上课。", "metadata": {"persona_id": persona, "delivery_status": "accepted", "message_id": "sent"}}]
+                    self.assertEqual(1, await service._record_verified_group_bot_self_facts(ctx, rows, payload, "parent-"+persona))
+                records = await service.store.list_memories(memory_type="schedule_fragment")
+                self.assertEqual({"a", "b"}, {row.metadata["persona_id"] for row in records})
+                self.assertEqual(2, len({row.id for row in records}))
+            finally:
+                await service.aclose()
+
     async def test_verified_group_bot_fact_becomes_self_timeline_evidence(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -750,6 +768,7 @@ class VerifiedGroupBotFactTests(unittest.IsolatedAsyncioTestCase):
                 "event_type": "bot_response",
                 "subject_id": "bot-1",
                 "content": "我明天上午去学校上课。",
+                "metadata": {"delivery_status": "accepted", "message_id": "sent"},
             }
         ]
         payload = {

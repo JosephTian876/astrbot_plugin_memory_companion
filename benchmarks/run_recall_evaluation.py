@@ -42,14 +42,15 @@ except ImportError:
 
 ROOT = bootstrap_package()
 
-from astrbot_plugin_memory_companion.core.identity import session_target_id
-from astrbot_plugin_memory_companion.core.injection import InjectionComposer
-from astrbot_plugin_memory_companion.core.models import EntityRef, MemoryRecord, SessionContext
-from astrbot_plugin_memory_companion.core.retrieval import RetrievalEngine
-from astrbot_plugin_memory_companion.core.store import MemoryStore
-from astrbot_plugin_memory_companion.core.visibility import VisibilityPolicy
+# Imports below require the local plugin package installed by bootstrap_package.
 
-NONE_MARKER = "__none__"
+from astrbot_plugin_memory_companion.core.recall_metrics import NONE_MARKER, Ranking, context_for, labels  # noqa: E402
+from astrbot_plugin_memory_companion.core.injection import InjectionComposer  # noqa: E402
+from astrbot_plugin_memory_companion.core.models import EntityRef, MemoryRecord  # noqa: E402
+from astrbot_plugin_memory_companion.core.retrieval import RetrievalEngine  # noqa: E402
+from astrbot_plugin_memory_companion.core.store import MemoryStore  # noqa: E402
+from astrbot_plugin_memory_companion.core.visibility import VisibilityPolicy  # noqa: E402
+
 
 SYNTHETIC_TARGETS = [
     ("蓝风铃", "用户最喜欢的花是蓝风铃。", "花"),
@@ -66,17 +67,6 @@ class _NoWriteStore(MemoryStore):
         return None
 
 
-def _session_context(scope: str, session_id: str, bot_id: str = "") -> SessionContext:
-    scope = (scope or "").strip() or "private"
-    target_id = session_target_id(session_id, scope)
-    ctx = SessionContext(scope=scope, session_id=session_id, bot_id=bot_id)
-    if scope == "group":
-        ctx.group_id = target_id
-    else:
-        ctx.user_id = target_id
-    return ctx
-
-
 def _load_cases(path: Path) -> list[dict]:
     cases: list[dict] = []
     with path.open("r", encoding="utf-8") as handle:
@@ -85,7 +75,7 @@ def _load_cases(path: Path) -> list[dict]:
             if not line:
                 continue
             item = json.loads(line)
-            if item.get("query") and item.get("relevant_ids"):
+            if item.get("query") and labels(item):
                 cases.append(item)
     return cases
 
@@ -114,17 +104,19 @@ async def _metrics(
     empty_expected_returned = 0
     per_query: list[dict] = []
     composer = InjectionComposer()
-
+    ranking = Ranking(top_k)
     for item in cases:
-        relevant = {str(value) for value in item.get("relevant_ids", [])}
+        relevant = labels(item)
+        if not relevant:
+            continue
         expects_none = relevant == {NONE_MARKER}
-        ctx = _session_context(
-            item.get("scope", ""), item.get("session_id", ""), str(item.get("bot_id", ""))
-        )
+        ctx = context_for(item)
         results, blocked = await engine.search_with_diagnostics(
             str(item["query"]), ctx, top_k
         )
+        results = results[:top_k]
         returned_ids = [result.memory.id for result in results]
+        ranking.add(relevant, returned_ids)
         ctx.message_text = str(item["query"])
         included_ids: list[str] = []
         injected_text = composer.compose(
@@ -196,7 +188,7 @@ async def _metrics(
             continue
         scored_queries += 1
         hits = [index for index, value in enumerate(returned_ids) if value in relevant]
-        recall = len(hits) / len(relevant)
+        recall = len(relevant.intersection(returned_ids)) / len(relevant)
         recall_values.append(recall)
         injected_hits = len(relevant.intersection(included_ids))
         injected_recall_values.append(injected_hits / len(relevant))
@@ -232,6 +224,7 @@ async def _metrics(
     stats = await store.stats()
     return {
         "queries_scored": scored_queries,
+        "candidate_scores": ranking.report(),
         "expected_empty": empty_expected,
         "expected_empty_returned": empty_expected_returned,
         f"recall@{top_k}": round(mean(recall_values), 4),
@@ -261,32 +254,37 @@ def _contains_text(text: str, phrase: str) -> bool:
 def _build_engine(store: MemoryStore, mode: str) -> RetrievalEngine:
     return RetrievalEngine(
         store,
-        VisibilityPolicy(enable_acl_rules=False),
+        VisibilityPolicy(),
         retrieval_mode=mode,
     )
 
 
 async def run_export(db_path: Path, out_path: Path, limit: int) -> None:
+    if out_path.resolve() == db_path.resolve():
+        raise ValueError("the label file cannot replace the database")
     store = _NoWriteStore(db_path, read_only=True)
     try:
         logs = await store.recent_injection_logs(limit=limit)
     finally:
         store.close()
-    seen: set[str] = set()
+    seen: set[tuple] = set()
     written = 0
     with out_path.open("w", encoding="utf-8") as handle:
         for entry in logs:
             query = (entry.get("query") or "").strip()
-            if not query or query in seen:
+            account = (entry.get("retrieval_info") or {}).get("account") or {}
+            identity = {k: entry.get(k) or "" for k in ("bot_id", "user_id", "session_id", "scope")}
+            identity.update({k: account.get(k) or "" for k in ("platform","persona_id","group_id")})
+            key = (*identity.values(),query)
+            if not query or key in seen:
                 continue
-            seen.add(query)
+            seen.add(key)
             handle.write(
                 json.dumps(
                     {
                         "id": entry.get("id", ""),
                         "query": query,
-                        "scope": entry.get("scope", ""),
-                        "session_id": entry.get("session_id", ""),
+                        **identity,
                         "selected_ids": entry.get("selected_memory_ids", []),
                         "relevant_ids": [],
                     },
@@ -304,8 +302,9 @@ async def run_evaluate(db_path: Path, cases_path: Path, top_k: int, mode: str) -
         print("no labeled cases found; every line needs a non-empty relevant_ids")
         return
     store = _NoWriteStore(db_path, read_only=True)
-    engine = _build_engine(store, mode)
     try:
+        store.initialize()
+        engine = _build_engine(store, mode)
         report = await _metrics(cases, engine, store, top_k)
     finally:
         store.close()
@@ -314,9 +313,8 @@ async def run_evaluate(db_path: Path, cases_path: Path, top_k: int, mode: str) -
     misses = [entry for entry in report["per_query"] if entry.get("recall", 1.0) == 0.0]
     if misses:
         print(f"\n{len(misses)} queries with zero recall:")
-        for entry in misses[:10]:
-            blocked = "; ".join(entry.get("top_blocked", []))
-            print(f"  - {entry['query'][:60]} | blocked: {blocked}")
+        for n,entry in enumerate(misses[:10],1):
+            print(f"  - miss {n}: {len(entry.get('top_blocked', []))} blocked reasons")
 
 
 async def run_synthetic(decoys: int, top_k: int) -> None:

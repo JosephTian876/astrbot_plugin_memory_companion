@@ -255,16 +255,18 @@ class PeoplePageApiTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify):
                 return (await api.person_weight_update()).payload
 
-        first = await save(address="新称呼", label="朋友", note="保留这条")
+        rejected = await save(address="不应跨平台")
+        self.assertFalse(rejected["success"])
+        first = await save(platform=PLATFORM, address="新称呼", label="朋友", note="保留这条")
         self.assertTrue(first["profile_updated"])
         self.assertEqual("新称呼", first["person"]["profile"]["relation_address"])
-        second = await save(label="同事")
+        second = await save(platform=PLATFORM, label="同事")
         self.assertTrue(second["profile_updated"])
         self.assertEqual("同事", second["person"]["profile"]["relation_label"])
         self.assertEqual("保留这条", second["person"]["profile"]["relation_note"])
-        self.assertFalse((await save(weight=50))["profile_updated"])
-        self.assertTrue((await save(address="", note=""))["profile_updated"])
-        self.assertFalse((await save(address="", note=""))["profile_updated"])
+        self.assertFalse((await save(platform=PLATFORM, weight=50))["profile_updated"])
+        self.assertTrue((await save(platform=PLATFORM, address="", note=""))["profile_updated"])
+        self.assertFalse((await save(platform=PLATFORM, address="", note=""))["profile_updated"])
 
         with patch("astrbot_plugin_memory_companion.core.store.utc_now", return_value="2099-01-01T00:00:00+00:00"):
             await self.store.upsert_identity(
@@ -279,7 +281,7 @@ class PeoplePageApiTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
-        detail = await self.store.person_panel_detail(user_id="u1", bot_id=BOT_A)
+        detail = await self.store.person_panel_detail(user_id="u1", bot_id=BOT_A, platform=PLATFORM)
         self.assertEqual("小王", detail["display_name"])
         self.assertIn("王同学", detail["aliases"])
         self.assertEqual("recent-session", detail["profile"]["last_session"])
@@ -300,12 +302,148 @@ class PeoplePageApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(scoped["profile_updated"])
         self.assertEqual("小王", scoped["person"]["display_name"])
         self.assertEqual("平台新称呼", scoped["person"]["profile"]["relation_address"])
-        self.assertEqual("平台备注", scoped["person"]["profile"]["relation_note"])
+        self.assertEqual("", scoped["person"]["profile"]["relation_note"])
+        self.assertEqual("平台备注", (await self.store.identity_profile(platform=PLATFORM, entity=person))["relation_note"])
         self.assertEqual("recent-session", scoped["person"]["profile"]["last_session"])
         scoped_detail = await self.store.person_panel_detail(user_id="u1", platform=PLATFORM)
         self.assertIn("王同学", scoped_detail["aliases"])
         combined = await self.store.person_panel_detail(user_id="u1")
-        self.assertEqual("", combined["profile"]["relation_address"])
+        self.assertIsNone(combined["selected_scope"])
+        self.assertEqual("旧称呼", combined["profile"]["relation_address"])
+
+    async def test_same_account_roles_reset_zero_and_stale_drafts(self) -> None:
+        api = PluginPageApi(SimpleNamespace(service=SimpleNamespace(store=self.store)))
+        account = {"user_id": "u1", "bot_id": BOT_A, "platform": PLATFORM}
+        for role in ("a", "b"):
+            item = _record("m-" + role, user_id="u1", content=f"{role} 记得。")
+            item.metadata["persona_id"] = role
+            await self.store.insert_memory(item)
+        await self.store.person_weight(**account)
+        both = await self.store.person_panel_detail(**account)
+        self.assertIsNone(both["selected_scope"])
+        key = next(t["key"] for t in both["targets"] if t["persona_id"] == "a")
+        scope = {**account, "scope_key": key}
+        detail = await self.store.person_panel_detail(**scope)
+        self.assertEqual(["m-a"], [m["id"] for m in detail["memories"]])
+
+        async def save(revision, **fields):
+            api._json = AsyncMock(return_value={**scope, "revision": revision, **fields})
+            with patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify):
+                return (await api.person_weight_update()).payload
+
+        zero = await save(detail["revision"], weight=0, address="只在甲")
+        self.assertTrue(zero["success"])
+        self.assertEqual((0, "user"), (zero["weight"]["weight"], zero["weight"]["source"]))
+        self.assertFalse((await save(detail["revision"], weight=60, address="迟到"))["success"])
+        again = await save(zero["revision"], label="同学")
+        self.assertEqual("只在甲", again["person"]["profile"]["relation_address"])
+        self.assertEqual(0, again["weight"]["weight"])
+        self.assertEqual("user", again["weight"]["source"])
+        for role in ("a", "b"):
+            params = {"platform": PLATFORM, "bot_id": BOT_A, "persona_id": role}
+            exact = await self.store.person_weight(user_id="u1", **params)
+            self.assertEqual(role == "a", exact["source"] == "user")
+            self.assertEqual(role == "a", exact["weight"] == 0)
+            for batch in (await self.store.person_weight_map(user_ids=["u1"], **params),
+                          await self.store.all_person_weights_map(**params)):
+                self.assertEqual(exact["weight"], batch["u1"])
+        reset = await save(again["revision"], weight=None)
+        self.assertGreater(reset["weight"]["weight"], 0)
+        self.assertEqual("auto", reset["weight"]["source"])
+        with patch.object(page_api_module.person_editor, "set_role_weight", side_effect=ValueError("rollback")):
+            self.assertFalse((await save(reset["revision"], weight=80, label="失败"))["success"])
+        restored = await self.store.person_panel_detail(**scope)
+        self.assertEqual("同学", restored["profile"]["relation_label"])
+        self.assertEqual(reset["revision"], restored["revision"])
+
+    async def test_person_memory_soften_archive_restore_and_version_conflict(self):
+        await self._seed()
+        api = PluginPageApi(SimpleNamespace(service=SimpleNamespace(store=self.store)))
+        account = {"user_id":"u1", "bot_id":BOT_A, "platform":PLATFORM}
+
+        async def change(detail, action, source):
+            payload = {**account, "scope_key": detail["selected_scope"]["key"], "action":action,
+                       "revision":detail["revision"], "version":source["version"], "memory_id":source["id"]}
+            api._json = AsyncMock(return_value=payload)
+            with patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify):
+                return (await api.person_unlink()).payload
+
+        original = await self.store.person_panel_detail(**account)
+        old = original["memories"][0]
+        self.assertTrue((await change(original,"soften",old))["success"])
+        soft = await self.store.person_panel_detail(**account)
+        self.assertEqual("short", soft["memories"][0]["durability"])
+        self.assertTrue((await change(soft, "undo", soft["undo"][0]))["success"])
+        current = await self.store.person_panel_detail(**account)
+        self.assertEqual(old["durability"],current["memories"][0]["durability"])
+        self.assertTrue((await change(current,"archive",current["memories"][0]))["success"])
+        archived = await self.store.person_panel_detail(**account)
+        self.assertEqual(0,archived["total"])
+        self.assertEqual([],archived["memories"])
+        self.assertFalse((await change(current,"archive",current["memories"][0]))["success"])
+        self.assertTrue((await change(archived,"undo",archived["undo"][0]))["success"])
+        restored = await self.store.person_panel_detail(**account)
+        self.assertEqual(1,restored["total"])
+        self.assertEqual(old["content"],restored["memories"][0]["content"])
+        self.assertEqual([],restored["undo"])
+
+    async def test_erase_preview_snapshot_preserves_other_owners_and_pending_sources(self):
+        api = PluginPageApi(SimpleNamespace(service=SimpleNamespace(store=self.store)))
+        account = {"user_id": "u1", "bot_id": BOT_A, "platform": PLATFORM}
+        conn = self.store._conn
+        own = _record("own", user_id="u1", content="来自自己的原文")
+        own.metadata.update(persona_id="a", sources=["tl_sole", "tl_shared", "tl_busy"])
+        await self.store.insert_memory(own)
+        other = _record("other", user_id="u1", content="另一角色共享原文")
+        other.metadata.update(persona_id="b", sources=["tl_shared"])
+        await self.store.insert_memory(other)
+        await self.store.insert_memory(_record("bot-b", user_id="u1", bot_id=BOT_B, content="另一个账号"))
+        await self.store.person_weight(**account)
+        for key in ("tl_sole", "tl_shared", "tl_busy", "tl_unknown"):
+            conn.execute(
+                "INSERT INTO timeline(id,scope,subject_id,metadata,bot_id) VALUES(?,'private','u1',?,?)",
+                (key, '{}' if key == "tl_unknown" else '{"platform":"qq","persona_id":"a"}', BOT_A),
+            )
+        conn.execute("""INSERT INTO summary_batches(id,session_id,scope,state,created_at,updated_at)
+                        VALUES('busy','session','private','pending','','')""")
+        conn.execute("INSERT INTO summary_batch_events VALUES('tl_busy','busy')")
+        conn.commit()
+        detail = await self.store.person_panel_detail(**account)
+        key = next(t["key"] for t in detail["targets"] if t["persona_id"] == "a")
+        scope = {**account, "scope_key": key}
+
+        async def preview():
+            person = await self.store.person_panel_detail(**scope)
+            body = {"route": "/person/erase", "payload": {**scope, "revision": person["revision"]}}
+            api._json = AsyncMock(return_value=body)
+            with patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify):
+                res = (await api.ui_confirm_nonce()).payload
+            impact = res["impact"]
+            self.assertEqual(1, impact["timeline"])
+            self.assertEqual(2, impact["shared_sources"])
+            self.assertEqual(1, impact["uncertain"])
+            self.assertTrue(impact["keep_profile"])
+            return {**scope, "confirm": res["confirm"], "impact_version": impact["version"]}
+
+        payload = await preview()
+        original = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        self.assertEqual(3, original)
+        conn.execute("UPDATE memories SET content='新内容' WHERE id='own'")
+        conn.commit()
+        with self.assertRaises(ValueError):
+            await self.store.erase_person_data(**scope, impact_version=payload["impact_version"])
+        self.assertEqual(3, conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+        payload = await preview()
+        with patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify):
+            switched = {**payload, "scope_key": "wrong"}
+            self.assertIsNotNone(api._require_confirmation("/person/erase", switched))
+            self.assertIsNone(api._require_confirmation("/person/erase", payload))
+            self.assertIsNotNone(api._require_confirmation("/person/erase", payload))
+            api._json = AsyncMock(return_value=payload)
+            res = (await api.person_erase()).payload
+            self.assertTrue(res["success"])
+        self.assertEqual({"tl_shared","tl_busy","tl_unknown"}, {r[0] for r in conn.execute("SELECT id FROM timeline")})
+        self.assertEqual({"other","bot-b"}, {r[0] for r in conn.execute("SELECT id FROM memories")})
 
     async def test_ui_preferences_defaults_to_people_panel(self) -> None:
         for value, expected in (("人物", "people"), ("控制台", "legacy"), ("三维终端", "modern")):
@@ -508,7 +646,9 @@ class PeoplePanelAssetsTests(unittest.TestCase):
         self.assertIn('const API = "/api/plug/astrbot_plugin_memory_companion/page";', script)
         self.assertIn('"people"', script)
         self.assertIn('"person/weight"', script)
-        self.assertIn("让她忘掉这条", script)
+        for label in ("少提起", "暂时归档", "解除关联", "预览擦除范围"):
+            self.assertIn(label, script)
+        self.assertNotIn("不再主动想起", script)
         # 跨 bot / 平台的人点开详情时不能只带主行的过滤条件。
         self.assertIn("spansRows", script)
 

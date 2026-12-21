@@ -329,7 +329,13 @@ test("confirm dialogs on all 5 G9 buttons + 6 newly protected destructive button
     );
     const idx = APP_JS.indexOf(`$("${selector}", node)`);
     assert.ok(idx > 0, `应直接绑定 ${selector}`);
-    const block = APP_JS.slice(idx, idx + 760);
+    const block = selector === "#portableImportBtn"
+      ? APP_JS.slice(idx, APP_JS.indexOf('bind("#lmPreviewBtn"', idx))
+      : APP_JS.slice(idx, idx + 760);
+    if (selector === "#portableImportBtn") {
+      assert.ok(block.indexOf("apiGet(") < block.indexOf("showInlineConfirmation("));
+      assert.match(block, /digest: preview\.digest/);
+    }
     assert.match(block, /showInlineConfirmation\(/);
     assert.match(block, /if\s*\(!confirmed\)\s*return;/);
   }

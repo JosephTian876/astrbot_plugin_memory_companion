@@ -688,6 +688,29 @@ button.kpi.is-link:hover { border-color: var(--border-strong); }
 }
 
 .pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.botlife-dates {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.botlife-date-pills {
+  position: relative;
+  max-height: min(36vh, 18rem);
+  overflow-y: auto;
+  align-content: flex-start;
+  padding: 3px;
+  margin: -3px;
+}
+.botlife-dates .pill { min-height: 30px; font-variant-numeric: tabular-nums; }
+.botlife-dates .pill:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 1px; }
+.botlife-dates .botlife-dates-toggle {
+  justify-self: start;
+  border-style: dashed;
+  color: var(--accent-2);
+}
+@media (pointer: coarse), (max-width: 720px) {
+  .botlife-dates .pill { min-height: 44px; }
+}
 
 /* ---------- 按钮 ---------- */
 .btn {
@@ -986,13 +1009,30 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
 
 .switch {
   display: inline-flex;
+  position: relative;
   align-items: center;
   gap: 8px;
   cursor: pointer;
   font-size: 12.5px;
   color: var(--text-2);
 }
-.switch input { display: none; }
+/* Keep a native checkbox over the track so keyboard and search focus are real. */
+.switch input[type="checkbox"] {
+  position: absolute;
+  inset-inline-start: 0;
+  z-index: 1;
+  inline-size: 32px;
+  block-size: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 3px;
+}
+.switch:has(input:disabled) { cursor: not-allowed; }
+.switch:has(input:disabled) .switch-track { opacity: .65; }
 .switch-track {
   width: 32px; height: 18px;
   border-radius: var(--mc-radius-pill);
@@ -3115,8 +3155,8 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
 
 .config-field {
   display: grid;
-  grid-template-columns: minmax(0, 210px) minmax(0, 1fr);
-  gap: 10px 16px;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 10px clamp(16px, 3vw, 40px);
   align-items: start;
   padding-bottom: 13px;
   border-bottom: 1px solid var(--border);
@@ -3124,9 +3164,52 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
 .config-field:last-child { border-bottom: 0; padding-bottom: 0; }
 @media (max-width: 860px) { .config-field { grid-template-columns: minmax(0, 1fr); } }
 
-.config-field .cf-label { font-size: 12.5px; font-weight: 520; }
-.config-field .cf-desc { font-size: 11px; color: var(--text-3); margin-top: 3px; line-height: 1.55; }
+.config-field .cf-label { font-size: 13px; font-weight: 580; }
+.config-field .cf-desc { font-size: 12px; color: var(--text-2); margin-top: 4px; line-height: 1.6; }
+.config-field .cf-desc.mono { color: var(--text-3); font-size: 11px; }
 .config-field .cf-input { min-width: 0; }
+.cf-input > :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--mc-radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  transition: border-color .16s var(--ease), box-shadow .16s var(--ease);
+}
+.cf-input > :is(input, select):disabled { color: var(--text-2); }
+.cf-input .switch { min-height: 32px; }
+@media (pointer: coarse), (max-width: 640px) {
+  .cf-input > :is(input, select) { font-size: 16px; min-height: 44px; }
+  .cf-input .switch { min-height: 44px; }
+  .config-field .cf-host { min-height: 44px; }
+}
+.config-field > div { min-width: 0; overflow-wrap: anywhere; }
+.config-field .cf-host {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  color: var(--accent-2);
+  font-size: 12px;
+  text-underline-offset: 3px;
+}
+.studio-card .is-search-hit,
+.prompt-editor.is-search-hit,
+.config-field :is(input, select, button, a):focus-visible,
+.config-field.is-search-hit :is(input:not([type="checkbox"]), select, button, a):focus,
+.config-field.is-search-hit input:focus + .switch-track,
+.perf-param.is-search-hit :is(input:not([type="checkbox"]), select):focus,
+.perf-param.is-search-hit input:focus + .switch-track {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 3px;
+}
 
 /* ============================================================
    视图：导入 / 维护
@@ -5915,6 +5998,73 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
     box-shadow: 0 0 0 1.5px var(--accent);
   }
 }
+:root[data-motion="off"] .config-field.is-search-hit {
+  animation: none;
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+.config-miss-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--mc-radius-sm);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.config-miss-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.config-miss-copy strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.config-miss-copy span {
+  color: var(--text-2);
+}
+.config-miss-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cfg-num-slider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.cfg-num-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cfg-range {
+  flex: 1 1 96px;
+  min-width: 72px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.cfg-num-slider-row input[type="number"] {
+  width: 92px;
+  flex: 0 0 auto;
+}
+.cfg-range-bounds {
+  font-size: 11px;
+  color: var(--text-3);
+  text-align: right;
+}
 
 @media (max-width: 760px) {
   :root {
@@ -6978,38 +7128,6 @@ html:has(.cfg-search-overlay.is-open),
 body:has(.cfg-search-overlay.is-open),
 html:has(.health-clinic-modal-overlay.is-open),
 body:has(.health-clinic-modal-overlay.is-open),
-html:has(.mc-bi-overlay.is-open),
-body:has(.mc-bi-overlay.is-open),
-html:has(dialog[open]),
-body:has(dialog[open]) {
-  overflow: hidden;
-  overscroll-behavior: none;
-}
-
-@media (hover: none), (pointer: coarse) {
-  .cfg-search-input {
-    font-size: max(16px, 1rem);
-  }
-  .cfg-search-foot {
-    display: none;
-  }
-  .cfg-search-esc,
-  .cfg-search-clear {
-    min-width: 36px;
-    min-height: 36px;
-  }
-  .cfg-search-item {
-    min-height: 44px;
-    padding-top: 10px;
-    padding-bottom: 10px;
-  }
-}
-
-/* Modal scroll-lock */
-html:has(.cfg-search-overlay.is-open),
-body:has(.cfg-search-overlay.is-open),
-html:has(.health-clinic-modal-overlay.is-open),
-body:has(.health-clinic-modal-overlay.is-open),
 html:has(.acl-modal-overlay),
 body:has(.acl-modal-overlay),
 html:has(.mc-bi-overlay.is-open),
@@ -7030,6 +7148,25 @@ body:has(.mc-bi-overlay.is-open) .content {
   overflow: hidden;
   scrollbar-gutter: stable;
   overscroll-behavior: none;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .cfg-search-input {
+    font-size: max(16px, 1rem);
+  }
+  .cfg-search-foot {
+    display: none;
+  }
+  .cfg-search-esc,
+  .cfg-search-clear {
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .cfg-search-item {
+    min-height: 44px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
 }
 
 /* ---------- 7. 全站弹窗 / 抽屉 / 折叠框双向丝滑过渡 ---------- */
@@ -8061,6 +8198,24 @@ body:has(.mc-bi-overlay.is-open) .content {
 
 .backup-over-quota-note b {
   color: var(--warn);
+  font-weight: 600;
+}
+
+.backup-dynamic-quota-note {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: var(--mc-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.backup-dynamic-quota-note b {
+  color: var(--accent-2);
   font-weight: 600;
 }
 
@@ -12079,3 +12234,17 @@ html[data-density="compact"] .kpi {
     transition: none;
   }
 }
+
+.log-sources { margin-block: 6px; font-size: 12px; }
+.log-sources summary { color: var(--accent-2); cursor: pointer; padding: 6px 0; }
+.log-sources ol {
+  padding: 4px 10px;
+  list-style: none;
+  max-height: min(42dvh, 19rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--mc-radius-sm);
+}
+.log-sources li { padding: 5px 0; line-height: 1.5; color: var(--text-2); }
+.log-sources li + li { border-top: 1px solid var(--border); }

@@ -152,7 +152,7 @@
     all: "crisp",
     focus: "focus",
   });
-  const ATLAS_ASSET_VERSION = "2.6.16-atlas16";
+  const ATLAS_ASSET_VERSION = "2.6.16-atlas17";
   const ATLAS_3D_MODULE_FILES = Object.freeze([
     "./atlas-3d.js",
     "./atlas-3d-shaders.js",
@@ -12370,7 +12370,10 @@
         populateDefaultsForm(st.savedDefaultsActive ? st.savedDefaults : snapshotLiveDefaults());
         openAtlasModal(els.defaultsModal);
         const rawKey = String(settingKey || "").trim().replace(/^atlas_defaults\./, "");
-        const controlId = ATLAS_DEFAULT_CONTROL_IDS[rawKey] || (rawKey && rawKey.startsWith("atlasDef") ? rawKey : "");
+        const controlId = Object.prototype.hasOwnProperty.call(ATLAS_DEFAULT_CONTROL_IDS, rawKey)
+          ? ATLAS_DEFAULT_CONTROL_IDS[rawKey]
+          : Object.values(ATLAS_DEFAULT_CONTROL_IDS).includes(rawKey) ? rawKey : "";
+        if (rawKey && !controlId) host.toast?.("找不到该星图设置，请检查路径。", "error");
         if (controlId && els.defaultsModal) {
           const highlight = () => {
             if (st.disposed || !els.defaultsModal || els.defaultsModal.hidden) return;
@@ -12379,7 +12382,7 @@
             const fieldWrap = ctrl.closest ? ctrl.closest(".atlas-defaults-field, .atlas-check") : null;
             const targetEl = fieldWrap || ctrl;
             if (typeof targetEl.scrollIntoView === "function") {
-              try { targetEl.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) { targetEl.scrollIntoView(); }
+              try { targetEl.scrollIntoView({ behavior: "instant", block: "center" }); } catch (_) { targetEl.scrollIntoView(); }
             }
             els.defaultsModal.querySelectorAll(".is-search-hit").forEach((el) => el.classList.remove("is-search-hit"));
             targetEl.classList.add("is-search-hit");

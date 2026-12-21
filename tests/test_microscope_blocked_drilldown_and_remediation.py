@@ -501,7 +501,7 @@ class MicroscopeBlockedDrilldownAndRemediationTests(unittest.IsolatedAsyncioTest
         self.assertEqual(pinned.metadata.get("memory_tier"), "important")
 
         # Allow direct mention clears restricted sensitivity & avoid_unless_asked & upgrades sayability
-        st_mention, _ = await self._post(
+        st_mention, changed = await self._post(
             "/memory/remediate",
             self.api.memory_remediate,
             {"id": "mem_restricted_01", "action": "allow_direct_mention"},
@@ -512,6 +512,17 @@ class MicroscopeBlockedDrilldownAndRemediationTests(unittest.IsolatedAsyncioTest
         self.assertEqual(relaxed.sensitivity, "private")
         self.assertEqual(relaxed.visibility, "private_pair")
         self.assertEqual(relaxed.metadata.get("mention_policy"), "direct")
+        handle = changed["previous_state"]
+        self.assertIn("change_id",handle)
+        self.assertNotIn("metadata",handle)
+        await self.service.store.update_memory_payload("mem_restricted_01",salience=0.41)
+        stale,_=await self._post("/memory/remediate",self.api.memory_remediate,
+                                 {"id":"mem_restricted_01","action":"revert","previous_state":handle})
+        self.assertEqual(stale,409)
+        forged,_=await self._post("/memory/remediate",self.api.memory_remediate,
+                                  {"id":"mem_restricted_01","action":"revert","previous_state":{"visibility":"shareable"}})
+        self.assertEqual(forged,409)
+        self.assertEqual(0.41,(await self.service.store.get_memory("mem_restricted_01")).salience)
 
     async def test_remediate_csrf_guard_and_validation_contracts(self) -> None:
         self.assertIn("/search/blocked-items", UI_READ_ENDPOINTS)

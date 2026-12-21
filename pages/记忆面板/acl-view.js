@@ -221,13 +221,26 @@
     };
   }
 
-  function indexEffectivePairs(effectivePairs) {
+  function indexEffectivePairs(effectivePairs, defaults) {
     const map = {};
     (Array.isArray(effectivePairs) ? effectivePairs : []).forEach((item) => {
       const k = winKey(item.owner_scope, item.owner_id) + ">" + winKey(item.reader_scope, item.reader_id);
       map[k] = item;
     });
-    return map;
+    if (!defaults?.classes || !defaults?.verdicts) return map;
+    // Use the server's evaluated policy classes for visible cells. Explicit
+    // rules always take precedence and no permissions are inferred here.
+    return new Proxy(map, {
+      get(rows, key) {
+        if (typeof key !== "string" || Object.hasOwn(rows, key)) return rows[key];
+        const split = key.indexOf(">");
+        if (split < 0) return undefined;
+        const owner = key.slice(0, split), reader = key.slice(split + 1);
+        const route = defaults.verdicts[defaults.classes[owner] + ">" + defaults.classes[reader]];
+        if (!route) return undefined;
+        return { ...route, owner_id: parseWinKey(owner).id, reader_id: parseWinKey(reader).id };
+      }
+    });
   }
 
   function indexRules(rules) {
@@ -838,6 +851,7 @@
     matrixOnlyRuled: false,
     matrixQuery: "",
     matrixPage: 0,
+    matrixReaderPage: null,
     checkerReader: "",
     checkerOwner: "",
     checkerResult: null,
@@ -845,8 +859,6 @@
   };
 
   const windowSearchIndexCache = typeof WeakMap === "function" ? new WeakMap() : null;
-  let lastWindowSearchCacheSig = "";
-  let lastWindowSearchCacheIdx = null;
 
   function setMode(mode) {
     uiState.mode = mode === "matrix" ? "matrix" : "window";
@@ -858,26 +870,20 @@
     if (windowSearchIndexCache && windowSearchIndexCache.has(windows)) {
       return windowSearchIndexCache.get(windows);
     }
-    const firstId = windows[0] ? compact(windows[0].id) : "";
-    const lastId = windows[windows.length - 1] ? compact(windows[windows.length - 1].id) : "";
-    const sig = windows.length + "|" + firstId + "|" + lastId;
-    if (sig === lastWindowSearchCacheSig && lastWindowSearchCacheIdx) {
-      return lastWindowSearchCacheIdx;
-    }
     const idx = engine.prepare(windows, {
       getTitle: (w) => windowDisplayName(w),
       getDesc: (w) => windowCategoryMeta(w).label + " " + compact(w.target_name),
       getKey: (w) => compact(w.id),
     });
     if (windowSearchIndexCache) windowSearchIndexCache.set(windows, idx);
-    lastWindowSearchCacheSig = sig;
-    lastWindowSearchCacheIdx = idx;
     return idx;
   }
 
   function filterWindowsByQuery(windows, query) {
     const q = compact(query).toLowerCase();
     if (!q) return windows;
+    const exact = windows.filter((w) => compact(w.id).toLowerCase() === q || winKey(w.scope, w.id).toLowerCase() === q);
+    if (exact.length) return exact;
     const engine = typeof window !== "undefined" ? window.MemorySearchEngine : null;
     if (engine && typeof engine.prepare === "function" && typeof engine.search === "function") {
       try {
@@ -1036,7 +1042,12 @@
   }
 
   function renderStrategyDeck(model, host) {
-    const p = computeStrategyPostures(model);
+    const summary = model.data.diagnostics?.strategy;
+    const groups = (ids) => ids.map((id) => model.part.byKey[winKey("group", id)]).filter(Boolean);
+    const p = summary ? {
+      ...summary, isolatedGroups: groups(summary.isolatedGroups),
+      blockedG2PGroups: groups(summary.blockedG2PGroups), allowedP2GGroups: groups(summary.allowedP2GGroups),
+    } : computeStrategyPostures(model);
     const badgeFn = host.badge;
     if (p.groupCount === 0 && p.privateCount === 0) return "";
 
@@ -1719,7 +1730,7 @@
     const emptyFn = host.emptyState;
     const selKey = selected ? winKey(selected.scope, selected.id) : "";
 
-    let candidates = uiState.matrixIncludeSystem ? part.allWindows.slice() : part.realWindows.slice();
+    let candidates = uiState.matrixIncludeSystem ? part.allWindows : part.realWindows;
     if (uiState.matrixOnlyRuled) {
       candidates = candidates.filter((w) => {
         const k = winKey(w.scope, w.id);
@@ -1733,15 +1744,17 @@
     if (uiState.matrixPage < 0) uiState.matrixPage = 0;
     const pageStart = uiState.matrixPage * MATRIX_PAGE_SIZE;
     const shown = candidates.slice(pageStart, pageStart + MATRIX_PAGE_SIZE);
+    const readerPage = Math.max(0, Math.min(totalPages - 1, uiState.matrixReaderPage ?? uiState.matrixPage));
+    const readers = candidates.slice(readerPage * MATRIX_PAGE_SIZE, (readerPage + 1) * MATRIX_PAGE_SIZE);
 
     let matrixHtml = "";
     if (!shown.length) {
       matrixHtml = emptyFn("当前筛选下没有可展示的窗口", "尝试关闭“仅看有规则”或清空搜索词。");
     } else {
-      const colsStyle = "--mx-cols:" + shown.length;
+      const colsStyle = "--mx-cols:" + readers.length;
       const headRow =
         '<div class="acl-mx-corner"><span>记忆来源 ↓</span><span>＼ 读取方 →</span></div>' +
-        shown
+        readers
           .map((win, c) => {
             const name = windowDisplayName(win);
             const meta = windowCategoryMeta(win);
@@ -1768,9 +1781,9 @@
               "<em>" + escHtml(host.fmtInt(owner.memory_count)) + "</em>" +
             "</button>";
 
-          const cells = shown
+          const cells = readers
             .map((reader, c) => {
-              if (r === c) {
+              if (ok === winKey(reader.scope, reader.id)) {
                 return '<div class="acl-mx-cell" data-eff="self">自身</div>';
               }
               const rk = winKey(reader.scope, reader.id);
@@ -1798,16 +1811,23 @@
         .join("");
 
       matrixHtml =
-        '<div class="acl-mx-ribbon" id="aclMxRibbon">悬停任意格子可实时查看生效原因；点击格子可弹出安全操作菜单（不会误触连点）。</div>' +
+        '<div class="acl-mx-ribbon" id="aclMxRibbon">指向格子查看规则，点按可检查或调整该方向。</div>' +
         '<div class="acl-mx-scroll"><div class="acl-mx" id="aclMxGrid" style="' + colsStyle + '">' + headRow + bodyRows + "</div></div>";
     }
 
     const pager =
       totalPages > 1
-        ? '<div class="pill-row" style="align-items:center;margin-left:auto">' +
+        ? '<div class="pill-row acl-pager"><span>来源</span>' +
             '<button class="pill" type="button" data-mx-page="' + (uiState.matrixPage - 1) + '"' + (uiState.matrixPage <= 0 ? " disabled" : "") + ">‹ 上一页</button>" +
-            '<span style="font-size:11.5px;color:var(--text-3)">第 ' + (uiState.matrixPage + 1) + " / " + totalPages + " 页（共 " + candidates.length + " 个窗口）</span>" +
+            '<span class="acl-page-full">第 ' + (uiState.matrixPage + 1) + " / " + totalPages + " 页（共 " + candidates.length + " 个窗口）</span>" +
+            '<span class="acl-page-small">' + (uiState.matrixPage + 1) + " / " + totalPages + "</span>" +
             '<button class="pill" type="button" data-mx-page="' + (uiState.matrixPage + 1) + '"' + (uiState.matrixPage >= totalPages - 1 ? " disabled" : "") + ">下一页 ›</button>" +
+          '</div><div class="pill-row acl-pager"><span>读取方</span>' +
+            '<button class="pill" type="button" data-mx-reader="' + (readerPage-1) + '"' + (readerPage===0 ? " disabled" : "") + '>‹ 上一页</button>' +
+            '<span class="acl-page-full">第 ' + (readerPage+1) + ' / ' + totalPages + ' 页</span>' +
+            '<span class="acl-page-small">' + (readerPage+1) + ' / ' + totalPages + '</span>' +
+            '<button class="pill" type="button" data-mx-reader="' + (readerPage+1) + '"' + (readerPage>=totalPages-1 ? " disabled" : "") + '>下一页 ›</button>' +
+            (uiState.matrixReaderPage == null ? "" : '<button type="button" class="pill" data-mx-reader="follow">跟随来源</button>') +
           "</div>"
         : '<span style="font-size:11.5px;color:var(--text-3);margin-left:auto">展示全部 ' + shown.length + " 个匹配窗口</span>";
 
@@ -1831,7 +1851,7 @@
 
     const matrixCard = cardFn(
       "全局生效矩阵",
-      "每一格直接呈现「实际生效结果」——再也不用猜灰色空格到底通不通",
+      "行代表记忆来源，列代表读取方。两侧可以独立翻页。",
       '<div class="acl-toolbar">' +
         '<div class="pill-row">' +
           '<button class="pill' + (!uiState.matrixIncludeSystem ? " is-active" : "") + '" type="button" data-mx-filter="real">仅真实聊天 (' + part.realWindows.length + ")</button>" +
@@ -1839,7 +1859,7 @@
           '<button class="pill' + (uiState.matrixOnlyRuled ? " is-active" : "") + '" type="button" data-mx-filter="ruled">仅看有规则</button>' +
         "</div>" +
         '<input id="aclMxSearch" class="acl-search-input" type="search" placeholder="筛选矩阵窗口名或 ID" value="' + escHtml(uiState.matrixQuery) + '" />' +
-        '<div id="aclMxPagerWrap" style="margin-left:auto;display:flex;align-items:center">' + pager + "</div>" +
+        '<div id="aclMxPagerWrap">' + pager + "</div>" +
       "</div>" +
       '<div id="aclMxContentWrap">' + matrixHtml + "</div>" +
       legend
@@ -1879,7 +1899,7 @@
 
   function buildModel(data) {
     const part = partitionWindows(data.windows, data.rules);
-    const effMap = indexEffectivePairs(data.effective_pairs);
+    const effMap = indexEffectivePairs(data.effective_pairs, data.diagnostics?.route_defaults);
     const ruleMap = indexRules(data.rules);
     const policyMap = indexPolicies(data.policies);
 
@@ -1923,7 +1943,7 @@
           "fact"
         ) +
         host.kpi(
-          "跨窗口实际互通",
+          "可读取的窗口方向",
           host.fmtInt(stats.effective_allowed_pairs || 0) + " / " + host.fmtInt(stats.total_directed_pairs || 0),
           "显式 " + host.fmtInt(stats.explicit_allow_pairs || 0) + " · 默认 " + host.fmtInt(stats.implicit_allow_pairs || 0),
           "group"
@@ -1952,7 +1972,7 @@
             (uiState.mode === "matrix" ? "true" : "false") + '" data-acl-mode="matrix">' +
             "全局矩阵 · 自检器</button>" +
         "</div>" +
-        '<span class="acl-metaphor-tip">💡 把每个聊天想成一间带记事本的房间：这里决定在 A 聊天时，她能不能翻看 B 的记事本。</span>' +
+        '<span class="acl-metaphor-tip">窗口规则决定可读取的方向。群聊中还会核对发言人、角色、敏感程度和有效期。</span>' +
       "</div>";
 
     const bodyHtml = uiState.mode === "matrix" ? renderMatrixView(model, host) : renderWindowView(model, host);
@@ -2661,7 +2681,16 @@
       });
     };
     bindImeSearch($("#aclPickerSearch", node), () => uiState.query, (v) => { uiState.query = v; }, patchPickerListInPlace);
-    bindImeSearch($("#aclMxSearch", node), () => uiState.matrixQuery, (v) => { uiState.matrixQuery = v; uiState.matrixPage = 0; }, () => {
+    const bindReaderPager = (root) => {
+      $$("[data-mx-reader]", root).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          uiState.matrixReaderPage = btn.dataset.mxReader === "follow" ? null : Number(btn.dataset.mxReader);
+          host.rerenderLocal(data);
+        });
+      });
+    };
+    bindReaderPager(node);
+    bindImeSearch($("#aclMxSearch", node), () => uiState.matrixQuery, (v) => { uiState.matrixQuery = v; uiState.matrixPage = 0; uiState.matrixReaderPage = null; }, () => {
       const contentWrap = $("#aclMxContentWrap", node);
       const pagerWrap = $("#aclMxPagerWrap", node);
       if (!contentWrap || !pagerWrap) {
@@ -2671,6 +2700,7 @@
       const { matrixHtml, pager } = buildMatrixTableAndPager(model, host);
       contentWrap.innerHTML = matrixHtml;
       pagerWrap.innerHTML = pager;
+      bindReaderPager(pagerWrap);
       $$("[data-mx-page]", pagerWrap).forEach((btn) => {
         btn.addEventListener("click", () => {
           uiState.matrixPage = Math.max(0, Number(btn.dataset.mxPage) || 0);
@@ -2838,6 +2868,7 @@
         else if (f === "all") uiState.matrixIncludeSystem = true;
         else if (f === "ruled") uiState.matrixOnlyRuled = !uiState.matrixOnlyRuled;
         uiState.matrixPage = 0;
+        uiState.matrixReaderPage = null;
         host.rerenderLocal(data);
       });
     });

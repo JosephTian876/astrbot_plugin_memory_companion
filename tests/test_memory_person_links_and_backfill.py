@@ -537,9 +537,13 @@ class MemoryPersonLinksAndBackfillTests(unittest.IsolatedAsyncioTestCase):
 
         # 1) 单条解绑 API（POST /person/unlink）：仅解绑 user_a，user_b 与群聊摘要本体完好无损。
         api = PluginPageApi(SimpleNamespace(service=SimpleNamespace(store=self.store)))
-        fake_req = SimpleNamespace(
-            get_json=AsyncMock(return_value={"user_id": "user_a", "memory_id": "mem-shared-ab", "bot_id": BOT_A})
-        )
+        detail = await self.store.person_panel_detail(user_id="user_a", bot_id=BOT_A)
+        key = next(t["key"] for t in detail["targets"] if t["scope"] == "group")
+        scope = dict(user_id="user_a", bot_id=BOT_A, platform=PLATFORM, scope_key=key)
+        selected = await self.store.person_panel_detail(**scope)
+        payload = {**scope, "action": "unlink", "memory_id": "mem-shared-ab",
+                   "revision":selected["revision"], "version":selected["memories"][0]["version"]}
+        fake_req = SimpleNamespace(get_json=AsyncMock(return_value=payload))
         with patch.object(page_api_module, "request", fake_req), patch.object(
             page_api_module, "jsonify", side_effect=_fake_jsonify
         ):
@@ -553,6 +557,15 @@ class MemoryPersonLinksAndBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["priv-a"], [m["id"] for m in detail_a["memories"]])
         self.assertEqual(["mem-shared-ab"], [m["id"] for m in detail_b["memories"]])
 
+        from astrbot_plugin_memory_companion.core import person_memory
+        after = await self.store.person_panel_detail(**scope)
+        self.assertEqual("unlink", after["undo"][0]["action"])
+        person_memory.change(self.store, "user_a", PLATFORM, BOT_A, key, after["revision"],
+                             "mem-shared-ab", after["undo"][0]["version"], "undo")
+        restored = await self.store.person_panel_detail(**scope)
+        self.assertEqual(["mem-shared-ab"], [item["id"] for item in restored["memories"]])
+        person_memory.change(self.store, "user_a", PLATFORM, BOT_A, key, restored["revision"],
+                             "mem-shared-ab", restored["memories"][0]["version"], "unlink")
         # 即使强制重跑回溯，已屏蔽的 user_a 绝不会死灰复燃！
         await self.store.backfill_memory_person_links(force=True, refresh_weights=False)
         detail_a_after_bf = await self.store.person_panel_detail(user_id="user_a", bot_id=BOT_A)
@@ -1047,11 +1060,13 @@ const source = fs.readFileSync(process.argv[1], "utf8");
             display_name: "阿明",
             platform: "aiocqhttp",
             profile: {},
+            selected_scope:{platform:"aiocqhttp",bot_id:"bot-main",key:"scope-a"},
+            revision:"v1",
             weight: { weight: 32, band: "familiar", band_label: "熟人" },
             total: memories.length,
             direct_count: memories.filter((m) => !m.is_shared_group).length,
             group_count: memories.filter((m) => m.is_shared_group).length,
-            memories: memories.slice(),
+            memories: memories.map((m) => ({...m,version:"v1"})),
           },
         });
       }
@@ -1100,7 +1115,7 @@ const source = fs.readFileSync(process.argv[1], "utf8");
   nodes.personConfirm.close("confirm");
   await p1;
 
-  // 点击私聊断言的「让她忘掉这条」 -> 保持走 page/memory/update！
+  // 私聊「少提起」也必须携带范围与来源版本。
   const p2 = forgetButtons[0].dispatch("click");
   nodes.personConfirm.close("confirm");
   await p2;
@@ -1127,8 +1142,11 @@ const source = fs.readFileSync(process.argv[1], "utf8");
         self.assertEqual("page/person/unlink", out["posts"][0]["endpoint"])
         self.assertEqual("m_grp_fact", out["posts"][0]["body"]["memory_id"])
         self.assertEqual("u_ming", out["posts"][0]["body"]["user_id"])
-        self.assertEqual("page/memory/update", out["posts"][1]["endpoint"])
-        self.assertEqual("m_priv_assert", out["posts"][1]["body"]["id"])
+        self.assertEqual("unlink", out["posts"][0]["body"]["action"])
+        self.assertEqual("page/person/unlink", out["posts"][1]["endpoint"])
+        self.assertEqual("soften", out["posts"][1]["body"]["action"])
+        self.assertEqual("scope-a", out["posts"][1]["body"]["scope_key"])
+        self.assertEqual("m_priv_assert", out["posts"][1]["body"]["memory_id"])
 
 
 if __name__ == "__main__":

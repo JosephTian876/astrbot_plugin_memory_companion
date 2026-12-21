@@ -190,8 +190,8 @@ async def test_erase_removes_only_this_users_injection_logs(store):
     result = await store.erase_person_data(user_id="user", platform="qq")
 
     rows = store._conn.execute("SELECT user_id, session_id FROM injection_logs").fetchall()
-    assert [row["user_id"] for row in rows] == ["other"]
-    assert result["deleted"]["injection_logs"] == 2
+    assert {row["user_id"] for row in rows} == {"other", ""}
+    assert result["deleted"]["injection_logs"] == 1
 
 
 @pytest.mark.asyncio
@@ -259,15 +259,17 @@ def test_initialize_migrates_legacy_injection_logs_table(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_legacy_injection_log_without_owner_is_still_erased_by_session(store):
+async def test_legacy_injection_log_without_owner_requires_exact_private_session(store):
     store._conn.execute(
         "INSERT INTO injection_logs(id, session_id, scope, query, selected_memory_ids, "
         "blocked_reasons, injection_chars, created_at) "
-        "VALUES('inj_old','qq:GroupMessage:user','group','旧日志','[]','[]',1,'2026-01-01')"
+        "VALUES('inj_old','qq:GroupMessage:user','group','旧日志','[]','[]',1,'2026-01-01'),"
+        "('inj_private','qq:FriendMessage:user','private','本人私聊','[]','[]',1,'2026-01-01'),"
+        "('inj_similar','qq:FriendMessage:user2','private','别人私聊','[]','[]',1,'2026-01-01')"
     )
     store._conn.commit()
 
     result = await store.erase_person_data(user_id="user", platform="qq")
 
     assert result["deleted"]["injection_logs"] == 1
-    assert store._conn.execute("SELECT COUNT(*) FROM injection_logs").fetchone()[0] == 0
+    assert {row[0] for row in store._conn.execute("SELECT id FROM injection_logs")} == {"inj_old", "inj_similar"}

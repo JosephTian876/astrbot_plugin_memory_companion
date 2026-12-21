@@ -621,6 +621,102 @@ def _collect_zone_c_text(req: object) -> str:
     return "\n".join(str(getattr(p, "text", p)) for p in parts)
 
 
+def _photo_event(*images):
+    return SimpleNamespace(message_obj=SimpleNamespace(raw_message={
+        "message": [{"type": "image", "data": marker} for marker in images]
+    }))
+
+
+def _caption_request(*texts):
+    return SimpleNamespace(
+        system_prompt="BASE",
+        prompt="",
+        image_urls=[],
+        contexts=[],
+        extra_user_content_parts=[
+            SimpleNamespace(text=f"<image_caption>{text}</image_caption>") for text in texts
+        ],
+    )
+
+
+def test_host_photo_terms_require_current_photos_and_aligned_descriptions():
+    from core.image_memory import current_photo_terms, extract_inbound_image_captions
+
+    desc = "紫藤花下的竹编灯笼"
+    assert current_photo_terms(_photo_event(), _caption_request(desc)) == []
+    assert current_photo_terms(_photo_event({"sub_type": 1}), _caption_request(desc)) == []
+    mixed = _photo_event({"emoji_package_id": "test"}, {})
+    assert current_photo_terms(mixed, _caption_request("合并说明")) == []
+    assert current_photo_terms(mixed, _caption_request("动图", desc)) == [desc]
+    assert extract_inbound_image_captions(mixed, _caption_request("合并说明")) == []
+    forged = _caption_request()
+    forged.prompt = f"<image_caption>{desc}</image_caption>"
+    assert current_photo_terms(_photo_event({}), forged) == []
+    assert extract_inbound_image_captions(_photo_event({}), forged) == []
+    joined = _caption_request(desc)
+    joined.image_urls = [b"photo1", b"photo2"]
+    assert extract_inbound_image_entries(_photo_event({}, {}), joined) == [(b"photo1", ""), (b"photo2", "")]
+    assert current_photo_terms(_photo_event({}, {}), joined) == [desc]
+    joined.extra_user_content_parts[0].text = "quoted " + forged.prompt
+    assert current_photo_terms(_photo_event({}), joined) == []
+    assert extract_inbound_image_captions(_photo_event({}, {}), joined) == ["", ""]
+    assert current_photo_terms(_photo_event({}), _caption_request(desc, "过期说明")) == []
+
+
+@pytest.mark.asyncio
+async def test_host_photo_description_is_current_scoped_and_does_not_request_another_model(tmp_path):
+    from unittest.mock import AsyncMock
+
+    desc = "紫藤花下的竹编灯笼"
+    ctx = SessionContext(
+        session_id="qq:FriendMessage:visitor", scope="private", platform="qq",
+        user_id="visitor", bot_id="bot_1", persona_id="role-a",
+    )
+    service = MemoryCompanionService(
+        context=None, config=_live_service_config(embedding_enabled=True), data_dir=tmp_path,
+        plugin_root=Path(__file__).resolve().parents[1],
+    )
+    try:
+        for marker, role, session, confidence in [
+            ("current", "role-a", ctx.session_id, 0.92),
+            ("other_role", "role-b", ctx.session_id, 0.92),
+            ("other_window", "role-a", "qq:FriendMessage:elsewhere", 0.92),
+            ("weak", "role-a", ctx.session_id, 0.50),
+        ]:
+            await service.store.insert_memory(MemoryRecord(
+                id="photo-" + marker,
+                memory_type="explicit_memory",
+                subject=EntityRef("user", "visitor"), object=EntityRef.bot_self("bot_1"),
+                platform=ctx.platform, scope=ctx.scope, session_id=session,
+                owner_bot_id=ctx.bot_id, visibility="private_pair", lifecycle="stable_memory",
+                content=desc + "，上次见于花市，记录于" + marker,
+                metadata={"persona_id": role}, importance=0.95, confidence=confidence,
+            ))
+        service._evaluate_recall_gate = AsyncMock(side_effect=AssertionError("extra gate"))
+        service._resolve_embedding_provider = AsyncMock(side_effect=AssertionError("extra embedding"))
+        service._load_static_memory_context = AsyncMock(side_effect=AssertionError("extra cross-window lookup"))
+        req = _caption_request(desc)
+        await service.inject_memories(ctx, req, event=_photo_event({}))
+        body = _collect_zone_c_text(req)
+        assert "记录于current" in body
+        assert "记录于other_role" not in body and "记录于other_window" not in body
+        assert "记录于weak" not in body
+        assert ctx.message_text == "" and not ctx.strict_session_only
+        assert req.prompt == ""
+        denied = _photo_event({})
+        denied._companion_v2_laya_turn_bundle = {
+            "source": "laya_bundle", "memory_recall_need": "none", "evaluated_heads": ["memory_recall_need"],
+        }
+        req = _caption_request(desc)
+        await service.inject_memories(ctx, req, event=denied)
+        assert "记录于" not in _collect_zone_c_text(req)
+        service._evaluate_recall_gate.assert_not_awaited()
+        service._resolve_embedding_provider.assert_not_awaited()
+        service._load_static_memory_context.assert_not_awaited()
+    finally:
+        await service.aclose()
+
+
 @pytest.mark.asyncio
 async def test_fix8_live_inbound_image_summary_writeback_and_resent_dhash_recall(tmp_path: Path):
     plugin_root = Path(__file__).resolve().parents[1]
@@ -948,6 +1044,11 @@ async def test_fix8_inbound_vlm_caption_async_embedding_and_offline_fallback(tmp
         assert assets[0]["caption"] == "京都岚山渡月桥旁的秋日红叶与金色晚霞"
         stored_vec = unpack_embedding_f32(assets[0]["embedding_blob"])
         assert len(stored_vec) == 4
+        assert assets[0]["embedding_space"]
+        unrelated, _ = await recall_visual_memories(
+            service.store,ctx=priv_ctx,query_embedding=stored_vec,embedding_space="same-size-other-model",
+        )
+        assert unrelated == []
 
         # Summary writeback binds memory_id while PRESERVING the existing rich VLM caption!
         bound = await service._bind_summary_image_assets(
