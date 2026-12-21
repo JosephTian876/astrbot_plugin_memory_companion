@@ -637,6 +637,9 @@ class RetrievalEngine:
             "private_pair_not_current_private",
             "other_private_pair",
             "other_group_public",
+            "other_group_audience",
+            "cross_window_sensitive",
+            "group_private_memory_actor_not_current_sender",
             "other_bot_owner",
             "ambiguous_bot_owner",
             "not_visible",
@@ -776,7 +779,7 @@ class RetrievalEngine:
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
         # 默认 0.0 关闭，行为与历史版本完全一致；MMR 多样化仍然保留。
         if self.dedupe_content_ratio > 0:
-            results = self._dedupe_by_content(results, self.dedupe_content_ratio)
+            results = await self._dedupe_by_content_async(results, self.dedupe_content_ratio)
         results = await self._mmr_diversify_async(results, max(1, int(top_k or 1)))
         selected = results[: max(1, int(top_k or 1))]
         selected, mutable_blocked = self._collapse_mutable_fact_results(
@@ -1736,45 +1739,21 @@ class RetrievalEngine:
         tail = [item for item in ranked if id(item) not in selected_ids]
         return [*selected, *tail]
 
-    def _dedupe_by_content(self, ranked: list[SearchResult], ratio_threshold: float) -> list[SearchResult]:
-        """Collapse near-identical memory contents, keeping the highest-scoring one.
-
-        Compares normalized (whitespace-stripped) content with difflib ratio.
-        Enabled only when dedupe_content_ratio > 0 (default off, historical behavior).
-        """
+    async def _dedupe_by_content_async(
+        self, ranked: list[SearchResult], ratio_threshold: float,
+    ) -> list[SearchResult]:
         if len(ranked) < 2 or ratio_threshold <= 0:
             return ranked
-        import difflib
+        if len(ranked) < 32:
+            return self._dedupe_by_content(ranked, ratio_threshold)
+        return await asyncio.to_thread(self._dedupe_by_content, list(ranked), ratio_threshold)
 
-        def norm(text: str) -> str:
-            return re.sub(r"\s+", "", text or "")
+    def _dedupe_by_content(
+        self, ranked: list[SearchResult], ratio_threshold: float, *, max_fuzzy_candidates: int = 120,
+    ) -> list[SearchResult]:
+        from .content_dedupe import dedupe_by_content
 
-        kept: list[SearchResult] = []
-        for item in ranked:
-            content = norm(item.memory.content)
-            if not content:
-                kept.append(item)
-                continue
-            duplicate_of = None
-            for other in kept:
-                other_content = norm(other.memory.content)
-                if not other_content:
-                    continue
-                try:
-                    ratio = difflib.SequenceMatcher(None, content, other_content).ratio()
-                except Exception:
-                    ratio = 0.0
-                if ratio >= ratio_threshold:
-                    duplicate_of = other
-                    break
-            if duplicate_of is None:
-                kept.append(item)
-            elif (item.score or 0.0) > (duplicate_of.score or 0.0):
-                # 原地替换，别把这条更好的挪到队尾（R4）：去重之后再按顺序截
-                # top_k 时，被挪到末尾的高分项会被直接截掉。
-                kept[kept.index(duplicate_of)] = item
-            # else: drop this item (duplicate with lower/equal score)
-        return kept
+        return dedupe_by_content(ranked, ratio_threshold, max_fuzzy_candidates=max_fuzzy_candidates)
 
     def _strong_lexical_match(self, query: str, memory: MemoryRecord) -> bool:
         terms = self._terms(query)
@@ -2592,18 +2571,22 @@ class RetrievalEngine:
             bundle: dict[str, Any] | None = None
             try:
                 acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                disabled_scopes = acl_state.get("disabled_scopes") if isinstance(acl_state, dict) else set()
                 has_acl_allow = bool(
                     (acl_state.get("allow") if isinstance(acl_state, dict) else None)
                     or any(
                         isinstance(pol, dict)
-                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        and (pol.get("read_mode") == "blacklist" or pol.get("share_mode") == "blacklist")
                         for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
                     )
                 )
+                group_speaker_cross_recall = bool(
+                    ctx.scope == "group" and clean_text(ctx.user_id, 120)
+                    and not ctx.strict_session_only and "group" not in (disabled_scopes or set())
+                )
                 allow_cross_window = bool(
-                    has_acl_allow
-                    or self.policy.allow_group_public_in_private
-                    or self.policy.admin_read_all
+                    has_acl_allow or group_speaker_cross_recall
+                    or self.policy.allow_group_public_in_private or self.policy.admin_read_all
                 )
                 bundle_kwargs: dict[str, Any] = {
                     "materialize_limit": self.materialize_candidate_limit,
@@ -2685,18 +2668,22 @@ class RetrievalEngine:
                 )
             async def _load_fts_fallback() -> list[MemoryRecord]:
                 acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                disabled_scopes = acl_state.get("disabled_scopes") if isinstance(acl_state, dict) else set()
                 has_acl_allow = bool(
                     (acl_state.get("allow") if isinstance(acl_state, dict) else None)
                     or any(
                         isinstance(pol, dict)
-                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        and (pol.get("read_mode") == "blacklist" or pol.get("share_mode") == "blacklist")
                         for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
                     )
                 )
+                group_speaker_cross_recall = bool(
+                    ctx.scope == "group" and clean_text(ctx.user_id, 120)
+                    and not ctx.strict_session_only and "group" not in (disabled_scopes or set())
+                )
                 allow_cross = bool(
-                    has_acl_allow
-                    or self.policy.allow_group_public_in_private
-                    or self.policy.admin_read_all
+                    has_acl_allow or group_speaker_cross_recall
+                    or self.policy.allow_group_public_in_private or self.policy.admin_read_all
                 )
                 try:
                     return await self.store.list_fts_candidate_memories(
@@ -4645,23 +4632,6 @@ class RetrievalEngine:
             return "", "placeholder_memory"
         if self.proactive_message_score_penalty == 0 and clean_text(memory.memory_type, 120).lower() == "proactive_message":
             return "", "proactive_message_excluded"
-        if ctx.scope == "group" and not self.policy.admin_read_all:
-            # Search visibility can be broader than the current audience. This
-            # boundary precedes remote reranking, including graph-only results.
-            owner = self._memory_owner(memory)
-            reader = self._reader_window(ctx)
-            if owner and reader and owner != reader and memory.visibility in {"group_public", "private_pair"}:
-                allowed = (*owner, *reader) in acl_state.get("allow", set())
-                from .acl_explain import audience_block
-                audience_reason = audience_block(
-                    owner, reader, ctx.user_id,
-                    VisibilityPolicy.public_speakers(memory),
-                    allowed=allowed,
-                    sensitive=memory.sensitivity == "restricted" or
-                        (memory.metadata or {}).get("llm_sensitivity") in {"private","restricted"},
-                )
-                if audience_reason:
-                    return "",audience_reason
         is_core = memory.memory_type == "core_memory" or (memory.metadata or {}).get("core_memory") is True
         historical_superseded_candidate = (
             allow_historical_superseded
@@ -4692,14 +4662,34 @@ class RetrievalEngine:
         if visible:
             if acl_deny_reason:
                 return "", acl_deny_reason
+            if not self.policy.admin_read_all:
+                audience_reason = self._audience_block_reason(visibility_target, ctx, acl_state)
+                if audience_reason:
+                    return "", audience_reason
             return visibility_reason, ""
         if acl_deny_reason:
             return "", acl_deny_reason
+        if visibility_reason == "cross_window_sensitive":
+            return "", visibility_reason
         acl_reason = self._acl_visibility_reason(visibility_target, ctx, visibility_reason, acl_state)
         if acl_reason:
+            if not self.policy.admin_read_all:
+                audience_reason = self._audience_block_reason(visibility_target, ctx, acl_state)
+                if audience_reason:
+                    return "", audience_reason
             return acl_reason, ""
         privacy_reason = self._acl_privacy_guard_reason(visibility_target, ctx, visibility_reason, acl_state)
         return "", privacy_reason or visibility_reason
+
+    def _audience_block_reason(
+        self, memory: MemoryRecord, ctx: SessionContext, acl_state: dict[str, object],
+    ) -> str:
+        from .acl_explain import evaluate_retrieval_audience_block
+
+        return evaluate_retrieval_audience_block(
+            memory, ctx, acl_state, owner=self._memory_owner(memory),
+            reader=self._reader_window(ctx), enable_acl_rules=bool(self.policy.enable_acl_rules),
+        )
 
     @staticmethod
     def _profile_retrieval_decision(

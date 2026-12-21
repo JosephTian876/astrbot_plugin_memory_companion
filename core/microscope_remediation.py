@@ -37,6 +37,9 @@ _CONTEXT_PREFIXES = (
     "other_private_pair",
     "other_person",
     "other_group_public",
+    "other_group_audience",
+    "cross_window_sensitive",
+    "group_private_memory_actor_not_current_sender",
     "other_platform",
     "other_legacy_together_session",
     "strict_session",
@@ -79,6 +82,8 @@ _ACL_PREFIXES = (
     "other_private_pair",
     "other_person",
     "other_group_public",
+    "other_group_audience",
+    "group_private_memory_actor_not_current_sender",
 )
 
 _PROFILE_CODES = (

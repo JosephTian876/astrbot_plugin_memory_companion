@@ -12,13 +12,17 @@ directly without duplicating implicit-rule logic in frontend JavaScript.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .identity import canonical_user_id, identity_merge_enabled
 from .models import clean_text
 
 _VALID_SCOPES = frozenset({"private", "group"})
+_BOT_PLACEHOLDER_IDS = frozenset(
+    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+)
 
 
 def normalize_acl_mode(mode: Any, *, scope: str = "") -> str:
@@ -207,41 +211,251 @@ def _scope_zh(scope: str) -> str:
     return "群聊" if scope == "group" else "私聊"
 
 
-def audience_block(owner, reader, speaker: str, actors: set[str], *, allowed: bool, sensitive: bool = False) -> str:
-    """Window rules grant a route. These conditions govern this particular audience."""
-    if not owner or not reader or reader[0]!="group" or owner==reader:
+def _clean_human_actor_ids(
+    actors: Iterable[str] | None,
+    *,
+    bot_ids: Iterable[str] = (),
+    group_id: str = "",
+) -> set[str]:
+    excluded = {clean_text(bid, 160).casefold() for bid in bot_ids if clean_text(bid, 160)}
+    if group_id:
+        excluded.add(clean_text(group_id, 160).casefold())
+    cleaned: set[str] = set()
+    for raw in actors or ():
+        uid = clean_text(raw, 160)
+        folded = uid.casefold()
+        if not uid or folded in _BOT_PLACEHOLDER_IDS or folded in excluded:
+            continue
+        cleaned.add(uid)
+    return cleaned
+
+
+def _speaker_in_actors(speaker_id: str, human_actors: set[str]) -> bool:
+    if not speaker_id or not human_actors:
+        return False
+    if speaker_id in human_actors:
+        return True
+    if identity_merge_enabled():
+        canon_speaker = canonical_user_id(speaker_id)
+        if canon_speaker and any(canonical_user_id(uid) == canon_speaker for uid in human_actors):
+            return True
+    return False
+
+
+def audience_block(
+    owner: tuple[str, str] | None,
+    reader: tuple[str, str] | None,
+    speaker: str,
+    actors: Iterable[str],
+    *,
+    allowed: bool,
+    sensitive: bool = False,
+    bot_ids: Iterable[str] = (),
+) -> str:
+    """Enforce audience-level privacy when a memory crosses windows."""
+    if not owner or not reader or owner == reader:
         return ""
     if sensitive:
         return "cross_window_sensitive"
-    if owner[0]=="private" and allowed and owner[1]!=speaker:
+    if reader[0] != "group":
+        return ""
+    excluded_bots = {clean_text(b, 160) for b in bot_ids if clean_text(b, 160)}
+    excluded_folded = {b.casefold() for b in excluded_bots}
+    speaker_id = clean_text(speaker, 160)
+    if speaker_id.casefold() in _BOT_PLACEHOLDER_IDS or speaker_id.casefold() in excluded_folded:
+        speaker_id = ""
+    if owner[0] == "private" and allowed and owner[1] != speaker_id:
         return "group_private_memory_actor_not_current_sender"
-    if owner[0]=="group" and not allowed and (not speaker or actors!={speaker}):
-        return "other_group_audience"
+    if owner[0] == "group" and not allowed:
+        human_actors = _clean_human_actor_ids(
+            actors,
+            bot_ids=excluded_bots,
+            group_id=owner[1],
+        )
+        if not _speaker_in_actors(speaker_id, human_actors):
+            return "other_group_audience"
     return ""
 
 
+def evaluate_retrieval_audience_block(
+    memory: Any,
+    ctx: Any,
+    acl_state: dict[str, object],
+    *,
+    owner: tuple[str, str] | None,
+    reader: tuple[str, str] | None,
+    enable_acl_rules: bool,
+) -> str:
+    """Shared audience/sensitivity guard for RetrievalEngine cross-window checks."""
+    from .scope_envelope import extract_specific_bot_ids
+    from .visibility import VisibilityPolicy
+
+    if getattr(memory, "visibility", "") not in {"group_public", "private_pair"}:
+        return ""
+    if not owner or not reader or owner == reader:
+        return ""
+    if VisibilityPolicy.is_cross_window_sensitive(
+        memory,
+        strict_group_private=(memory.visibility == "group_public"),
+    ):
+        return "cross_window_sensitive"
+    if reader[0] != "group":
+        return ""
+    allow_pairs = acl_state.get("allow", set())
+    explicit_allowed = (
+        bool(enable_acl_rules)
+        and isinstance(allow_pairs, set)
+        and (*owner, *reader) in allow_pairs
+    )
+    bot_ids = set(extract_specific_bot_ids(memory))
+    ctx_bot = clean_text(getattr(ctx, "bot_id", ""), 120)
+    if ctx_bot:
+        bot_ids.add(ctx_bot)
+    participants = VisibilityPolicy.public_group_participants(memory)
+    speaker = clean_text(getattr(ctx, "user_id", ""), 160)
+    if (
+        owner[0] == "group"
+        and not explicit_allowed
+        and speaker
+        and VisibilityPolicy.speaker_participated_in_group_memory(memory, ctx)
+    ):
+        participants = set(participants) | {speaker}
+    return audience_block(
+        owner,
+        reader,
+        speaker,
+        participants,
+        allowed=explicit_allowed,
+        sensitive=False,
+        bot_ids=bot_ids,
+    )
+
+
 def evaluate_window_access(
-    owner_scope: str, owner_id: str, reader_scope: str, reader_id: str, ctx: AclEvaluationContext,
-    *, speaker_id: str | None = None, actor_id: str = "", restricted: bool = False,
+    owner_scope: str,
+    owner_id: str,
+    reader_scope: str,
+    reader_id: str,
+    ctx: AclEvaluationContext,
+    *,
+    speaker_id: str | None = None,
+    actor_id: str = "",
+    actors: Iterable[str] | None = None,
+    sensitive: bool = False,
+    restricted: bool = False,
+    bot_ids: Iterable[str] = (),
 ) -> WindowAccessVerdict:
     route = _evaluate_window_route(owner_scope, owner_id, reader_scope, reader_id, ctx)
-    if not route.effective_allowed or reader_scope!="group" or (reader_scope,reader_id)==(owner_scope,owner_id):
+    o_scope = route.owner_scope
+    o_id = route.owner_id
+    r_scope = route.reader_scope
+    r_id = route.reader_id
+    is_sensitive = bool(sensitive or restricted)
+
+    if (
+        (o_scope == r_scope and o_id == r_id)
+        or route.effective_state == "non_recallable"
+        or route.reason_code in {"reader_recall_disabled", "topology_disabled", "acl_denied"}
+    ):
         return route
-    explicit = route.reason_code=="acl_allowed"
-    condition = ("只有本人发言时才可使用其已授权的普通私聊资料。" if owner_scope=="private"
-                 else "未授权时仅限当前发言人自己的公开资料。跨群使用群聊摘要需明确授权。" if not explicit
-                 else "仍需核对机器人、角色、敏感等级和有效期。")
+
     if speaker_id is None:
-        return replace(route,conditional_note=condition,reason_zh=route.reason_zh+"。"+condition)
-    blocked = audience_block((owner_scope,owner_id),(reader_scope,reader_id),speaker_id,
-                             {actor_id} if actor_id else set(),allowed=explicit,sensitive=restricted)
+        return route
+
+    if is_sensitive:
+        condition = "敏感或受限内容不会跨窗口召回。"
+        step = AccessDecisionStep(
+            layer=5,
+            title_zh="第 5 层 · 当前发言人与敏感度护栏",
+            passed=False,
+            matched=True,
+            code="cross_window_sensitive",
+            detail_zh=condition,
+        )
+        return replace(
+            route,
+            effective_allowed=False,
+            effective_state="implicit_deny",
+            reason_code="cross_window_sensitive",
+            reason_zh=condition,
+            conditional_note=condition,
+            steps=(*route.steps, step),
+        )
+
+    actor_pool: Iterable[str] = actors if actors is not None else ((actor_id,) if actor_id else ())
+    excluded_bots = {clean_text(b, 160) for b in bot_ids if clean_text(b, 160)}
+    excluded_folded = {b.casefold() for b in excluded_bots}
+    clean_speaker = clean_text(speaker_id, 160)
+    if clean_speaker.casefold() in _BOT_PLACEHOLDER_IDS or clean_speaker.casefold() in excluded_folded:
+        clean_speaker = ""
+    human_actors = _clean_human_actor_ids(
+        actor_pool,
+        bot_ids=excluded_bots,
+        group_id=o_id if o_scope == "group" else "",
+    )
+
+    if (
+        o_scope == "group"
+        and r_scope == "group"
+        and not route.effective_allowed
+        and _speaker_in_actors(clean_speaker, human_actors)
+    ):
+        note = "当前发言人直接参与了原群的非敏感公开互动，可随人跨群召回（显式拒绝除外）。"
+        step = AccessDecisionStep(
+            layer=5,
+            title_zh="第 5 层 · 当前发言人与敏感度护栏",
+            passed=True,
+            matched=True,
+            code="same_person_other_group",
+            detail_zh=note,
+        )
+        return replace(
+            route,
+            effective_allowed=True,
+            effective_state="implicit_allow",
+            reason_code="same_person_other_group",
+            reason_zh="发言人本人参与的原群公开记忆跨群可见",
+            conditional_note=note,
+            steps=(*route.steps, step),
+        )
+
+    if not route.effective_allowed:
+        return route
+
+    explicit_allowed = route.reason_code == "acl_allowed"
+    blocked = audience_block(
+        (o_scope, o_id),
+        (r_scope, r_id),
+        clean_speaker,
+        human_actors,
+        allowed=explicit_allowed,
+        sensitive=is_sensitive,
+        bot_ids=excluded_bots,
+    )
     if not blocked:
         return route
-    if restricted:
-        condition="受限内容不能转述到其他窗口。"
-    step = AccessDecisionStep(5,"第 5 层 · 当前发言人与接收范围",False,True,blocked,condition)
-    return replace(route,effective_allowed=False,effective_state="implicit_deny",reason_code=blocked,
-                   reason_zh=condition,conditional_note=condition,steps=(*route.steps,step))
+
+    if blocked == "group_private_memory_actor_not_current_sender":
+        condition = "已授权的私聊记忆仅限私聊本人发言时作为候选，不会暴露给群内其他成员。"
+    else:
+        condition = "未显式授权跨群互通时，仅当前发言人本人参与过的公开群记忆可跨群召回，他人的原群记忆保持隔离。"
+    step = AccessDecisionStep(
+        layer=5,
+        title_zh="第 5 层 · 当前发言人与敏感度护栏",
+        passed=False,
+        matched=True,
+        code=blocked,
+        detail_zh=condition,
+    )
+    return replace(
+        route,
+        effective_allowed=False,
+        effective_state="implicit_deny",
+        reason_code=blocked,
+        reason_zh=condition,
+        conditional_note=condition,
+        steps=(*route.steps, step),
+    )
 
 
 def _evaluate_window_route(
