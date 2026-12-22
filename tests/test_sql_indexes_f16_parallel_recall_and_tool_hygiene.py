@@ -414,8 +414,10 @@ class SqlIndexesF16AndPragmaTests(unittest.IsolatedAsyncioTestCase):
                     "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='timeline' AND sql IS NOT NULL"
                 ).fetchall()
             ]
-            self.assertLessEqual(len(mem_explicit), 25)
+            # Include idx_memories_active_importance_updated for active corpus scans.
+            self.assertLessEqual(len(mem_explicit), 26)
             self.assertIn("idx_memories_event_end", mem_explicit)
+            self.assertIn("idx_memories_active_importance_updated", mem_explicit)
             # Also cover withdraw lookup, unsummarized retention and all-scope pagination.
             self.assertLessEqual(len(tl_explicit), 19)
             self.assertIn("idx_timeline_retention_prune", tl_explicit)

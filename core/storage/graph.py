@@ -1631,8 +1631,7 @@ class StoreGraphMixin:
             import time as _time
             now_ts = _time.time()
             cache_key = (
-                read_subgraph_cache_token(conn), env.owner_bot_id, env.persona_id, env.scope,
-                env.group_id, env.session_id, env.user_id, bool(env.strict_session_only),
+                read_subgraph_cache_token(conn), env.cache_key_tuple(), env.user_id,
                 bool(allow_group_public_in_private), node_cap, edge_cap, link_cap, thread_cap,
             )
             cached_sub = subgraph_cache_get(self, cache_key, now_ts)

@@ -47,6 +47,9 @@ from astrbot_plugin_memory_companion.core.storage.fts_hydration import (  # noqa
 from astrbot_plugin_memory_companion.core.storage.revision_ddl import (  # noqa: E402
     read_memories_content_revision_sync,
 )
+from astrbot_plugin_memory_companion.core.scope_envelope import (  # noqa: E402
+    ScopeEnvelope,
+)
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService  # noqa: E402
 from astrbot_plugin_memory_companion.core.source_query import (  # noqa: E402
     normalize_source_query_parameters,
@@ -811,6 +814,78 @@ class LosslessVectorAccelAndSourcesCursorTests(unittest.IsolatedAsyncioTestCase)
         for mid in ref:
             self.assertEqual(ref[mid].score, got[mid].score)
             self.assertEqual(ref[mid].anchor_cosine, got[mid].anchor_cosine)
+
+    async def test_subgraph_cache_isolates_platform_family_visibility_ceiling_and_invalidates_on_write(self) -> None:
+        store = self.service.store
+        await store.upsert_knowledge_node(
+            node_type="topic",
+            label="琴房活动",
+            scope="group",
+            session_id="qq:GroupMessage:g-iso",
+            group_id="g-iso",
+            owner_bot_id="bot_1",
+            persona_id="p_main",
+            visibility="group_public",
+            metadata={"platform": "aiocqhttp"},
+        )
+        base_kwargs = {
+            "owner_bot_id": "bot_1",
+            "persona_id": "p_main",
+            "scope": "group",
+            "group_id": "g-iso",
+            "session_id": "qq:GroupMessage:g-iso",
+        }
+        env_qq = ScopeEnvelope.from_fields(
+            platform="aiocqhttp",
+            visibility_ceiling="group_public",
+            **base_kwargs,
+        )
+        env_tg = ScopeEnvelope.from_fields(
+            platform="telegram",
+            visibility_ceiling="group_public",
+            **base_kwargs,
+        )
+        env_qq_shareable = ScopeEnvelope.from_fields(
+            platform="aiocqhttp",
+            visibility_ceiling="shareable",
+            **base_kwargs,
+        )
+        env_qq_internal = ScopeEnvelope.from_fields(
+            platform="aiocqhttp",
+            visibility_ceiling="internal",
+            **base_kwargs,
+        )
+
+        sub_qq = await store.fetch_scoped_knowledge_subgraph(envelope=env_qq)
+        self.assertEqual(["琴房活动"], [n["label"] for n in sub_qq["nodes"]])
+
+        # Warm QQ cache must never leak across platform_family or visibility_ceiling.
+        sub_tg = await store.fetch_scoped_knowledge_subgraph(envelope=env_tg)
+        self.assertEqual([], sub_tg["nodes"])
+
+        sub_shareable = await store.fetch_scoped_knowledge_subgraph(envelope=env_qq_shareable)
+        self.assertEqual([], sub_shareable["nodes"])
+
+        sub_internal = await store.fetch_scoped_knowledge_subgraph(envelope=env_qq_internal)
+        self.assertEqual([], sub_internal["nodes"])
+
+        # Original QQ cache entry stays intact, then invalidates immediately on graph write.
+        sub_qq_hit = await store.fetch_scoped_knowledge_subgraph(envelope=env_qq)
+        self.assertEqual(["琴房活动"], [n["label"] for n in sub_qq_hit["nodes"]])
+
+        await store.upsert_knowledge_node(
+            node_type="topic",
+            label="乐谱清单",
+            scope="group",
+            session_id="qq:GroupMessage:g-iso",
+            group_id="g-iso",
+            owner_bot_id="bot_1",
+            persona_id="p_main",
+            visibility="group_public",
+            metadata={"platform": "aiocqhttp"},
+        )
+        sub_qq_after_write = await store.fetch_scoped_knowledge_subgraph(envelope=env_qq)
+        self.assertEqual({"琴房活动", "乐谱清单"}, {n["label"] for n in sub_qq_after_write["nodes"]})
 
 
 if __name__ == "__main__":
