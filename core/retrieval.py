@@ -2272,6 +2272,131 @@ class RetrievalEngine:
         bundle_person_weights_result: dict[str, float] | None = None
         bundle_emotion_events_result: list[dict[str, Any]] | None = None
 
+        graph_seed_terms = self._merge_terms(terms, window_search_terms) if window_search_terms else terms
+        graph_env = (
+            ScopeEnvelope.from_context(ctx)
+            if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0
+            else None
+        )
+        ppr_node_labels: list[str] = []
+        graph_related_ms = 0.0
+        graph_ppr_ms = 0.0
+
+        async def load_graph_ppr() -> None:
+            nonlocal ppr_result, ppr_seed_labels, relational_assessment, graph_ppr_ms
+            if (
+                graph_env is None
+                or not self.graph_ppr_enabled
+                or not callable(getattr(self.store, "fetch_scoped_knowledge_subgraph", None))
+            ):
+                return
+            ppr_started = time.perf_counter()
+            try:
+                subgraph = await self.store.fetch_scoped_knowledge_subgraph(
+                    scope=ctx.scope,
+                    session_id=ctx.session_id,
+                    group_id=ctx.group_id,
+                    owner_bot_id=graph_env.owner_bot_id,
+                    persona_id=graph_env.persona_id,
+                    user_id=graph_env.user_id,
+                    strict_session_only=graph_env.strict_session_only,
+                    allow_group_public_in_private=self.policy.allow_group_public_in_private,
+                    envelope=graph_env,
+                )
+                raw_nodes = subgraph.get("nodes") if isinstance(subgraph, dict) else None
+                raw_edges = subgraph.get("edges") if isinstance(subgraph, dict) else None
+                if raw_nodes and raw_edges:
+                    g_nodes = [
+                        GraphNode(
+                            id=str(n["id"]),
+                            label=str(n.get("label") or ""),
+                            node_type=str(n.get("node_type") or ""),
+                            node_key=str(n.get("node_key") or ""),
+                            confidence=float(n.get("confidence") or 0.5),
+                        )
+                        for n in raw_nodes
+                    ]
+                    g_edges = [
+                        GraphEdge(
+                            source_node_id=str(e["source_node_id"]),
+                            target_node_id=str(e["target_node_id"]),
+                            relation_type=str(e.get("relation_type") or ""),
+                            source_memory_id=str(e.get("source_memory_id") or ""),
+                            confidence=float(e.get("confidence") or 0.5),
+                            evidence=str(e.get("evidence") or ""),
+                        )
+                        for e in raw_edges
+                    ]
+                    if g_nodes:
+                        ppr_node_labels.extend(
+                            clean_text(n.label, 80) for n in g_nodes if clean_text(n.label, 80)
+                        )
+                    ppr_raw_query = (
+                        " ".join([query, *(t.text for t in window_plan.turns if not t.is_current)])
+                        if window_plan is not None and window_plan.has_earlier_turns
+                        else query
+                    )
+                    seed_weights = match_seed_nodes(g_nodes, graph_seed_terms, raw_query=ppr_raw_query)
+                    entity_pool = ensure_entity_vector_pool(
+                        self.store,
+                        scope_key=(
+                            ctx.scope,
+                            ctx.session_id,
+                            ctx.group_id,
+                            graph_env.owner_bot_id,
+                            graph_env.persona_id,
+                            graph_env.user_id,
+                            bool(graph_env.strict_session_only),
+                            bool(self.policy.allow_group_public_in_private),
+                        ),
+                        nodes=g_nodes,
+                        edges=g_edges,
+                    )
+                    if entity_pool is not None:
+                        pool_seeds = entity_pool.match_entity_seeds(
+                            ppr_raw_query,
+                            query_terms=graph_seed_terms,
+                        )
+                        for sid, weight in pool_seeds.items():
+                            if weight > seed_weights.get(sid, 0.0):
+                                seed_weights[sid] = weight
+                    if seed_weights:
+                        ppr_engine = SparseGraphPPR(
+                            g_nodes,
+                            g_edges,
+                            person_memory_links=subgraph.get("person_links") or (),
+                            cross_window_threads=subgraph.get("cross_window_threads") or (),
+                            damping=self.graph_ppr_damping,
+                            max_iters=self.graph_ppr_max_iters,
+                            max_hops=self.graph_ppr_max_hops,
+                        )
+                        ppr_result = ppr_engine.diffuse(
+                            seed_weights,
+                            top_memories=24,
+                            top_labels=max(4, self.knowledge_graph_expansion_limit),
+                        )
+                        ppr_seed_labels = [
+                            ppr_engine.nodes_by_id[sid].label
+                            for sid in ppr_result.seed_node_ids
+                            if sid in ppr_engine.nodes_by_id and ppr_engine.nodes_by_id[sid].label
+                        ]
+                    if entity_pool is not None:
+                        relational_assessment = entity_pool.assess_relational_intent(
+                            query,
+                            query_terms=terms,
+                            matched_seed_ids=list(seed_weights.keys()),
+                            ppr_result=ppr_result,
+                            target_person_active=bool(target_filter is not None),
+                            memory_query_focus=clean_text(
+                                getattr(ctx, "laya_memory_query_focus", ""), 40
+                            ),
+                        )
+            except Exception:
+                ppr_result = None
+                ppr_seed_labels = []
+            finally:
+                graph_ppr_ms = (time.perf_counter() - ppr_started) * 1000.0
+
         async def load_graph_and_bundle() -> tuple[
             dict[str, Any] | None,
             list[MemoryRecord],
@@ -2283,14 +2408,10 @@ class RetrievalEngine:
             bool,
             dict[str, Any] | None,
         ]:
-            nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, relational_assessment, bundle_error_type, fts_ms
+            nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_related_ms, bundle_error_type, fts_ms
             nonlocal bundle_person_weights_result, bundle_emotion_events_result
-            graph_seed_terms = self._merge_terms(terms, window_search_terms) if window_search_terms else terms
-            if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
-                from .scope_envelope import ScopeEnvelope
-
+            if graph_env is not None:
                 graph_started = time.perf_counter()
-                graph_env = ScopeEnvelope.from_context(ctx)
                 graph_labels = await self.store.related_knowledge_terms(
                     graph_seed_terms,
                     scope=ctx.scope,
@@ -2313,115 +2434,7 @@ class RetrievalEngine:
                     graph_entity_labels.extend(
                         clean_text(lbl, 80) for lbl in graph_labels if clean_text(lbl, 80)
                     )
-                if self.graph_ppr_enabled and callable(
-                    getattr(self.store, "fetch_scoped_knowledge_subgraph", None)
-                ):
-                    try:
-                        subgraph = await self.store.fetch_scoped_knowledge_subgraph(
-                            scope=ctx.scope,
-                            session_id=ctx.session_id,
-                            group_id=ctx.group_id,
-                            owner_bot_id=graph_env.owner_bot_id,
-                            persona_id=graph_env.persona_id,
-                            user_id=graph_env.user_id,
-                            strict_session_only=graph_env.strict_session_only,
-                            allow_group_public_in_private=self.policy.allow_group_public_in_private,
-                            envelope=graph_env,
-                        )
-                        raw_nodes = subgraph.get("nodes") if isinstance(subgraph, dict) else None
-                        raw_edges = subgraph.get("edges") if isinstance(subgraph, dict) else None
-                        if raw_nodes and raw_edges:
-                            g_nodes = [
-                                GraphNode(
-                                    id=str(n["id"]),
-                                    label=str(n.get("label") or ""),
-                                    node_type=str(n.get("node_type") or ""),
-                                    node_key=str(n.get("node_key") or ""),
-                                    confidence=float(n.get("confidence") or 0.5),
-                                )
-                                for n in raw_nodes
-                            ]
-                            g_edges = [
-                                GraphEdge(
-                                    source_node_id=str(e["source_node_id"]),
-                                    target_node_id=str(e["target_node_id"]),
-                                    relation_type=str(e.get("relation_type") or ""),
-                                    source_memory_id=str(e.get("source_memory_id") or ""),
-                                    confidence=float(e.get("confidence") or 0.5),
-                                    evidence=str(e.get("evidence") or ""),
-                                )
-                                for e in raw_edges
-                            ]
-                            if g_nodes:
-                                graph_entity_labels.extend(
-                                    clean_text(n.label, 80) for n in g_nodes if clean_text(n.label, 80)
-                                )
-                            ppr_raw_query = (
-                                " ".join([query, *(t.text for t in window_plan.turns if not t.is_current)])
-                                if window_plan is not None and window_plan.has_earlier_turns
-                                else query
-                            )
-                            seed_weights = match_seed_nodes(g_nodes, graph_seed_terms, raw_query=ppr_raw_query)
-                            entity_pool = ensure_entity_vector_pool(
-                                self.store,
-                                scope_key=(
-                                    ctx.scope,
-                                    ctx.session_id,
-                                    ctx.group_id,
-                                    graph_env.owner_bot_id,
-                                    graph_env.persona_id,
-                                    graph_env.user_id,
-                                    bool(graph_env.strict_session_only),
-                                    bool(self.policy.allow_group_public_in_private),
-                                ),
-                                nodes=g_nodes,
-                                edges=g_edges,
-                            )
-                            if entity_pool is not None:
-                                pool_seeds = entity_pool.match_entity_seeds(
-                                    ppr_raw_query,
-                                    query_terms=graph_seed_terms,
-                                )
-                                for sid, weight in pool_seeds.items():
-                                    if weight > seed_weights.get(sid, 0.0):
-                                        seed_weights[sid] = weight
-                            if seed_weights:
-                                ppr_engine = SparseGraphPPR(
-                                    g_nodes,
-                                    g_edges,
-                                    person_memory_links=subgraph.get("person_links") or (),
-                                    cross_window_threads=subgraph.get("cross_window_threads") or (),
-                                    damping=self.graph_ppr_damping,
-                                    max_iters=self.graph_ppr_max_iters,
-                                    max_hops=self.graph_ppr_max_hops,
-                                )
-                                ppr_result = ppr_engine.diffuse(
-                                    seed_weights,
-                                    top_memories=24,
-                                    top_labels=max(4, self.knowledge_graph_expansion_limit),
-                                )
-                                ppr_seed_labels = [
-                                    ppr_engine.nodes_by_id[sid].label
-                                    for sid in ppr_result.seed_node_ids
-                                    if sid in ppr_engine.nodes_by_id and ppr_engine.nodes_by_id[sid].label
-                                ]
-                            if entity_pool is not None:
-                                relational_assessment = entity_pool.assess_relational_intent(
-                                    query,
-                                    query_terms=terms,
-                                    matched_seed_ids=list(seed_weights.keys()),
-                                    ppr_result=ppr_result,
-                                    target_person_active=bool(target_filter is not None),
-                                    memory_query_focus=clean_text(
-                                        getattr(ctx, "laya_memory_query_focus", ""), 40
-                                    ),
-                                )
-                    except Exception:
-                        ppr_result = None
-                        ppr_seed_labels = []
-                graph_ms = (time.perf_counter() - graph_started) * 1000.0
-            self._last_ppr_result = ppr_result
-            self._last_ppr_seed_labels = list(ppr_seed_labels)
+                graph_related_ms = (time.perf_counter() - graph_started) * 1000.0
             expanded_terms = self._merge_terms(terms, graph_terms)
             keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
             fetch_terms = (
@@ -2652,11 +2665,12 @@ class RetrievalEngine:
             except Exception:
                 return None
 
-        # Launch remote embedding HTTP concurrently with graph + FTS/bundle
-        # (+ person weights & emotion mood when not bundled on the same conn).
+        # Launch remote embedding HTTP, graph PPR subgraph diffusion, and
+        # related-terms + FTS/bundle concurrently so PPR never blocks FTS.
         if bundle_person_weights_ok and bundle_emotion_ok:
-            graph_bundle_result, vector_result = await asyncio.gather(
+            graph_bundle_result, _ppr_done, vector_result = await asyncio.gather(
                 load_graph_and_bundle(),
+                load_graph_ppr(),
                 load_vector_candidates(),
             )
             eager_person_weights = bundle_person_weights_result
@@ -2667,15 +2681,22 @@ class RetrievalEngine:
         else:
             (
                 graph_bundle_result,
+                _ppr_done,
                 vector_result,
                 eager_person_weights,
                 emotion_mood,
             ) = await asyncio.gather(
                 load_graph_and_bundle(),
+                load_graph_ppr(),
                 load_vector_candidates(),
                 load_person_weights_eager(),
                 self._emotion_retrieval_mood(ctx),
             )
+        if ppr_node_labels:
+            graph_entity_labels.extend(ppr_node_labels)
+        graph_ms = max(graph_related_ms, graph_ppr_ms)
+        self._last_ppr_result = ppr_result
+        self._last_ppr_seed_labels = list(ppr_seed_labels)
         (
             bundle,
             ranked_candidates,
@@ -5477,15 +5498,7 @@ class RetrievalEngine:
             return 0
         if cls._ASCII_WORD_RE.fullmatch(term):
             return len(_ascii_word_pattern(term).findall(haystack))
-        count = 0
-        start = 0
-        term_len = len(term)
-        while True:
-            index = haystack.find(term, start)
-            if index < 0:
-                return count
-            count += 1
-            start = index + term_len
+        return haystack.count(term)
 
     def _term_document_stats(
         self,
@@ -5504,6 +5517,8 @@ class RetrievalEngine:
             return {}, 0.0
         document_count = max(1, len(memories))
         dfs = dict.fromkeys(terms, 0)
+        ascii_terms = [(term, _ascii_word_pattern(term)) for term in terms if term and self._ASCII_WORD_RE.fullmatch(term)]
+        plain_terms = [term for term in terms if term and not self._ASCII_WORD_RE.fullmatch(term)]
         total_length = 0
         for memory in memories:
             haystack = (
@@ -5514,8 +5529,11 @@ class RetrievalEngine:
             if haystack is None:
                 haystack = self._haystack(memory)
             total_length += len("".join(haystack.split()))
-            for term in terms:
-                if self._term_frequency(haystack, term) > 0:
+            for term in plain_terms:
+                if term in haystack:
+                    dfs[term] += 1
+            for term, pat in ascii_terms:
+                if term in haystack and pat.search(haystack) is not None:
                     dfs[term] += 1
         idf = {
             term: math.log(1 + (document_count - df + 0.5) / (df + 0.5))

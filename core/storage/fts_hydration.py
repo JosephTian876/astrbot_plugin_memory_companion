@@ -14,21 +14,51 @@ from dataclasses import replace
 from typing import Any
 
 from ..memory_atom import row_value
-from ..models import MemoryRecord, clean_text
+from ..models import MemoryRecord, clean_text, normalize_explicit_person_binding
 from .common import SQLITE_IN_CHUNK_SIZE, _memory_time_sql
+from .revision_ddl import (
+    parse_memories_content_revision_int,
+    sync_record_light_cache_dirty_log_sync,
+)
 
 _LIGHT_COUNTER_COLS = (
     "m.id, m.updated_at, m.reinforcement_score, m.injection_count, "
     "m.last_injected_at, m.last_accessed_at, m.access_count"
 )
+_LIGHT_COUNTER_COLS_PLAIN = (
+    "id, updated_at, reinforcement_score, injection_count, "
+    "last_injected_at, last_accessed_at, access_count"
+)
 
 
 def can_use_cache_first_hydration(store: Any, revision: str) -> bool:
-    """Return True when safe to resolve FTS/keyword hits through ``_record_light_cache``."""
+    """Return True when safe to resolve FTS hits through ``_record_light_cache``."""
     if not revision:
         return False
     store_dict = getattr(store, "__dict__", {})
     if "_cached_from_row_light" in store_dict or "_fts_candidate_rows" in store_dict:
+        return False
+    cache = store_dict.get("_record_light_cache")
+    return isinstance(cache, dict) and bool(cache)
+
+
+def can_use_materialized_cache_first(store: Any, revision: str) -> bool:
+    """Return True when safe to hydrate materialized candidate rows via ``_record_light_cache``."""
+    if not revision:
+        return False
+    store_dict = getattr(store, "__dict__", {})
+    if "_cached_from_row_light" in store_dict or "_materialized_candidate_rows" in store_dict:
+        return False
+    cache = store_dict.get("_record_light_cache")
+    return isinstance(cache, dict) and bool(cache)
+
+
+def can_use_current_window_cache_first(store: Any, revision: str) -> bool:
+    """Return True when safe to hydrate current-window candidate rows via ``_record_light_cache``."""
+    if not revision:
+        return False
+    store_dict = getattr(store, "__dict__", {})
+    if "_cached_from_row_light" in store_dict or "_current_window_candidate_rows" in store_dict:
         return False
     cache = store_dict.get("_record_light_cache")
     return isinstance(cache, dict) and bool(cache)
@@ -43,13 +73,14 @@ def hydrate_light_rows_from_cache(
 ) -> list[MemoryRecord]:
     """Hydrate lightweight ``(id, updated_at, counters...)`` rows in exact original order.
 
-    Every row whose ``(id, revision, updated_at)`` matches ``_record_light_cache``
-    is resolved in O(1) without reading ``metadata``/``content`` overflow pages.
-    Any cache miss is fetched in chunked ``SELECT * FROM memories WHERE id IN (...)``
+    Uses ``memories_dirty_log`` delta sync when available so unchanged rows stay
+    100% warm across unrelated memory writes without reading multi-KB overflow
+    pages. Any cache miss is fetched in chunked ``SELECT * FROM memories WHERE id IN (...)``
     queries and populated back into ``_record_light_cache``.
     """
     if not light_rows:
         return []
+    delta_ok, base_rev, dirty_revs = sync_record_light_cache_dirty_log_sync(store, conn, revision)
     lock = getattr(store, "_record_light_cache_lock", None)
     resolved: list[MemoryRecord | None] = [None] * len(light_rows)
     miss_positions: dict[str, list[int]] = {}
@@ -63,11 +94,20 @@ def hydrate_light_rows_from_cache(
                     continue
                 entry = cache.get(rid)
                 updated_at = row_value(row, "updated_at", "")
-                if (
-                    entry is not None
-                    and entry.revision == revision
-                    and entry.updated_at == updated_at
-                ):
+                hit = False
+                if entry is not None and entry.updated_at == updated_at:
+                    if entry.revision == revision:
+                        hit = True
+                    elif delta_ok:
+                        entry_rev = parse_memories_content_revision_int(entry.revision)
+                        if (
+                            entry_rev is not None
+                            and entry_rev >= base_rev
+                            and entry_rev >= dirty_revs.get(rid, 0)
+                        ):
+                            entry.revision = revision
+                            hit = True
+                if hit:
                     tmpl = entry.template
                     reinforcement = float(row_value(row, "reinforcement_score", 0.0) or 0.0)
                     injection_count = int(row_value(row, "injection_count", 0) or 0)
@@ -227,8 +267,164 @@ def fts_candidate_records_cache_first(
     return hydrate_light_rows_from_cache(store, conn, light_rows, revision=revision)
 
 
+def materialized_candidate_records_cache_first(
+    store: Any,
+    conn: sqlite3.Connection,
+    limit: int,
+    include_pending: bool,
+    *,
+    revision: str,
+) -> list[MemoryRecord]:
+    """Mirror ``_materialized_candidate_rows`` projecting only lightweight columns and hydrating via cache."""
+    where = f"lifecycle != 'archived' AND {store._recallable_memory_sql()}"
+    where += " AND review_status != 'rejected'"
+    where += (
+        " AND COALESCE(validity_status, 'active') NOT IN "
+        "('archived', 'deleted', 'superseded', 'expired', 'quarantined')"
+    )
+    params: list[Any] = []
+    if not include_pending:
+        where += " AND review_status != 'pending'"
+    budget = max(1, int(limit))
+    important_half = max(1, budget // 2)
+    recent_half = max(1, budget - important_half)
+    rows = conn.execute(
+        f"""
+        SELECT * FROM (
+            SELECT {_LIGHT_COUNTER_COLS_PLAIN} FROM memories WHERE {where}
+            ORDER BY importance DESC, {_memory_time_sql()} DESC
+            LIMIT ?
+        )
+        UNION ALL
+        SELECT * FROM (
+            SELECT {_LIGHT_COUNTER_COLS_PLAIN} FROM memories WHERE {where}
+            ORDER BY {_memory_time_sql()} DESC
+            LIMIT ?
+        )
+        """,
+        params + [important_half] + params + [recent_half],
+    ).fetchall()
+    seen: set[str] = set()
+    merged: list[Any] = []
+    for row in rows:
+        row_id = str(row["id"])
+        if row_id in seen:
+            continue
+        seen.add(row_id)
+        merged.append(row)
+        if len(merged) >= budget:
+            break
+    return hydrate_light_rows_from_cache(store, conn, merged, revision=revision)
+
+
+def current_window_candidate_records_cache_first(
+    store: Any,
+    conn: sqlite3.Connection,
+    scope: str,
+    session_id: str,
+    user_id: str,
+    group_id: str,
+    limit: int,
+    include_pending: bool,
+    subject_person_id: str = "",
+    identity_assurance: str = "",
+    *,
+    strict_session_only: bool = False,
+    revision: str,
+) -> list[MemoryRecord]:
+    """Mirror ``_current_window_candidate_rows`` projecting only lightweight columns and hydrating via cache."""
+    scope = clean_text(scope, 40).lower()
+    session_id = clean_text(session_id, 200)
+    user_id = clean_text(user_id, 120)
+    group_id = clean_text(group_id, 120)
+    subject_person_id, identity_assurance = normalize_explicit_person_binding(
+        subject_person_id,
+        identity_assurance,
+    )
+    branches: list[tuple[str, list[Any]]] = []
+    if session_id:
+        branches.append(("session_id=?", [session_id]))
+    if not (strict_session_only and session_id):
+        if scope == "group" and group_id:
+            branches.append(("scope='group' AND group_id=?", [group_id]))
+        elif scope == "private" and user_id:
+            branches.append(("scope='private' AND subject_id=?", [user_id]))
+            branches.append(("scope='private' AND object_id=?", [user_id]))
+            branches.append(("scope='private' AND session_id=?", [f"together_companion:{user_id}"]))
+            if subject_person_id:
+                branches.append(
+                    (
+                        "scope='private' AND visibility='private_pair' "
+                        "AND subject_person_id=? AND identity_assurance='explicit_linked'",
+                        [subject_person_id],
+                    )
+                )
+    if not branches:
+        return []
+    bounded_limit = max(1, int(limit or 1))
+    base_where = f"lifecycle != 'archived' AND {store._recallable_memory_sql()}"
+    if not include_pending:
+        base_where += " AND review_status != 'pending'"
+    time_sql = _memory_time_sql(include_updated=True)
+    order_by = f"importance DESC, {time_sql} DESC"
+    order_params: list[Any] = []
+    if subject_person_id:
+        order_by = (
+            "CASE WHEN subject_person_id=? AND identity_assurance='explicit_linked' "
+            "THEN 0 ELSE 1 END, " + order_by
+        )
+        order_params.append(subject_person_id)
+
+    by_id: dict[str, Any] = {}
+    non_empty_branches: list[list[Any]] = []
+    for branch_where, branch_params in branches:
+        rows = conn.execute(
+            f"""
+            SELECT {_LIGHT_COUNTER_COLS_PLAIN}, importance, subject_person_id, identity_assurance,
+                   ({time_sql}) AS _cw_sort_time
+            FROM memories
+            WHERE {base_where} AND {branch_where}
+            ORDER BY {order_by}
+            LIMIT ?
+            """,
+            [*branch_params, *order_params, bounded_limit],
+        ).fetchall()
+        if not rows:
+            continue
+        non_empty_branches.append(rows)
+        for row in rows:
+            row_id = str(row["id"])
+            if row_id not in by_id:
+                by_id[row_id] = row
+    if not by_id:
+        return []
+    if len(non_empty_branches) == 1:
+        selected_rows = non_empty_branches[0][:bounded_limit]
+    else:
+        merged = list(by_id.values())
+        merged.sort(
+            key=lambda row: (
+                0
+                if (
+                    subject_person_id
+                    and row["subject_person_id"] == subject_person_id
+                    and row["identity_assurance"] == "explicit_linked"
+                )
+                else 1,
+                -float(row["importance"] if row["importance"] is not None else 0.0),
+                -float(row["_cw_sort_time"] if row["_cw_sort_time"] is not None else 0.0),
+            )
+        )
+        selected_rows = merged[:bounded_limit]
+    return hydrate_light_rows_from_cache(store, conn, selected_rows, revision=revision)
+
+
 __all__ = [
     "can_use_cache_first_hydration",
+    "can_use_current_window_cache_first",
+    "can_use_materialized_cache_first",
+    "current_window_candidate_records_cache_first",
     "fts_candidate_records_cache_first",
     "hydrate_light_rows_from_cache",
+    "materialized_candidate_records_cache_first",
 ]

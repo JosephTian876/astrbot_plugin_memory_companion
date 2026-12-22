@@ -1897,7 +1897,10 @@ def _populate_corpus_from_rows(
     on_block: Callable[[VectorBlock], None] | None = None,
 ) -> tuple[set[str], set[str], dict[str, int], float]:
     """Scan ``memories JOIN memory_embeddings`` and populate ``corpus`` entries & vectors."""
+    from .storage.revision_ddl import read_memories_content_revision_sync
+
     parse_row, hash_memory = _make_row_parser(store)
+    row_rev = read_memories_content_revision_sync(conn, expected_revision)
     np = _numpy()
     target_dtype = _precision_to_dtype(corpus.precision)
     fetch_batch = max(corpus.batch_size, 900) if (corpus.batch_size >= 8 and not restrict_ids) else corpus.batch_size
@@ -1927,11 +1930,11 @@ def _populate_corpus_from_rows(
         batch_inline_payloads: dict[str, Any] | None = {} if fetch_inline_vectors else None
         for row in rows:
             counts["embedding_scanned_rows"] += 1
-            memory = parse_row(row, expected_revision)
+            memory = parse_row(row, row_rev)
             mid = memory.id
             vf_ts, vt_ts = _entry_timestamps(memory)
             valid_until = min(valid_until, _boundary_from_timestamps(vf_ts, vt_ts, selection_time))
-            text_hash = hash_memory(memory, max_text_chars, expected_revision)
+            text_hash = hash_memory(memory, max_text_chars, row_rev)
             stored_hash = clean_text(row["embedding_text_hash"], 80)
             if not stored_hash or not is_matching_embedding_hash(memory, stored_hash, max_chars=max_text_chars, v2_hash=text_hash):
                 corpus.bad_status[mid] = "stale"

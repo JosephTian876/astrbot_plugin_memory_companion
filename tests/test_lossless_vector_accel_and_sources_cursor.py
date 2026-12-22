@@ -42,14 +42,19 @@ from astrbot_plugin_memory_companion.core.multi_turn_window import (  # noqa: E4
     score_candidates_across_turns,
 )
 from astrbot_plugin_memory_companion.core.storage.fts_hydration import (  # noqa: E402
+    current_window_candidate_records_cache_first,
     fts_candidate_records_cache_first,
+    materialized_candidate_records_cache_first,
 )
 from astrbot_plugin_memory_companion.core.storage.revision_ddl import (  # noqa: E402
     read_memories_content_revision_sync,
+    sync_record_light_cache_dirty_log_sync,
 )
+from astrbot_plugin_memory_companion.core.retrieval import RetrievalEngine  # noqa: E402
 from astrbot_plugin_memory_companion.core.scope_envelope import (  # noqa: E402
     ScopeEnvelope,
 )
+from astrbot_plugin_memory_companion.core.visibility import VisibilityPolicy  # noqa: E402
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService  # noqa: E402
 from astrbot_plugin_memory_companion.core.source_query import (  # noqa: E402
     normalize_source_query_parameters,
@@ -886,6 +891,163 @@ class LosslessVectorAccelAndSourcesCursorTests(unittest.IsolatedAsyncioTestCase)
         )
         sub_qq_after_write = await store.fetch_scoped_knowledge_subgraph(envelope=env_qq)
         self.assertEqual({"琴房活动", "乐谱清单"}, {n["label"] for n in sub_qq_after_write["nodes"]})
+
+    async def test_memories_dirty_log_delta_sync_evicts_only_mutated_rows_and_matches_full_sql(self) -> None:
+        store = self.service.store
+        now_iso = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc).isoformat()
+        for idx in range(6):
+            await store.insert_memory(
+                MemoryRecord(
+                    id=f"dl-{idx}",
+                    memory_type="conversation_summary",
+                    subject=EntityRef(kind="user", id="u-1", name="林川"),
+                    object=EntityRef(kind="group", id="g-dl", name="琴房群"),
+                    scope="group",
+                    session_id="qq:GroupMessage:g-dl",
+                    platform="qq",
+                    group_id="g-dl",
+                    visibility="group_public",
+                    lifecycle="stable_memory",
+                    owner_bot_id="bot_1",
+                    importance=round(0.4 + 0.08 * idx, 3),
+                    content=f"肖邦夜曲练琴笔记第{idx}篇记录",
+                    tags=["肖邦", "练琴"],
+                    occurred_at=now_iso,
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ).ensure_defaults()
+            )
+        # Warm _record_light_cache at current memories_content_revision.
+        with store._read_conn_sync() as conn:
+            rev_before = read_memories_content_revision_sync(conn)
+            for row in conn.execute("SELECT * FROM memories WHERE id LIKE 'dl-%'").fetchall():
+                store._cached_from_row_light(row, revision=rev_before, copy=False)
+            self.assertEqual(rev_before, store._record_light_cache["dl-0"].revision)
+
+        # Mutate dl-1 via raw SQL without touching updated_at, and insert a brand new dl-6.
+        with store._lock, store._transaction_sync():
+            store._conn.execute("UPDATE memories SET importance = 0.99 WHERE id = 'dl-1'")
+        await store.insert_memory(
+            MemoryRecord(
+                id="dl-6",
+                memory_type="conversation_summary",
+                subject=EntityRef(kind="user", id="u-1", name="林川"),
+                object=EntityRef(kind="group", id="g-dl", name="琴房群"),
+                scope="group",
+                session_id="qq:GroupMessage:g-dl",
+                platform="qq",
+                group_id="g-dl",
+                visibility="group_public",
+                lifecycle="stable_memory",
+                owner_bot_id="bot_1",
+                importance=0.95,
+                content="肖邦叙事曲新笔记记录",
+                tags=["肖邦"],
+                occurred_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ).ensure_defaults()
+        )
+
+        with store._read_conn_sync() as conn:
+            rev_after = read_memories_content_revision_sync(conn)
+            self.assertNotEqual(rev_before, rev_after)
+            delta_ok, _base_rev, dirty = sync_record_light_cache_dirty_log_sync(store, conn, rev_after)
+            self.assertTrue(delta_ok)
+            self.assertIn("dl-1", dirty)
+            self.assertIn("dl-6", dirty)
+            self.assertNotIn("dl-0", dirty)
+            # dl-1 was evicted on delta sync while untouched dl-0 stayed warm in cache.
+            self.assertNotIn("dl-1", store._record_light_cache)
+            self.assertIn("dl-0", store._record_light_cache)
+
+            # Verify cache-first materialized & current_window hydration match full SQL 100%.
+            mat_fast = materialized_candidate_records_cache_first(store, conn, 50, False, revision=rev_after)
+            mat_ref = [
+                MemoryRecord.from_row_light(r)
+                for r in store._materialized_candidate_rows(conn, 50, False)
+            ]
+            self.assertEqual([r.id for r in mat_ref], [r.id for r in mat_fast])
+            by_id_fast = {r.id: r for r in mat_fast}
+            self.assertAlmostEqual(0.99, by_id_fast["dl-1"].importance, places=4)
+            self.assertEqual(rev_after, store._record_light_cache["dl-0"].revision)
+
+            cw_fast = current_window_candidate_records_cache_first(
+                store, conn, "group", "qq:GroupMessage:g-dl", "u-1", "g-dl", 50, False,
+                strict_session_only=False, revision=rev_after,
+            )
+            cw_ref = [
+                MemoryRecord.from_row_light(r)
+                for r in store._current_window_candidate_rows(
+                    conn, "group", "qq:GroupMessage:g-dl", "u-1", "g-dl", 50, False, strict_session_only=False,
+                )
+            ]
+            self.assertEqual([r.id for r in cw_ref], [r.id for r in cw_fast])
+
+            fts_fast = fts_candidate_records_cache_first(
+                store, conn, ["肖邦"], 50, False, revision=rev_after,
+            )
+            fts_ref = [
+                MemoryRecord.from_row_light(r)
+                for r in store._fts_candidate_rows(conn, ["肖邦"], 50, False)
+            ]
+            self.assertEqual([r.id for r in fts_ref], [r.id for r in fts_fast])
+
+    async def test_prewarm_vector_corpus_tags_light_cache_with_memories_content_revision(self) -> None:
+        store = self.service.store
+        now_iso = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc).isoformat()
+        rec = MemoryRecord(
+            id="pw-rev-1",
+            memory_type="conversation_summary",
+            subject=EntityRef(kind="user", id="u-1", name="林川"),
+            object=EntityRef(kind="group", id="g-pwrev", name="琴房群"),
+            scope="group",
+            session_id="qq:GroupMessage:g-pwrev",
+            platform="qq",
+            group_id="g-pwrev",
+            visibility="group_public",
+            lifecycle="stable_memory",
+            owner_bot_id="bot_1",
+            content="古典音乐与肖邦叙事曲讨论",
+            tags=["肖邦"],
+            occurred_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ).ensure_defaults()
+        await store.insert_memory(rec)
+        await store.upsert_memory_embedding(
+            memory_id=rec.id,
+            provider_id="mock_emb",
+            text_hash=memory_embedding_text_hash(rec, max_chars=1200),
+            vector=_unit_vec(1, 32),
+        )
+        if isinstance(getattr(store, "_record_light_cache", None), dict):
+            store._record_light_cache.clear()
+        await store.prewarm_vector_corpus(provider_id="mock_emb", dimension=32)
+        with store._read_conn_sync() as conn:
+            mc_rev = read_memories_content_revision_sync(conn)
+        self.assertTrue(mc_rev.startswith("mc:"))
+        self.assertIn(rec.id, store._record_light_cache)
+        self.assertEqual(mc_rev, store._record_light_cache[rec.id].revision)
+
+    def test_term_frequency_and_document_stats_exact_cjk_and_ascii_word_boundaries(self) -> None:
+        engine = RetrievalEngine(self.service.store, VisibilityPolicy())
+        self.assertEqual(2, engine._term_frequency("肖邦夜曲和肖邦叙事曲", "肖邦"))
+        self.assertEqual(2, engine._term_frequency("乐乐乐乐乐", "乐乐"))
+        self.assertEqual(0, engine._term_frequency("ababab", "aba"))
+        self.assertEqual(2, engine._term_frequency("wa2 and wa20 and wa2!", "wa2"))
+        mems = [
+            MemoryRecord(id="tf-1", content="肖邦夜曲 wa2 经典"),
+            MemoryRecord(id="tf-2", content="wa20 不是 wa200"),
+            MemoryRecord(id="tf-3", content="肖邦叙事曲和古典音乐"),
+        ]
+        idf, avg_len = engine._term_document_stats(mems, ["肖邦", "wa2", "古典音乐"])
+        self.assertGreater(avg_len, 0.0)
+        self.assertIn("肖邦", idf)
+        self.assertIn("wa2", idf)
+        self.assertIn("古典音乐", idf)
+        # "wa2" must match ONLY tf-1 (df=1), NOT "wa20"/"wa200" in tf-2 -> same IDF as "古典音乐" (df=1)!
+        self.assertAlmostEqual(idf["wa2"], idf["古典音乐"], places=9)
 
 
 if __name__ == "__main__":

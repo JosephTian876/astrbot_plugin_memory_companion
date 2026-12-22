@@ -104,7 +104,7 @@ def prewarm_multi_turn_anchors(
     memories: Iterable[Any],
     *,
     haystack_cache: Any = None,
-    max_entries: int = 8192,
+    max_entries: int = 16384,
     anchor_dim: int = DEFAULT_ANCHOR_VECTOR_DIM,
     cancelled: Any = None,
 ) -> int:
@@ -922,6 +922,8 @@ def score_candidates_across_turns(
     dense_map = memory_dense_vectors or {}
     threshold = max(0.05, float(min_score))
     results: dict[str, MultiTurnAssociation] = {}
+    turn_globals = [turn_global_entities.get(turn.index, ()) for turn in active_turns]
+    local_ent_turn_cache: list[dict[tuple[str, ...], tuple[str, ...]]] = [{} for _ in active_turns]
 
     for m_pos, (mid, local_entities, mem_matched_toks, mem_matched_global, mem_vec_tuple, mem_vec_np) in enumerate(mem_entries):
         mem_dense = dense_map.get(mid)
@@ -934,12 +936,19 @@ def score_candidates_across_turns(
             ent_hits: list[str] = []
             seen_ent: set[str] = set()
             if mem_matched_global:
-                for ent in turn_global_entities.get(turn.index, ()):
+                for ent in turn_globals[t_pos]:
                     if ent in mem_matched_global and ent not in seen_ent:
                         seen_ent.add(ent)
                         ent_hits.append(ent)
-            for ent in local_entities:
-                if ent in turn.normalized or ent in turn.compact:
+            if local_entities:
+                l_cache = local_ent_turn_cache[t_pos]
+                matched_local = l_cache.get(local_entities)
+                if matched_local is None:
+                    t_norm = turn.normalized
+                    t_comp = turn.compact
+                    matched_local = tuple(ent for ent in local_entities if ent in t_norm or ent in t_comp)
+                    l_cache[local_entities] = matched_local
+                for ent in matched_local:
                     if ent not in seen_ent:
                         seen_ent.add(ent)
                         ent_hits.append(ent)

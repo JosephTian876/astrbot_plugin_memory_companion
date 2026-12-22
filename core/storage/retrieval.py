@@ -33,8 +33,11 @@ from .common import (
     _source_interval_sql,
     _text_fingerprint,
 )
-from .fts_hydration import can_use_cache_first_hydration, fts_candidate_records_cache_first
-from .revision_ddl import read_memories_content_revision_sync
+from .fts_hydration import (
+    can_use_cache_first_hydration, can_use_current_window_cache_first, can_use_materialized_cache_first,
+    current_window_candidate_records_cache_first, fts_candidate_records_cache_first, materialized_candidate_records_cache_first,
+)
+from .revision_ddl import note_record_light_cache_base_rev, read_memories_content_revision_sync
 
 
 class StoreRetrievalMixin:
@@ -1917,12 +1920,9 @@ class StoreRetrievalMixin:
                 if row_id not in cache and len(cache) >= _RECORD_LIGHT_CACHE_MAX_ENTRIES:
                     cache.pop(next(iter(cache)))
                 cache[row_id] = _RecordLightCacheEntry(
-                    updated_at,
-                    metadata_digest,
-                    tags_digest,
-                    template,
-                    rev,
+                    updated_at, metadata_digest, tags_digest, template, rev,
                 )
+                note_record_light_cache_base_rev(self, rev)
         return rec
 
     def _cached_embedding_text_hash(
@@ -2017,7 +2017,11 @@ class StoreRetrievalMixin:
                     if isinstance(mat_cache, dict):
                         cached_ranked = mat_cache.get(mat_key)
             if cached_ranked is None:
-                ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
+                ranked_hydrated = materialized_candidate_records_cache_first(self, conn, materialize_limit, include_pending, revision=bundle_revision) if can_use_materialized_cache_first(self, bundle_revision) else None
+                if ranked_hydrated is None:
+                    ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
+            else:
+                ranked_hydrated = None
             cw_strict = bool(current_window.get("strict_session_only", False))
             cw_scope = clean_text(current_window.get("scope", ""), 40)
             cw_session = clean_text(current_window.get("session_id", ""), 200)
@@ -2037,7 +2041,11 @@ class StoreRetrievalMixin:
                     cw_cache = self.__dict__.get("_current_window_bundle_cache")
                     if isinstance(cw_cache, dict):
                         cached_cw = cw_cache.get(cw_key)
-            if cached_cw is None:
+            cw_hydrated = current_window_candidate_records_cache_first(
+                self, conn, cw_scope, cw_session, cw_user, cw_group, cw_limit, include_pending,
+                cw_subject_person, cw_assurance, strict_session_only=cw_strict, revision=bundle_revision,
+            ) if (cached_cw is None and can_use_current_window_cache_first(self, bundle_revision)) else None
+            if cached_cw is None and cw_hydrated is None:
                 current_window_rows = self._current_window_candidate_rows(
                     conn, cw_scope, cw_session, cw_user, cw_group, cw_limit,
                     include_pending, cw_subject_person, cw_assurance, strict_session_only=cw_strict,
@@ -2104,18 +2112,14 @@ class StoreRetrievalMixin:
         if cached_ranked is not None:
             ranked_candidates = list(cached_ranked)
         else:
-            ranked_candidates = [
-                self._cached_from_row_light(row, revision=bundle_revision, copy=False)
-                for row in ranked_rows
-            ]
+            ranked_candidates = (
+                ranked_hydrated if ranked_hydrated is not None
+                else [self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in ranked_rows]
+            )
             if bundle_revision:
                 with mat_cache_lock:
-                    mat_cache = self.__dict__.get("_materialized_bundle_cache")
-                    if not isinstance(mat_cache, dict):
-                        mat_cache = {}
-                        self._materialized_bundle_cache = mat_cache
-                    stale = [k for k in mat_cache if k[0] != bundle_revision]
-                    for k in stale:
+                    mat_cache = self.__dict__.setdefault("_materialized_bundle_cache", {})
+                    for k in [k for k in mat_cache if k[0] != bundle_revision]:
                         mat_cache.pop(k, None)
                     if len(mat_cache) >= 8:
                         mat_cache.pop(next(iter(mat_cache)))
@@ -2123,18 +2127,14 @@ class StoreRetrievalMixin:
         if cached_cw is not None:
             current_window_candidates = list(cached_cw)
         else:
-            current_window_candidates = [
-                self._cached_from_row_light(row, revision=bundle_revision, copy=False)
-                for row in current_window_rows
-            ]
+            current_window_candidates = (
+                cw_hydrated if cw_hydrated is not None
+                else [self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in current_window_rows]
+            )
             if bundle_revision:
                 with mat_cache_lock:
-                    cw_cache = self.__dict__.get("_current_window_bundle_cache")
-                    if not isinstance(cw_cache, dict):
-                        cw_cache = {}
-                        self._current_window_bundle_cache = cw_cache
-                    stale_cw = [k for k in cw_cache if k[0] != bundle_revision]
-                    for k in stale_cw:
+                    cw_cache = self.__dict__.setdefault("_current_window_bundle_cache", {})
+                    for k in [k for k in cw_cache if k[0] != bundle_revision]:
                         cw_cache.pop(k, None)
                     if len(cw_cache) >= 32:
                         cw_cache.pop(next(iter(cw_cache)))

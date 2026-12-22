@@ -414,7 +414,7 @@ class StoreVectorsMixin:
         return prewarm_multi_turn_anchors(
             entries,
             haystack_cache=getattr(self, "haystack_cache", None),
-            max_entries=8192,
+            max_entries=16384,
             cancelled=cancelled,
         )
 
