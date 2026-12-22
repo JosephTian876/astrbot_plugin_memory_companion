@@ -19,6 +19,13 @@ except ImportError:
 
 ROOT = bootstrap_package()
 
+from astrbot_plugin_memory_companion.core.csls_index import (  # noqa: E402
+    ensure_csls_index,
+)
+from astrbot_plugin_memory_companion.core.memory_lifecycle import (  # noqa: E402
+    evaluate_memory_lifecycle,
+    is_memory_lifecycle_eligible,
+)
 from astrbot_plugin_memory_companion.core.models import (  # noqa: E402
     EntityRef,
     MemoryRecord,
@@ -26,11 +33,19 @@ from astrbot_plugin_memory_companion.core.models import (  # noqa: E402
     memory_embedding_text_hash,
 )
 from astrbot_plugin_memory_companion.core.multi_turn_window import (  # noqa: E402
+    build_memory_haystack,
     build_multi_turn_window,
     clear_multi_turn_anchor_cache,
     cosine_similarity_vectors,
     lightweight_anchor_vector,
+    prewarm_multi_turn_anchors,
     score_candidates_across_turns,
+)
+from astrbot_plugin_memory_companion.core.storage.fts_hydration import (  # noqa: E402
+    fts_candidate_records_cache_first,
+)
+from astrbot_plugin_memory_companion.core.storage.revision_ddl import (  # noqa: E402
+    read_memories_content_revision_sync,
 )
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService  # noqa: E402
 from astrbot_plugin_memory_companion.core.source_query import (  # noqa: E402
@@ -564,6 +579,238 @@ class LosslessVectorAccelAndSourcesCursorTests(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(expected_ids, sorted(out.keys()))
             for mid in expected_ids:
                 self.assertEqual(outputs[0][mid].score, out[mid].score)
+
+    async def test_memories_content_revision_decoupled_from_embeddings_and_cache_first_fts_exact(
+        self,
+    ) -> None:
+        store = self.service.store
+        now_iso = datetime(2026, 12, 22, 1, 0, 0, tzinfo=timezone.utc).isoformat()
+        for i in range(12):
+            await store.insert_memory(
+                MemoryRecord(
+                    id=f"mcr-mem-{i}",
+                    memory_type="conversation_summary",
+                    subject=EntityRef(kind="user", id="u-1", name="林川"),
+                    object=EntityRef(kind="group", id="g-mcr", name="琴房群"),
+                    scope="group",
+                    session_id="qq:GroupMessage:g-mcr",
+                    platform="qq",
+                    group_id="g-mcr",
+                    visibility="group_public",
+                    lifecycle="stable_memory",
+                    owner_bot_id="bot_1",
+                    content=f"下午在琴房喝冰拿铁配焦糖布丁并练习肖邦夜曲第{i}首",
+                    tags=["琴房", "冰拿铁", "肖邦"],
+                    importance=round(0.4 + 0.04 * i, 3),
+                    occurred_at=now_iso,
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                    metadata={"owner_bot_id": "bot_1", "topics": ["钢琴", "甜点"]},
+                ).ensure_defaults()
+            )
+
+        with store._read_conn_sync() as conn:
+            rev_before = read_memories_content_revision_sync(conn)
+        self.assertTrue(rev_before.startswith("mc:"))
+
+        # Warm bundle caches + _record_light_cache
+        b1 = await store.list_retrieval_candidate_bundle(
+            materialize_limit=50,
+            current_window={"scope": "group", "session_id": "qq:GroupMessage:g-mcr", "group_id": "g-mcr", "user_id": "u-1", "bot_id": "bot_1", "limit": 20},
+            fts_terms=["琴房", "冰拿铁", "肖邦"],
+            fts_limit=20,
+            keyword_terms=["琴房", "冰拿铁"],
+            keyword_limit=20,
+            keyword_fallback_min_fts=5,
+            time_window=None,
+            include_pending=False,
+        )
+        self.assertGreaterEqual(len(b1["fts_candidates"]), 12)
+
+        # Upserting an embedding or ACL rule MUST NOT advance memories_content_revision!
+        rec0 = await store.get_memory("mcr-mem-0")
+        assert rec0 is not None
+        await store.upsert_memory_embedding(
+            memory_id=rec0.id,
+            provider_id="test_emb",
+            text_hash=memory_embedding_text_hash(rec0, max_chars=1200),
+            vector=_unit_vec(1, 32),
+        )
+        await store.upsert_acl_rule(
+            owner_scope="group", owner_id="g-other", reader_scope="group", reader_id="g-mcr", effect="allow"
+        )
+        with store._read_conn_sync() as conn:
+            rev_after_emb = read_memories_content_revision_sync(conn)
+        self.assertEqual(rev_before, rev_after_emb)
+
+        # Bundle caches MUST stay warm without calling _materialized_candidate_rows again!
+        with patch.object(
+            store,
+            "_materialized_candidate_rows",
+            side_effect=AssertionError("materialized cache must stay warm across embedding/ACL writes"),
+        ):
+            b2 = await store.list_retrieval_candidate_bundle(
+                materialize_limit=50,
+                current_window={"scope": "group", "session_id": "qq:GroupMessage:g-mcr", "group_id": "g-mcr", "user_id": "u-1", "bot_id": "bot_1", "limit": 20},
+                fts_terms=["琴房", "冰拿铁", "肖邦"],
+                fts_limit=20,
+                keyword_terms=["琴房", "冰拿铁"],
+                keyword_limit=20,
+                keyword_fallback_min_fts=5,
+                time_window=None,
+                include_pending=False,
+            )
+        self.assertEqual([m.id for m in b1["fts_candidates"]], [m.id for m in b2["fts_candidates"]])
+
+        # Compare cache-first FTS hydration directly against full-row FTS hydration
+        with store._read_conn_sync() as conn:
+            full_rows = store._fts_candidate_rows(conn, ["琴房", "冰拿铁", "肖邦"], 20, False, allow_cross_window=True)
+            full_recs = [store._cached_from_row_light(r, revision=rev_after_emb, copy=False) for r in full_rows]
+            fast_recs = fts_candidate_records_cache_first(
+                store, conn, ["琴房", "冰拿铁", "肖邦"], 20, False, revision=rev_after_emb, allow_cross_window=True
+            )
+        self.assertEqual([m.id for m in full_recs], [m.id for m in fast_recs])
+        self.assertEqual([m.content for m in full_recs], [m.content for m in fast_recs])
+        self.assertEqual([m.metadata for m in full_recs], [m.metadata for m in fast_recs])
+
+        # Inserting a real memory MUST advance memories_content_revision immediately
+        await store.insert_memory(
+            MemoryRecord(
+                id="mcr-mem-new",
+                memory_type="conversation_summary",
+                subject=EntityRef(kind="user", id="u-1", name="林川"),
+                object=EntityRef(kind="group", id="g-mcr", name="琴房群"),
+                scope="group",
+                session_id="qq:GroupMessage:g-mcr",
+                platform="qq",
+                group_id="g-mcr",
+                visibility="group_public",
+                lifecycle="stable_memory",
+                owner_bot_id="bot_1",
+                content="新增记忆验证内容修订号递增",
+                tags=["琴房"],
+                occurred_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ).ensure_defaults()
+        )
+        with store._read_conn_sync() as conn:
+            rev_after_insert = read_memories_content_revision_sync(conn)
+        self.assertNotEqual(rev_before, rev_after_insert)
+
+    def test_is_memory_lifecycle_eligible_matches_evaluate_memory_lifecycle_exhaustively(self) -> None:
+        now = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+        ctx = SessionContext(
+            session_id="qq:GroupMessage:g1",
+            scope="group",
+            platform="qq",
+            user_id="u1",
+            user_name="林川",
+            group_id="g1",
+            bot_id="bot_1",
+            persona_id="p_main",
+            message_text="测试",
+        )
+        cases = [
+            MemoryRecord(id="lc-1", content="正常记忆", owner_bot_id="bot_1", metadata={"persona_id": "p_main"}),
+            MemoryRecord(id="lc-2", content="过期记忆", owner_bot_id="bot_1", valid_to=(now - timedelta(seconds=10)).isoformat()),
+            MemoryRecord(id="lc-3", content="未开始记忆", owner_bot_id="bot_1", valid_from=(now + timedelta(seconds=60)).isoformat()),
+            MemoryRecord(id="lc-4", content="限制敏感记忆", owner_bot_id="bot_1", sensitivity="restricted"),
+            MemoryRecord(id="lc-5", content="其他机器人", owner_bot_id="bot_other"),
+            MemoryRecord(id="lc-6", content="平台标签回退", owner_bot_id="qq", platform="qq"),
+            MemoryRecord(id="lc-7", content="不同人设", owner_bot_id="bot_1", metadata={"persona_id": "p_other"}),
+            MemoryRecord(id="lc-8", content="旧版人设", owner_bot_id="bot_1", metadata={"persona_id": "legacy"}),
+            MemoryRecord(id="lc-9", content="已替代", owner_bot_id="bot_1", validity_status="superseded"),
+            MemoryRecord(id="lc-10", content="模糊纠错过期", owner_bot_id="bot_1", metadata={"stale": True, "stale_reason": "fuzzy_correction_cascade"}),
+            MemoryRecord(id="lc-11", content="元数据到期", owner_bot_id="bot_1", metadata={"expires_at": (now - timedelta(minutes=1)).isoformat()}),
+            MemoryRecord(id="lc-12", content="未来有效", owner_bot_id="bot_1", valid_to=(now + timedelta(hours=2)).isoformat()),
+        ]
+        for mem in cases:
+            for admin_flag in (False, True):
+                expected = evaluate_memory_lifecycle(mem, ctx, now=now, admin_read_all=admin_flag).eligible
+                actual = is_memory_lifecycle_eligible(mem, ctx, now=now, admin_read_all=admin_flag)
+                self.assertEqual(expected, actual, f"{mem.id} admin={admin_flag}")
+
+    def test_csls_dense_view_zero_copy_matches_tiled_reference_and_isolates_nan(self) -> None:
+        np = _numpy()
+        if np is None:
+            self.skipTest("numpy unavailable")
+        dim = 64
+        n_rows = 120
+        refs = tuple(
+            VectorRef(memory_id=f"csls-{i}", updated_at="2026-12-22T00:00:00Z", text_hash=f"h-{i}", memory_type="conversation_summary")
+            for i in range(n_rows)
+        )
+        vecs = [_unit_vec(i, dim) for i in range(n_rows)]
+        mat = np.asarray(vecs, dtype=np.float32)
+        mat[7, 3] = np.nan  # Corrupt row must be isolated cleanly
+        parent = VectorBlock.from_array(refs, mat)
+        dense_idx = [i for i in range(n_rows) if i % 4 != 0]
+        view = VectorBlock.from_view(tuple(refs[i] for i in dense_idx), parent, dense_idx)
+        idx = ensure_csls_index(
+            self.service.store,
+            scope_key=("scope", "test"),
+            vector_revision="rev1",
+            cache_epoch=1,
+            blocks=[view],
+            k=8,
+        )
+        self.assertIsNotNone(idx)
+        assert idx is not None
+
+        q = _unit_vec(12, dim)
+        fast_pairs, fast_raw, fast_csls = idx.select_top_k_across_blocks([view], q, top_k=15, threshold=-1.0)
+        self.assertNotIn("csls-7", fast_raw)
+
+        # Force fallback tiled path by hiding _block_scores_array -> None
+        with patch("astrbot_plugin_memory_companion.core.vector_search._block_scores_array", return_value=None):
+            ref_pairs, ref_raw, ref_csls = idx.select_top_k_across_blocks([view], q, top_k=15, threshold=-1.0)
+        self.assertEqual([r.memory_id for _, r in ref_pairs], [r.memory_id for _, r in fast_pairs])
+        for mid, sc in ref_csls.items():
+            self.assertLessEqual(abs(sc - fast_csls[mid]), 1e-5)
+
+    def test_prewarm_multi_turn_anchors_populates_caches_and_matches_cold_reference(self) -> None:
+        now_iso = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc).isoformat()
+        cands = [
+            MemoryRecord(
+                id=f"pw-mtw-{i}",
+                memory_type="conversation_summary",
+                subject=EntityRef(kind="user", id="u-1", name="林川"),
+                object=EntityRef(kind="group", id="g-pw", name="琴房群"),
+                scope="group",
+                session_id="qq:GroupMessage:g-pw",
+                platform="qq",
+                group_id="g-pw",
+                visibility="group_public",
+                lifecycle="stable_memory",
+                owner_bot_id="bot_1",
+                content=f"今天在琴房练肖邦夜曲喝冰拿铁配焦糖布丁第{i}次记录",
+                tags=["琴房", "肖邦"],
+                importance=round(0.3 + 0.02 * i, 3),
+                occurred_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            for i in range(25)
+        ]
+        plan = build_multi_turn_window("哈哈", ["琴房练肖邦和冰拿铁"], max_turns=5)
+
+        clear_multi_turn_anchor_cache()
+        ref = score_candidates_across_turns(plan, cands, haystack_fn=build_memory_haystack)
+
+        clear_multi_turn_anchor_cache()
+        self.service.store.haystack_cache.clear()
+        warmed = prewarm_multi_turn_anchors(cands, haystack_cache=self.service.store.haystack_cache, max_entries=64)
+        self.assertEqual(25, warmed)
+        got = score_candidates_across_turns(
+            plan,
+            cands,
+            haystack_fn=lambda m: self.service.store.haystack_cache.get((m.id, m.updated_at)) or build_memory_haystack(m),
+        )
+        self.assertEqual(set(ref.keys()), set(got.keys()))
+        for mid in ref:
+            self.assertEqual(ref[mid].score, got[mid].score)
+            self.assertEqual(ref[mid].anchor_cosine, got[mid].anchor_cosine)
 
 
 if __name__ == "__main__":

@@ -176,7 +176,7 @@ class StoreConnectionMixin:
         self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
         self._core_memory_invalidation_lock = threading.Lock()
         self._core_memory_invalidation_callbacks: dict[str, Callable[..., None]] = {}
-        self.haystack_cache = SharedTextCache(4096)
+        self.haystack_cache = SharedTextCache(16384)
         self._last_wal_health: dict[str, Any] = {}
         self._last_database_error: dict[str, Any] = {}
         self._last_recovery_failure: dict[str, Any] = {}

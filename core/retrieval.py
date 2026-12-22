@@ -35,7 +35,12 @@ from .latency import (
     bounded_model_call_timeout_ms,
     exclude_model_call_wait,
 )
-from .memory_lifecycle import LifecycleScore, apply_lifecycle_score, evaluate_memory_lifecycle
+from .memory_lifecycle import (
+    LifecycleScore,
+    apply_lifecycle_score,
+    evaluate_memory_lifecycle,
+    is_memory_lifecycle_eligible,
+)
 from .models import (
     MemoryRecord,
     SearchResult,
@@ -3070,7 +3075,12 @@ class RetrievalEngine:
         ]
         if not term_pool:
             term_pool = [memory for memory, _reason, _lc in searchable]
-        term_stats, average_doc_len = self._term_document_stats(term_pool, expanded_terms)
+        precomputed_haystacks: dict[int, str] = {
+            id(memory): self._haystack(memory) for memory, _reason, _lc in searchable
+        }
+        term_stats, average_doc_len = self._term_document_stats(
+            term_pool, expanded_terms, _precomputed_haystacks=precomputed_haystacks
+        )
         route_families_by_id = {
             memory_id: self._route_families(sources)
             for memory_id, sources in candidate_sources.items()
@@ -3132,7 +3142,7 @@ class RetrievalEngine:
             score_candidates_across_turns(
                 window_plan,
                 [memory for memory, _reason, _lc in searchable],
-                haystack_fn=self._haystack,
+                haystack_fn=lambda m: precomputed_haystacks.get(id(m)) or self._haystack(m),
                 entity_labels=window_entity_labels,
             )
             if window_plan is not None and window_plan.has_earlier_turns and searchable
@@ -3165,6 +3175,7 @@ class RetrievalEngine:
                 out_breakdown=breakdown,
                 _precomputed_base_terms=precomputed_base_terms,
                 _precomputed_exact_phrases=precomputed_exact_phrases,
+                _precomputed_haystack=precomputed_haystacks.get(id(memory)),
             )
             win_assoc = window_associations.get(memory_id)
             if (
@@ -3803,19 +3814,25 @@ class RetrievalEngine:
                         acl_state.clear()
                         acl_state.update(current_acl_state)
                 selection_time = datetime.now(timezone.utc)
+                ctx_bot_clean = clean_text(getattr(ctx, "bot_id", ""), 160)
+                ctx_persona_clean = clean_text(getattr(ctx, "persona_id", ""), 96)
+                admin_read_flag = bool(getattr(self.policy, "admin_read_all", False))
 
                 def eligible(memory: MemoryRecord) -> bool:
                     visible, blocked = self._search_visibility_reason(
                         memory, ctx, current_acl_state, ctx_env=ctx_env
                     )
                     return bool(
-                        visible and not blocked
-                        and evaluate_memory_lifecycle(
+                        visible
+                        and not blocked
+                        and is_memory_lifecycle_eligible(
                             memory,
                             ctx,
                             now=selection_time,
-                            admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
-                        ).eligible
+                            admin_read_all=admin_read_flag,
+                            context_bot_id=ctx_bot_clean,
+                            context_persona_id=ctx_persona_clean,
+                        )
                     )
 
                 try:
@@ -5471,7 +5488,11 @@ class RetrievalEngine:
             start = index + term_len
 
     def _term_document_stats(
-        self, memories: list[MemoryRecord], terms: list[str]
+        self,
+        memories: list[MemoryRecord],
+        terms: list[str],
+        *,
+        _precomputed_haystacks: Mapping[int, str] | None = None,
     ) -> tuple[dict[str, float], float]:
         """返回 (IDF 表, 平均文档长度)，供 BM25 做长度归一化（R1）。
 
@@ -5485,7 +5506,13 @@ class RetrievalEngine:
         dfs = dict.fromkeys(terms, 0)
         total_length = 0
         for memory in memories:
-            haystack = self._haystack(memory)
+            haystack = (
+                _precomputed_haystacks.get(id(memory))
+                if _precomputed_haystacks is not None
+                else None
+            )
+            if haystack is None:
+                haystack = self._haystack(memory)
             total_length += len("".join(haystack.split()))
             for term in terms:
                 if self._term_frequency(haystack, term) > 0:
@@ -5510,49 +5537,18 @@ class RetrievalEngine:
             shared.put(cache_key, haystack)
             return
         with self._haystack_cache_lock:
-            if len(self._haystack_cache) >= 4096:
+            if len(self._haystack_cache) >= 16384:
                 self._haystack_cache.clear()
             self._haystack_cache[cache_key] = haystack
 
     def _haystack(self, memory: MemoryRecord) -> str:
-        from .topic_segmentation import extract_association_search_parts
+        from .multi_turn_window import build_memory_haystack
 
         cache_key = (memory.id, memory.updated_at)
         cached = self._cached_haystack(cache_key)
         if cached is not None:
             return cached
-        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
-        ps = clean_text(metadata.get("persona_summary", ""), 1000)
-        metadata_text_parts = [
-            metadata.get("canonical_summary", ""),
-            ps if ps and ps != clean_text(memory.content, 1000) else "",
-            metadata.get("profile_dimension", ""),
-            metadata.get("profile_value", ""),
-            metadata.get("normalized_value", ""),
-            " ".join(str(item) for item in metadata.get("key_facts", []) if item)
-            if isinstance(metadata.get("key_facts"), list)
-            else "",
-            " ".join(str(item) for item in metadata.get("topics", []) if item)
-            if isinstance(metadata.get("topics"), list)
-            else "",
-            " ".join(str(item) for item in metadata.get("participants", []) if item)
-            if isinstance(metadata.get("participants"), list)
-            else "",
-            " ".join(extract_association_search_parts(metadata.get("associations"), max_items=8)),
-        ]
-        haystack = " ".join(
-            [
-                memory.content,
-                memory.evidence,
-                " ".join(memory.tags),
-                " ".join(clean_text(part, 1000) for part in metadata_text_parts if clean_text(part, 1000)),
-                memory.subject.name,
-                memory.subject.id,
-                memory.object.name,
-                memory.object.id,
-                memory.group_id,
-            ]
-        ).lower()
+        haystack = build_memory_haystack(memory)
         self._cache_haystack(cache_key, haystack)
         return haystack
 
@@ -5782,8 +5778,9 @@ class RetrievalEngine:
         out_breakdown: dict[str, Any] | None = None,
         _precomputed_base_terms: list[str] | None = None,
         _precomputed_exact_phrases: list[str] | None = None,
+        _precomputed_haystack: str | None = None,
     ) -> tuple[float, str]:
-        haystack = self._haystack(memory)
+        haystack = _precomputed_haystack if _precomputed_haystack is not None else self._haystack(memory)
         compact_haystack = "".join(haystack.split())
         # Keep pure user-query terms strictly separated from 1-hop graph expansion terms
         # so graph-only hits never double-count into BM25 or claim fake cross-channel agreement.

@@ -296,7 +296,7 @@ def extract_explicit_owner_bot_id(record: Any) -> str:
     return col_owner or meta_owner
 
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=16384)
 def _cached_record_scope_envelope(
     owner_bot_id_raw: Any,
     scope_raw: Any,

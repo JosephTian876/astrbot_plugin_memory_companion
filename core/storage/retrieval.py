@@ -33,6 +33,8 @@ from .common import (
     _source_interval_sql,
     _text_fingerprint,
 )
+from .fts_hydration import can_use_cache_first_hydration, fts_candidate_records_cache_first
+from .revision_ddl import read_memories_content_revision_sync
 
 
 class StoreRetrievalMixin:
@@ -2003,12 +2005,11 @@ class StoreRetrievalMixin:
         with self._read_conn_sync() as conn:
             lock_acquired_at = time.perf_counter()
             try:
-                rev_row = conn.execute(
-                    "SELECT revision FROM retrieval_revision WHERE singleton=1"
-                ).fetchone()
-                bundle_revision = str(int(rev_row["revision"] or 0)) if rev_row else ""
+                rev_row = conn.execute("SELECT revision FROM retrieval_revision WHERE singleton=1").fetchone()
+                fallback_rev = str(int(rev_row["revision"] or 0)) if rev_row else ""
             except sqlite3.OperationalError:
-                bundle_revision = ""
+                fallback_rev = ""
+            bundle_revision = read_memories_content_revision_sync(conn, fallback_rev)
             mat_key = (bundle_revision, max(1, int(materialize_limit)), bool(include_pending))
             if bundle_revision:
                 with mat_cache_lock:
@@ -2026,16 +2027,8 @@ class StoreRetrievalMixin:
             cw_subject_person = clean_text(current_window.get("subject_person_id", ""), 80)
             cw_assurance = clean_text(current_window.get("identity_assurance", ""), 40)
             cw_key = (
-                bundle_revision,
-                cw_scope,
-                cw_session,
-                cw_user,
-                cw_group,
-                cw_limit,
-                bool(include_pending),
-                cw_subject_person,
-                cw_assurance,
-                cw_strict,
+                bundle_revision, cw_scope, cw_session, cw_user, cw_group, cw_limit,
+                bool(include_pending), cw_subject_person, cw_assurance, cw_strict,
             )
             cached_cw: list[MemoryRecord] | None = None
             current_window_rows: list[Any] = []
@@ -2046,23 +2039,13 @@ class StoreRetrievalMixin:
                         cached_cw = cw_cache.get(cw_key)
             if cached_cw is None:
                 current_window_rows = self._current_window_candidate_rows(
-                    conn,
-                    cw_scope,
-                    cw_session,
-                    cw_user,
-                    cw_group,
-                    cw_limit,
-                    include_pending,
-                    cw_subject_person,
-                    cw_assurance,
-                    strict_session_only=cw_strict,
+                    conn, cw_scope, cw_session, cw_user, cw_group, cw_limit,
+                    include_pending, cw_subject_person, cw_assurance, strict_session_only=cw_strict,
                 )
             cw_admin = bool(current_window.get("admin_read_all", False))
-            fts_rows = self._fts_candidate_rows(
-                conn,
-                fts_terms,
-                fts_limit,
-                include_pending,
+            fts_hydrated: list[MemoryRecord] | None = None
+            fts_rows: list[Any] = []
+            fts_kw = dict(
                 owner_bot_id="" if cw_admin else clean_text(current_window.get("bot_id", ""), 120),
                 scope="" if cw_admin else clean_text(current_window.get("scope", ""), 40),
                 group_id="" if cw_admin else clean_text(current_window.get("group_id", ""), 120),
@@ -2072,7 +2055,15 @@ class StoreRetrievalMixin:
                 strict_session_only=cw_strict,
                 allow_cross_window=bool(current_window.get("allow_cross_window", False) or cw_admin),
             )
-            keyword_fallback_used = len(fts_rows) < max(0, int(keyword_fallback_min_fts or 0))
+            if can_use_cache_first_hydration(self, bundle_revision):
+                fts_hydrated = fts_candidate_records_cache_first(
+                    self, conn, fts_terms, fts_limit, include_pending, revision=bundle_revision, **fts_kw
+                )
+            else:
+                fts_rows = self._fts_candidate_rows(conn, fts_terms, fts_limit, include_pending, **fts_kw)
+            keyword_fallback_used = (len(fts_hydrated) if fts_hydrated is not None else len(fts_rows)) < max(
+                0, int(keyword_fallback_min_fts or 0)
+            )
             keyword_rows = (
                 self._keyword_candidate_rows(conn, keyword_terms, keyword_limit, include_pending)
                 if keyword_fallback_used
@@ -2151,9 +2142,11 @@ class StoreRetrievalMixin:
         parsed = {
             "ranked_candidates": ranked_candidates,
             "current_window_candidates": current_window_candidates,
-            "fts_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in fts_rows
-            ],
+            "fts_candidates": (
+                fts_hydrated
+                if fts_hydrated is not None
+                else [self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in fts_rows]
+            ),
             "keyword_candidates": [
                 self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in keyword_rows
             ],

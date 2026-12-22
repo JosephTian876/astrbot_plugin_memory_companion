@@ -97,6 +97,9 @@ class CslsNeighborhoodIndex:
     densities: Mapping[str, float]
     median_density: float
     mean_density: float
+    _block_rt_cache: dict[int, tuple[Any, Any]] = field(
+        default_factory=dict, repr=False, compare=False, hash=False
+    )
 
     @property
     def ready(self) -> bool:
@@ -174,15 +177,73 @@ class CslsNeighborhoodIndex:
         densities = self.densities
         thr = float(threshold)
 
+        from .vector_search import _block_scores_array
+
         # Heap of (raw_csls, calibrated, raw_cos, memory_id, ref)
         best: list[tuple[float, float, float, str, Any]] = []
+        rt_cache = self._block_rt_cache
 
         for blk in blocks:
             refs = getattr(blk, "refs", None)
             if not refs or int(getattr(blk, "dimension", 0) or 0) != q_dim:
                 continue
-            blk_mat = getattr(blk, "matrix", None)
-            if np is not None and blk_mat is not None and q_arr is not None:
+            raw_sims_fast = (
+                _block_scores_array(blk, q_unit)
+                if (np is not None and q_arr is not None and hasattr(blk, "is_view"))
+                else None
+            )
+            if np is not None and raw_sims_fast is not None:
+                raw_sims_f32 = (
+                    raw_sims_fast
+                    if raw_sims_fast.dtype == np.float32
+                    else raw_sims_fast.astype(np.float32, copy=False)
+                )
+                rk = id(refs)
+                cached_rt = rt_cache.get(rk)
+                if cached_rt is not None and cached_rt[0] is refs:
+                    r_t = cached_rt[1]
+                else:
+                    r_t = np.fromiter(
+                        (float(densities.get(ref.memory_id, med)) for ref in refs),
+                        dtype=np.float32,
+                        count=len(refs),
+                    )
+                    if len(rt_cache) >= 256:
+                        rt_cache.clear()
+                    rt_cache[rk] = (refs, r_t)
+                raw_csls_arr = 2.0 * raw_sims_f32 - r_t
+                cal_arr = np.clip(0.5 * (raw_csls_arr + med), 0.0, 1.0)
+                mask = np.isfinite(raw_sims_f32) & (raw_sims_f32 >= thr)
+                if excluded_types or ref_filter is not None:
+                    elig_mask = np.fromiter(
+                        (
+                            (not excluded_types or ref.memory_type not in excluded_types)
+                            and (ref_filter is None or bool(ref_filter(ref)))
+                            for ref in refs
+                        ),
+                        dtype=bool,
+                        count=len(refs),
+                    )
+                    mask = mask & elig_mask
+                idx_hits = np.flatnonzero(mask)
+                if idx_hits.size > 0:
+                    if idx_hits.size > cap * 2:
+                        sub_scores = raw_csls_arr[idx_hits]
+                        part = np.argpartition(sub_scores, idx_hits.size - cap)[-cap:]
+                        idx_hits = idx_hits[part]
+                    for local_idx in idx_hits.tolist():
+                        ref = refs[local_idx]
+                        best.append(
+                            (
+                                float(raw_csls_arr[local_idx]),
+                                float(cal_arr[local_idx]),
+                                float(raw_sims_f32[local_idx]),
+                                ref.memory_id,
+                                ref,
+                            )
+                        )
+            elif np is not None and getattr(blk, "matrix", None) is not None and q_arr is not None:
+                blk_mat = getattr(blk, "matrix", None)
                 # Tile large blocks so float16 -> float32 stays bounded in RAM and NaN/Inf safe.
                 n_blk = len(refs)
                 for start in range(0, n_blk, CSLS_TILE_ROWS):

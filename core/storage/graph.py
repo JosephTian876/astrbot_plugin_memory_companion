@@ -1627,19 +1627,26 @@ class StoreGraphMixin:
         )
 
         with self._read_conn_sync() as conn:
+            from .graph_cache import read_subgraph_cache_token, subgraph_cache_get, subgraph_cache_put
+            import time as _time
+            now_ts = _time.time()
+            cache_key = (
+                read_subgraph_cache_token(conn), env.owner_bot_id, env.persona_id, env.scope,
+                env.group_id, env.session_id, env.user_id, bool(env.strict_session_only),
+                bool(allow_group_public_in_private), node_cap, edge_cap, link_cap, thread_cap,
+            )
+            cached_sub = subgraph_cache_get(self, cache_key, now_ts)
+            if cached_sub is not None:
+                return cached_sub
+            raw_valid_tos: list[Any] = []
             node_rows = conn.execute(
-                f"""
-                SELECT n.id, n.node_type, n.node_key, n.label, n.confidence,
-                       n.scope, n.session_id, n.group_id, n.owner_bot_id,
-                       n.persona_id, n.visibility, n.metadata
-                FROM knowledge_nodes n
-                WHERE 1 = 1 {node_filter}
-                ORDER BY n.updated_at DESC
-                LIMIT ?
-                """,
+                f"SELECT n.id, n.node_type, n.node_key, n.label, n.confidence, "
+                f"n.scope, n.session_id, n.group_id, n.owner_bot_id, n.persona_id, n.visibility, n.metadata "
+                f"FROM knowledge_nodes n WHERE 1 = 1 {node_filter} ORDER BY n.updated_at DESC LIMIT ?",
                 [*node_params, node_cap],
             ).fetchall()
             if not node_rows:
+                subgraph_cache_put(self, cache_key, empty, raw_valid_tos=raw_valid_tos, now_ts=now_ts)
                 return empty
 
             nodes: list[dict[str, Any]] = []
@@ -1762,16 +1769,13 @@ class StoreGraphMixin:
                     allow_group_public_in_private=allow_group_public_in_private,
                 ):
                     continue
-                edges.append(
-                    {
-                        "source_node_id": src_id,
-                        "target_node_id": dst_id,
-                        "relation_type": clean_text(row["relation_type"], 64),
-                        "source_memory_id": src_mem_id,
-                        "evidence": clean_text(row["evidence"], 160),
-                        "confidence": float(row["confidence"] or 0.5),
-                    }
-                )
+                if mem_present and row["mem_valid_to"]:
+                    raw_valid_tos.append(row["mem_valid_to"])
+                edges.append({
+                    "source_node_id": src_id, "target_node_id": dst_id,
+                    "relation_type": clean_text(row["relation_type"], 64), "source_memory_id": src_mem_id,
+                    "evidence": clean_text(row["evidence"], 160), "confidence": float(row["confidence"] or 0.5),
+                })
 
             person_links: list[dict[str, Any]] = []
             if link_cap > 0 and env.owner_bot_id:
@@ -1807,13 +1811,13 @@ class StoreGraphMixin:
                             allow_shared_seed=False,
                         ):
                             continue
-                        person_links.append(
-                            {
-                                "memory_id": str(lrow["memory_id"]),
-                                "user_id": clean_text(lrow["user_id"], 120),
-                                "link_role": clean_text(lrow["link_role"], 32),
-                            }
-                        )
+                        if lrow["valid_to"]:
+                            raw_valid_tos.append(lrow["valid_to"])
+                        person_links.append({
+                            "memory_id": str(lrow["memory_id"]),
+                            "user_id": clean_text(lrow["user_id"], 120),
+                            "link_role": clean_text(lrow["link_role"], 32),
+                        })
                 except sqlite3.OperationalError:
                     person_links = []
 
@@ -1833,23 +1837,17 @@ class StoreGraphMixin:
                         (env.session_id, env.session_id, thread_cap),
                     ).fetchall()
                     for trow in t_rows:
-                        cross_window_threads.append(
-                            {
-                                "id": str(trow["id"]),
-                                "topic": clean_text(trow["topic"], 120),
-                                "from_session": clean_text(trow["from_session"], 120),
-                                "to_session": clean_text(trow["to_session"], 120),
-                            }
-                        )
+                        cross_window_threads.append({
+                            "id": str(trow["id"]), "topic": clean_text(trow["topic"], 120),
+                            "from_session": clean_text(trow["from_session"], 120),
+                            "to_session": clean_text(trow["to_session"], 120),
+                        })
                 except sqlite3.OperationalError:
                     cross_window_threads = []
 
-        return {
-            "nodes": nodes,
-            "edges": edges,
-            "person_links": person_links,
-            "cross_window_threads": cross_window_threads,
-        }
+            result_sub = {"nodes": nodes, "edges": edges, "person_links": person_links, "cross_window_threads": cross_window_threads}
+            subgraph_cache_put(self, cache_key, result_sub, raw_valid_tos=raw_valid_tos, now_ts=now_ts)
+            return result_sub
 
     def _delete_orphan_knowledge_nodes_sync(
         self,

@@ -396,6 +396,28 @@ class StoreVectorsMixin:
             cancelled=cancelled,
         )
 
+    def _prewarm_mtw_anchors_from_corpus_sync(self, cancelled: threading.Event) -> int:
+        """Warm haystack and multi-turn anchor caches from already-published corpus entries."""
+        from ..multi_turn_window import prewarm_multi_turn_anchors
+
+        with self._vector_search_lock:
+            corpus_cache = getattr(self, "_vector_corpus_cache", None)
+            if not isinstance(corpus_cache, dict) or not corpus_cache:
+                return 0
+            entries = [
+                entry.memory
+                for corpus in corpus_cache.values()
+                for entry in getattr(corpus, "entries", {}).values()
+            ]
+        if not entries:
+            return 0
+        return prewarm_multi_turn_anchors(
+            entries,
+            haystack_cache=getattr(self, "haystack_cache", None),
+            max_entries=8192,
+            cancelled=cancelled,
+        )
+
     def schedule_startup_vector_corpus_warmup(
         self,
         *,
@@ -428,6 +450,8 @@ class StoreVectorsMixin:
                     max_text_chars=norm_max_chars,
                     cancelled=cancel_event,
                 )
+                if not cancel_event.is_set() and not self._closing and not self._closed:
+                    await asyncio.to_thread(self._prewarm_mtw_anchors_from_corpus_sync, cancel_event)
             except asyncio.CancelledError:
                 cancel_event.set()
                 raise

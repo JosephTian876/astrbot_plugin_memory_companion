@@ -46,6 +46,108 @@ _ANCHOR_CACHE_LOCK = threading.Lock()
 _ANCHOR_CACHE: OrderedDict[
     tuple[bytes, bytes, int], tuple[str, str, tuple[float, ...] | None, Any]
 ] = OrderedDict()
+# Secondary fast-path index for interned/cached raw_hay str objects:
+# (id(raw_hay), n_dim) -> (raw_hay_strong_ref, anchor_cache_key).
+_RAW_HAY_ID_INDEX: dict[tuple[int, int], tuple[str, tuple[bytes, bytes, int]]] = {}
+_ANCHOR_KEY_TO_RAW_ID: dict[tuple[bytes, bytes, int], tuple[int, int]] = {}
+
+_FEATURE_HASH_MAX_ENTRIES = 196608
+_TOKEN_BIGRAM_HASH_MAX_ENTRIES = 65536
+_FEATURE_HASH_LOCK = threading.Lock()
+# Split hot token/2-gram hashes (high reuse, never evicted by 3-grams) from 3-gram hashes.
+_TOKEN_BIGRAM_HASH_CACHE: dict[str, tuple[int, float]] = {}
+_FEATURE_HASH_CACHE: dict[str, tuple[int, float]] = {}
+
+
+def build_memory_haystack(memory: Any) -> str:
+    """Build the canonical lowercase retrieval haystack string for a ``MemoryRecord``."""
+    from .topic_segmentation import extract_association_search_parts
+
+    metadata = memory.metadata if isinstance(getattr(memory, "metadata", None), dict) else {}
+    content = getattr(memory, "content", "") or ""
+    ps = clean_text(metadata.get("persona_summary", ""), 1000)
+    metadata_text_parts = [
+        metadata.get("canonical_summary", ""),
+        ps if ps and ps != clean_text(content, 1000) else "",
+        metadata.get("profile_dimension", ""),
+        metadata.get("profile_value", ""),
+        metadata.get("normalized_value", ""),
+        " ".join(str(item) for item in metadata.get("key_facts", []) if item)
+        if isinstance(metadata.get("key_facts"), list)
+        else "",
+        " ".join(str(item) for item in metadata.get("topics", []) if item)
+        if isinstance(metadata.get("topics"), list)
+        else "",
+        " ".join(str(item) for item in metadata.get("participants", []) if item)
+        if isinstance(metadata.get("participants"), list)
+        else "",
+        " ".join(extract_association_search_parts(metadata.get("associations"), max_items=8)),
+    ]
+    subj = getattr(memory, "subject", None)
+    obj = getattr(memory, "object", None)
+    return " ".join(
+        [
+            content,
+            getattr(memory, "evidence", "") or "",
+            " ".join(getattr(memory, "tags", None) or ()),
+            " ".join(clean_text(part, 1000) for part in metadata_text_parts if clean_text(part, 1000)),
+            getattr(subj, "name", "") or "" if subj is not None else "",
+            getattr(subj, "id", "") or "" if subj is not None else "",
+            getattr(obj, "name", "") or "" if obj is not None else "",
+            getattr(obj, "id", "") or "" if obj is not None else "",
+            getattr(memory, "group_id", "") or "",
+        ]
+    ).lower()
+
+
+def prewarm_multi_turn_anchors(
+    memories: Iterable[Any],
+    *,
+    haystack_cache: Any = None,
+    max_entries: int = 8192,
+    anchor_dim: int = DEFAULT_ANCHOR_VECTOR_DIM,
+    cancelled: Any = None,
+) -> int:
+    """Background-warm haystack & anchor caches for the hottest active memories.
+
+    Safe to run off-loop after ``prewarm_vector_corpus_sync`` publishes the corpus;
+    checks ``cancelled`` every 64 records so shutdown stays immediate.
+    """
+    cap = max(0, min(_ANCHOR_CACHE_MAX_ENTRIES, int(max_entries or 0)))
+    if cap <= 0:
+        return 0
+    np_mod = _try_numpy()
+    n_dim = max(32, min(1024, int(anchor_dim or DEFAULT_ANCHOR_VECTOR_DIM)))
+    mem_list = [m for m in memories if m is not None and getattr(m, "id", "")]
+    if len(mem_list) > cap:
+        mem_list.sort(
+            key=lambda m: (
+                float(getattr(m, "importance", 0.0) or 0.0),
+                str(getattr(m, "updated_at", "") or ""),
+            ),
+            reverse=True,
+        )
+        mem_list = mem_list[:cap]
+    warmed = 0
+    for idx, mem in enumerate(mem_list):
+        if (idx & 63) == 0 and cancelled is not None and cancelled.is_set():
+            break
+        cache_key = (getattr(mem, "id", ""), getattr(mem, "updated_at", ""))
+        hay = haystack_cache.get(cache_key) if haystack_cache is not None else None
+        if hay is None:
+            hay = build_memory_haystack(mem)
+            if haystack_cache is not None:
+                haystack_cache.put(cache_key, hay)
+        _cached_candidate_features(
+            raw_hay=hay,
+            raw_content="",
+            tags_tuple=(),
+            subj_raw="",
+            n_dim=n_dim,
+            np_mod=np_mod,
+        )
+        warmed += 1
+    return warmed
 
 
 @lru_cache(maxsize=1)
@@ -75,6 +177,8 @@ def clear_multi_turn_anchor_cache() -> None:
     """Clear the process-scoped bounded LRU cache of candidate anchor vectors."""
     with _ANCHOR_CACHE_LOCK:
         _ANCHOR_CACHE.clear()
+        _RAW_HAY_ID_INDEX.clear()
+        _ANCHOR_KEY_TO_RAW_ID.clear()
     _normalize_local_entities.cache_clear()
 
 
@@ -95,9 +199,25 @@ def _cached_candidate_features(
     hashing run outside ``_ANCHOR_CACHE_LOCK`` so concurrent callers never serialize on misses.
     """
     if raw_hay is not None:
+        id_key = (id(raw_hay), n_dim)
+        with _ANCHOR_CACHE_LOCK:
+            fast_hit = _RAW_HAY_ID_INDEX.get(id_key)
+            if fast_hit is not None and fast_hit[0] is raw_hay:
+                cached = _ANCHOR_CACHE.get(fast_hit[1])
+                if cached is not None:
+                    _ANCHOR_CACHE.move_to_end(fast_hit[1])
+                    hay_norm, hay_compact, vec_tuple, vec_np = cached
+                    if np_mod is not None and vec_np is None and vec_tuple:
+                        arr = np_mod.asarray(vec_tuple, dtype=np_mod.float64)
+                        arr.setflags(write=False)
+                        cached = (hay_norm, hay_compact, None, arr)
+                        _ANCHOR_CACHE[fast_hit[1]] = cached
+                        return cached
+                    return cached
         digest = hashlib.blake2b(raw_hay.encode("utf-8", errors="ignore"), digest_size=16).digest()
         key = (b"H", digest, n_dim)
     else:
+        id_key = None
         sep_tags = "\x1f".join(tags_tuple)
         payload = f"{raw_content}\x00{sep_tags}\x00{subj_raw}"
         digest = hashlib.blake2b(payload.encode("utf-8", errors="ignore"), digest_size=16).digest()
@@ -107,6 +227,12 @@ def _cached_candidate_features(
         cached = _ANCHOR_CACHE.get(key)
         if cached is not None:
             _ANCHOR_CACHE.move_to_end(key)
+            if id_key is not None and raw_hay is not None:
+                prev_id_key = _ANCHOR_KEY_TO_RAW_ID.get(key)
+                if prev_id_key is not None and prev_id_key != id_key:
+                    _RAW_HAY_ID_INDEX.pop(prev_id_key, None)
+                _RAW_HAY_ID_INDEX[id_key] = (raw_hay, key)
+                _ANCHOR_KEY_TO_RAW_ID[key] = id_key
             hay_norm, hay_compact, vec_tuple, vec_np = cached
             if np_mod is not None and vec_np is None and vec_tuple:
                 arr = np_mod.asarray(vec_tuple, dtype=np_mod.float64)
@@ -140,8 +266,17 @@ def _cached_candidate_features(
     with _ANCHOR_CACHE_LOCK:
         _ANCHOR_CACHE[key] = entry
         _ANCHOR_CACHE.move_to_end(key)
+        if id_key is not None and raw_hay is not None:
+            prev_id_key = _ANCHOR_KEY_TO_RAW_ID.get(key)
+            if prev_id_key is not None and prev_id_key != id_key:
+                _RAW_HAY_ID_INDEX.pop(prev_id_key, None)
+            _RAW_HAY_ID_INDEX[id_key] = (raw_hay, key)
+            _ANCHOR_KEY_TO_RAW_ID[key] = id_key
         while len(_ANCHOR_CACHE) > _ANCHOR_CACHE_MAX_ENTRIES:
-            _ANCHOR_CACHE.popitem(last=False)
+            evicted_key, _evicted_val = _ANCHOR_CACHE.popitem(last=False)
+            evicted_id_key = _ANCHOR_KEY_TO_RAW_ID.pop(evicted_key, None)
+            if evicted_id_key is not None:
+                _RAW_HAY_ID_INDEX.pop(evicted_id_key, None)
     return entry
 
 
@@ -167,35 +302,59 @@ def _is_repeated_char_noise(compact: str) -> bool:
     return len(unique_chars) == 1
 
 
+def _tokenize_cleaned_text(cleaned: str, *, max_tokens: int = 0) -> list[str]:
+    """Fast exact core of ``default_turn_tokenize`` with optional early stop at ``max_tokens``."""
+    if not cleaned:
+        return []
+    lowered = cleaned.casefold()
+    tokens: list[str] = []
+    seen: set[str] = set()
+    limit = max_tokens if max_tokens > 0 else 10**9
+
+    for match in _TOKEN_ASCII_RE.finditer(lowered):
+        norm = match.group(0)
+        n_len = len(norm)
+        if n_len < 2 or norm in seen:
+            continue
+        if (n_len == 2 and norm[0] == norm[1]) or (n_len == 3 and norm[0] == norm[1] == norm[2]) or (n_len > 3 and len(set(norm)) == 1):
+            continue
+        seen.add(norm)
+        tokens.append(norm)
+        if len(tokens) >= limit:
+            return tokens
+
+    for match in _CJK_RUN_RE.finditer(lowered):
+        run = match.group(0)
+        r_len = len(run)
+        if r_len <= 6 and run not in seen:
+            if not ((r_len == 2 and run[0] == run[1]) or (r_len == 3 and run[0] == run[1] == run[2]) or (r_len > 3 and len(set(run)) == 1)):
+                seen.add(run)
+                tokens.append(run)
+                if len(tokens) >= limit:
+                    return tokens
+        if r_len >= 2:
+            for i in range(r_len - 1):
+                bg = run[i : i + 2]
+                if bg[0] != bg[1] and bg not in seen:
+                    seen.add(bg)
+                    tokens.append(bg)
+                    if len(tokens) >= limit:
+                        return tokens
+        if r_len >= 3:
+            for i in range(r_len - 2):
+                tg = run[i : i + 3]
+                if not (tg[0] == tg[1] == tg[2]) and tg not in seen:
+                    seen.add(tg)
+                    tokens.append(tg)
+                    if len(tokens) >= limit:
+                        return tokens
+    return tokens
+
+
 def default_turn_tokenize(text: str) -> list[str]:
     """Script-based zero-wordlist tokenizer for ASCII tokens and CJK runs/bigrams."""
     cleaned = clean_turn_text(text, max_chars=400)
-    if not cleaned:
-        return []
-    tokens: list[str] = []
-    seen: set[str] = set()
-
-    def _add(tok: str) -> None:
-        norm = tok.strip().casefold()
-        if len(norm) < 2 or norm in seen or _is_repeated_char_noise(norm):
-            return
-        seen.add(norm)
-        tokens.append(norm)
-
-    for match in _TOKEN_ASCII_RE.finditer(cleaned):
-        _add(match.group(0))
-
-    for match in _CJK_RUN_RE.finditer(cleaned):
-        run = match.group(0)
-        if len(run) <= 6:
-            _add(run)
-        if len(run) >= 2:
-            for i in range(len(run) - 1):
-                _add(run[i : i + 2])
-        if len(run) >= 3:
-            for i in range(len(run) - 2):
-                _add(run[i : i + 3])
-    return tokens
+    return _tokenize_cleaned_text(cleaned)
 
 
 def lightweight_anchor_vector(
@@ -214,34 +373,86 @@ def lightweight_anchor_vector(
     if len(compact) < 2 or _is_repeated_char_noise(compact):
         return ()
 
-    features: list[tuple[str, float]] = []
-    tok_list = list(tokens) if tokens is not None else default_turn_tokenize(cleaned)
-    for tok in tok_list[:48]:
+    vec = [0.0] * n_dim
+    has_feature = False
+    tb_get = _TOKEN_BIGRAM_HASH_CACHE.get
+    f_get = _FEATURE_HASH_CACHE.get
+    new_tb: dict[str, tuple[int, float]] = {}
+    new_tb_get = new_tb.get
+    new_hashes: dict[str, tuple[int, float]] = {}
+    new_get = new_hashes.get
+    blake2b = hashlib.blake2b
+    from_bytes = int.from_bytes
+    dim_mask = (n_dim - 1) if (n_dim & (n_dim - 1)) == 0 else 0
+
+    if tokens is not None:
+        tok_iter: Sequence[str] = tokens[:48]
+    else:
+        tok_cleaned = cleaned if len(cleaned) <= 400 else clean_turn_text(cleaned, max_chars=400)
+        tok_iter = _tokenize_cleaned_text(tok_cleaned, max_tokens=48)
+
+    for tok in tok_iter:
         norm = tok.casefold()
-        if len(norm) >= 2 and not _is_repeated_char_noise(norm):
-            weight = 1.45 if len(norm) >= 3 else 1.15
-            features.append((f"t:{norm}", weight))
+        n_len = len(norm)
+        if n_len < 2:
+            continue
+        if (n_len == 2 and norm[0] == norm[1]) or (n_len == 3 and norm[0] == norm[1] == norm[2]) or (n_len > 3 and len(set(norm)) == 1):
+            continue
+        has_feature = True
+        feat = "t:" + norm
+        pair = tb_get(feat)
+        if pair is None:
+            pair = new_tb_get(feat)
+            if pair is None:
+                digest = blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
+                pair = (from_bytes(digest[:4], "little"), 1.0 if (digest[4] & 1) == 0 else -1.0)
+                new_tb[feat] = pair
+        weight = 1.45 if n_len >= 3 else 1.15
+        vec[(pair[0] & dim_mask) if dim_mask else (pair[0] % n_dim)] += pair[1] * weight
 
     # Add contiguous character 2-grams and 3-grams for fuzzy CJK/Latin subword recall.
     capped = compact[:240]
-    for i in range(len(capped) - 1):
+    n_cap = len(capped)
+    for i in range(n_cap - 1):
         bg = capped[i : i + 2]
-        if not _is_repeated_char_noise(bg):
-            features.append((f"2:{bg}", 0.85))
-    for i in range(len(capped) - 2):
+        if bg[0] != bg[1]:
+            has_feature = True
+            feat = "2:" + bg
+            pair = tb_get(feat)
+            if pair is None:
+                pair = new_tb_get(feat)
+                if pair is None:
+                    digest = blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
+                    pair = (from_bytes(digest[:4], "little"), 1.0 if (digest[4] & 1) == 0 else -1.0)
+                    new_tb[feat] = pair
+            vec[(pair[0] & dim_mask) if dim_mask else (pair[0] % n_dim)] += pair[1] * 0.85
+    for i in range(n_cap - 2):
         tg = capped[i : i + 3]
-        if not _is_repeated_char_noise(tg):
-            features.append((f"3:{tg}", 1.05))
+        if not (tg[0] == tg[1] == tg[2]):
+            has_feature = True
+            feat = "3:" + tg
+            pair = f_get(feat)
+            if pair is None:
+                pair = new_get(feat)
+                if pair is None:
+                    digest = blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
+                    pair = (from_bytes(digest[:4], "little"), 1.0 if (digest[4] & 1) == 0 else -1.0)
+                    new_hashes[feat] = pair
+            vec[(pair[0] & dim_mask) if dim_mask else (pair[0] % n_dim)] += pair[1] * 1.05
 
-    if not features:
+    if new_tb or new_hashes:
+        with _FEATURE_HASH_LOCK:
+            if new_tb:
+                if len(_TOKEN_BIGRAM_HASH_CACHE) + len(new_tb) > _TOKEN_BIGRAM_HASH_MAX_ENTRIES:
+                    _TOKEN_BIGRAM_HASH_CACHE.clear()
+                _TOKEN_BIGRAM_HASH_CACHE.update(new_tb)
+            if new_hashes:
+                if len(_FEATURE_HASH_CACHE) + len(new_hashes) > _FEATURE_HASH_MAX_ENTRIES:
+                    _FEATURE_HASH_CACHE.clear()
+                _FEATURE_HASH_CACHE.update(new_hashes)
+
+    if not has_feature:
         return ()
-
-    vec = [0.0] * n_dim
-    for feat, weight in features:
-        digest = hashlib.blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
-        bucket = int.from_bytes(digest[:4], "little") % n_dim
-        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-        vec[bucket] += sign * weight
 
     norm_sq = math.fsum(v * v for v in vec)
     if norm_sq <= 1e-12:
@@ -832,6 +1043,7 @@ __all__ = [
     "MultiTurnAssociation",
     "MultiTurnWindowPlan",
     "WindowTurn",
+    "build_memory_haystack",
     "build_multi_turn_window",
     "clean_turn_text",
     "clear_multi_turn_anchor_cache",
@@ -840,5 +1052,6 @@ __all__ = [
     "extract_recent_turns_from_context",
     "extract_window_search_terms",
     "lightweight_anchor_vector",
+    "prewarm_multi_turn_anchors",
     "score_candidates_across_turns",
 ]

@@ -937,6 +937,8 @@ class StoreSchemaMixin:
             self._ensure_knowledge_cjk_fts_sync()
             self._remove_legacy_redaction_tracking_triggers_sync()
             self._ensure_retrieval_revision_sync()
+            from .revision_ddl import ensure_memories_content_revision_sync
+            ensure_memories_content_revision_sync(self._conn)
             self._ensure_vector_corpus_delta_sync()
             self._ensure_source_query_indexes_sync()
             self._reconcile_fts_needs_rebuild_sync()
